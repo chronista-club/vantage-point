@@ -176,6 +176,10 @@ impl WorldPanelState {
             .record_ok(overview, Instant::now());
     }
 
+    pub(crate) fn invalidate_overview(&self) {
+        self.overview_cache.borrow_mut().fetched_at = None;
+    }
+
     pub(crate) fn title_outcome(&self, run_id: &str) -> Option<TitleOutcome> {
         self.title_outcomes.borrow().get(run_id).cloned()
     }
@@ -724,10 +728,12 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let rt = self.runtime.rt_handle.clone();
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         self.world_panel.last_bokka_error = None;
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || -> Result<BokkaOverview, String> {
+            let res = async {
+                let _guard = lock.lock().await;
+                rt.spawn_blocking(move || -> Result<BokkaOverview, String> {
                     let env = vp_bokka::BokkaEnv::from_env().map_err(|e| e.to_string())?;
                     vp_bokka::set_role_enabled(&env.config_path, role, enabled)
                         .map_err(|e| e.to_string())?;
@@ -741,7 +747,9 @@ impl VpShell {
                 })
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|r| r);
+                .and_then(|r| r)
+            }
+            .await;
             let _ = this.update(cx, |shell, cx| {
                 match res {
                     Ok(ov) => shell.world_panel.set_overview(ov),

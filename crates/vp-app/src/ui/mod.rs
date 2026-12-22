@@ -1141,6 +1141,7 @@ impl VpShell {
         self.lanes_panel.clear_confirmations();
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
+        self.bokka_models.core.cancel_rm();
         if prev == NavSection::Devices && next != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
@@ -1329,6 +1330,7 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
+        self.bokka_models.core.cancel_rm();
         self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
             path: repo_path.clone(),
             address: address.clone(),
@@ -1364,6 +1366,9 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let prev = self.active_section;
+        if selection != world_center::WorldSelection::BokkaBase {
+            self.bokka_models.core.cancel_rm();
+        }
         self.world_panel.selection = selection;
         self.prepare_section_switch(prev, NavSection::World, cx);
         let plan = world_center::plan_world_section_transition(

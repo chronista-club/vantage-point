@@ -30,6 +30,51 @@ use super::world_center::WorldSelection;
 const BOKKA_SYNC_CHAIN_ID: &str = "bokka:sync";
 const BOKKA_SYNC_LEASE_SECS: u64 = 600;
 const DEFAULT_LAB_SELECTION_LIMIT: usize = 2;
+const MAX_REPO_ID_LEN: usize = 257;
+const MAX_BANNER_MESSAGE_CHARS: usize = 240;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// Sync 用 `ChainRun` の RAII 決済ガード。
+/// `abort()` や panic 等で未決済のまま drop されたら必ず `cancel_run` で終端させる。
+struct SyncChainGuard {
+    store: vp_chains::ChainStore,
+    run_id: Option<String>,
+}
+
+impl SyncChainGuard {
+    fn new(store: vp_chains::ChainStore, run_id: Option<String>) -> Self {
+        Self { store, run_id }
+    }
+
+    fn finish(mut self, summary: &str) {
+        if let Some(run_id) = self.run_id.take() {
+            let _ = vp_chains::driver::finish_external(&self.store, &run_id, Some(summary));
+        }
+    }
+
+    fn fail(mut self, err: &str) {
+        if let Some(run_id) = self.run_id.take() {
+            let _ = vp_chains::driver::fail_external(&self.store, &run_id, err, None);
+        }
+    }
+}
+
+impl Drop for SyncChainGuard {
+    fn drop(&mut self) {
+        if let Some(run_id) = self.run_id.take() {
+            let _ = vp_chains::worker::cancel_run(&self.store, &run_id);
+        }
+    }
+}
 
 /// `Bokka Base` 内の 3 タブ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -181,10 +226,9 @@ impl ModelTransferProgress {
                 self.current_file = Some(path);
                 self.current_file_size = Some(size);
                 self.file_done_count = self.file_done_count.saturating_add(1);
-                self.completed_bytes = self.completed_bytes.saturating_add(size).min(
-                    self.total_bytes
-                        .max(self.completed_bytes.saturating_add(size)),
-                );
+                let next_bytes = self.completed_bytes.saturating_add(size);
+                self.total_bytes = self.total_bytes.max(next_bytes);
+                self.completed_bytes = next_bytes;
                 self.phase_label = "検証済み（スキップ）".to_string();
             }
             TransferProgressUpdate::FileDownloading {
@@ -206,10 +250,9 @@ impl ModelTransferProgress {
                 self.current_file = Some(path);
                 self.current_file_size = Some(size);
                 self.file_done_count = self.file_done_count.saturating_add(1);
-                self.completed_bytes = self.completed_bytes.saturating_add(size).min(
-                    self.total_bytes
-                        .max(self.completed_bytes.saturating_add(size)),
-                );
+                let next_bytes = self.completed_bytes.saturating_add(size);
+                self.total_bytes = self.total_bytes.max(next_bytes);
+                self.completed_bytes = next_bytes;
                 self.phase_label = "取得完了".to_string();
             }
         }
@@ -276,7 +319,7 @@ impl BokkaModelsBanner {
     pub(crate) fn info(message: impl Into<String>) -> Self {
         Self {
             tone: BokkaModelsBannerTone::Info,
-            message: message.into(),
+            message: truncate_chars(&message.into(), MAX_BANNER_MESSAGE_CHARS),
         }
     }
 
@@ -284,7 +327,7 @@ impl BokkaModelsBanner {
     pub(crate) fn success(message: impl Into<String>) -> Self {
         Self {
             tone: BokkaModelsBannerTone::Success,
-            message: message.into(),
+            message: truncate_chars(&message.into(), MAX_BANNER_MESSAGE_CHARS),
         }
     }
 
@@ -292,7 +335,7 @@ impl BokkaModelsBanner {
     pub(crate) fn error(message: impl Into<String>) -> Self {
         Self {
             tone: BokkaModelsBannerTone::Error,
-            message: message.into(),
+            message: truncate_chars(&message.into(), MAX_BANNER_MESSAGE_CHARS),
         }
     }
 }
@@ -302,6 +345,12 @@ pub(crate) fn validate_repo_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Hugging Face の repo_id（<org>/<model>）を入力してください".to_string());
+    }
+    if trimmed.len() > MAX_REPO_ID_LEN || trimmed.chars().count() > MAX_REPO_ID_LEN {
+        let preview = truncate_chars(trimmed, 48);
+        return Err(format!(
+            "repo_id が長すぎます（上限 {MAX_REPO_ID_LEN} 文字）: {preview}"
+        ));
     }
     vp_bokka::RepoId::parse(trimmed)
         .map(|id| id.as_str())
@@ -436,12 +485,20 @@ impl BokkaModelsCore {
     }
 
     /// 初回のみ利用可能なチャットモデル上位 2 件を Lab 比較の既定選択にする。
+    /// `mmproj` や embedding / rerank 系は安全側で除外する。
     pub(crate) fn seed_lab_defaults_if_needed(&mut self, chat_model_keys: &[String]) {
         if self.lab_defaults_initialized || chat_model_keys.is_empty() {
             return;
         }
+        let valid: Vec<&String> = chat_model_keys
+            .iter()
+            .filter(|key| vp_bokka::resident::chat_model_rank(key).is_some())
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
         self.lab_defaults_initialized = true;
-        for key in chat_model_keys.iter().take(DEFAULT_LAB_SELECTION_LIMIT) {
+        for key in valid.into_iter().take(DEFAULT_LAB_SELECTION_LIMIT) {
             self.lab_selected_models.insert(key.clone());
         }
     }
@@ -562,6 +619,21 @@ impl BokkaModelsCore {
         true
     }
 
+    /// ワーカーが `Finished` を送らずに異常終了したとき、同一世代が未決済のまま残っていれば復旧する。
+    pub(crate) fn fail_stale_transfer(
+        &mut self,
+        generation: u64,
+        banner: BokkaModelsBanner,
+    ) -> bool {
+        if self.transfer_gen != generation || self.transfer_progress.is_none() {
+            return false;
+        }
+        self.transfer_progress = None;
+        self.transfer_cancel = None;
+        self.banner = Some(banner);
+        true
+    }
+
     pub(crate) fn record_check_report(&mut self, report: CheckReport) {
         let summary = summarize_check_report(&report);
         self.check_results.clear();
@@ -584,6 +656,8 @@ pub(crate) struct BokkaModelsState {
     pub(crate) repo_input: Entity<CreoInput>,
     pub(crate) models_scroll: ScrollHandle,
     pub(crate) lab_scroll: ScrollHandle,
+    /// `bokka.kdl` 書込と `rm` を直列化して Lost Update / 競合を防ぐ共有ロック。
+    pub(crate) config_write_lock: Arc<tokio::sync::Mutex<()>>,
     active_transfer_abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -616,13 +690,22 @@ impl BokkaModelsState {
                 },
             )
         });
-        cx.observe(&repo_input, |_, _, cx| cx.notify()).detach();
+        let mut last_empty = true;
+        cx.observe(&repo_input, move |_, input, cx| {
+            let is_empty = input.read(cx).text().trim().is_empty();
+            if is_empty != last_empty {
+                last_empty = is_empty;
+                cx.notify();
+            }
+        })
+        .detach();
 
         Self {
             core: BokkaModelsCore::default(),
             repo_input,
             models_scroll: ScrollHandle::new(),
             lab_scroll: ScrollHandle::new(),
+            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_transfer_abort: None,
         }
     }
@@ -718,6 +801,8 @@ impl VpShell {
         if self.bokka_models.core.cancel_transfer() {
             self.bokka_models.abort_transfer_handle();
             self.world_panel.sync_in_flight = false;
+            self.world_panel.invalidate_overview();
+            self.refresh_chain_runs(cx);
             cx.notify();
         }
     }
@@ -743,10 +828,12 @@ impl VpShell {
         ) else {
             return;
         };
+        self.bokka_models.core.cancel_rm();
         self.world_panel.sync_in_flight = true;
         self.world_panel.last_bokka_error = None;
         self.bokka_models.abort_transfer_handle();
 
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         let (tx, rx) = async_channel::unbounded::<TransferTaskEvent>();
         let join = self.runtime.rt_handle.spawn(async move {
             let result = async {
@@ -754,12 +841,15 @@ impl VpShell {
                 if cancel.load(Ordering::Acquire) {
                     return Err("キャンセルされました".to_string());
                 }
-                let bokka_pin = bokka.clone();
-                let repo_pin = repo_id.clone();
-                tokio::task::spawn_blocking(move || bokka_pin.pin(&repo_pin, None))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
+                {
+                    let _guard = lock.lock().await;
+                    let bokka_pin = bokka.clone();
+                    let repo_pin = repo_id.clone();
+                    tokio::task::spawn_blocking(move || bokka_pin.pin(&repo_pin, None))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                }
                 if cancel.load(Ordering::Acquire) {
                     return Err("キャンセルされました".to_string());
                 }
@@ -837,6 +927,18 @@ impl VpShell {
                     break;
                 }
             }
+            // ワーカー panic 等で Finished が届かずチャネルが閉じた場合の固着復旧
+            let _ = this.update(cx, |shell, cx| {
+                if shell.bokka_models.core.fail_stale_transfer(
+                    generation,
+                    BokkaModelsBanner::error("Pin & Pull が予期せず中断しました"),
+                ) {
+                    shell.bokka_models.active_transfer_abort = None;
+                    shell.world_panel.sync_in_flight = false;
+                    shell.world_panel.invalidate_overview();
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -853,6 +955,7 @@ impl VpShell {
         else {
             return;
         };
+        self.bokka_models.core.cancel_rm();
         self.world_panel.sync_in_flight = true;
         self.world_panel.last_bokka_error = None;
         self.bokka_models.abort_transfer_handle();
@@ -872,6 +975,7 @@ impl VpShell {
             })
             .unwrap_or_else(vp_paths::vp_state_dir);
 
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         let (tx, rx) = async_channel::unbounded::<TransferTaskEvent>();
         let join = self.runtime.rt_handle.spawn(async move {
             let result = async {
@@ -879,16 +983,22 @@ impl VpShell {
                 if cancel.load(Ordering::Acquire) {
                     return Err("キャンセルされました".to_string());
                 }
-                let bokka_init = bokka.clone();
-                let pin_count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-                    let _ = bokka_init.init(false).map_err(|e| e.to_string())?;
-                    let cfg = vp_bokka::BokkaConfig::load(&bokka_init.env().config_path)
-                        .map_err(|e| e.to_string())?
-                        .unwrap_or_default();
-                    Ok(cfg.pins.len())
-                })
-                .await
-                .map_err(|e| e.to_string())??;
+                let pin_count = {
+                    let _guard = lock.lock().await;
+                    let bokka_init = bokka.clone();
+                    tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                        let _ = bokka_init.init(false).map_err(|e| e.to_string())?;
+                        let cfg = vp_bokka::BokkaConfig::load(&bokka_init.env().config_path)
+                            .map_err(|e| e.to_string())?
+                            .unwrap_or_default();
+                        Ok(cfg.pins.len())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err("キャンセルされました".to_string());
+                }
                 let _ = tx.try_send(TransferTaskEvent::Progress(
                     TransferProgressUpdate::SyncTotalModels(pin_count),
                 ));
@@ -908,6 +1018,13 @@ impl VpShell {
                     },
                 )
                 .ok();
+                let guard = SyncChainGuard::new(
+                    store.clone(),
+                    begun.as_ref().map(|run| run.run_id.clone()),
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return Err("キャンセルされました".to_string());
+                }
                 if let Some(ref run) = begun {
                     let _ = vp_chains::driver::step_external(
                         &store,
@@ -928,13 +1045,7 @@ impl VpShell {
                 {
                     Ok(report) => {
                         let summary = format!("{} モデル同期完了", report.models.len());
-                        if let Some(ref run) = begun {
-                            let _ = vp_chains::driver::finish_external(
-                                &store,
-                                &run.run_id,
-                                Some(&summary),
-                            );
-                        }
+                        guard.finish(&summary);
                         let env = bokka.env().clone();
                         let ov = tokio::task::spawn_blocking(move || load_overview_blocking(&env))
                             .await
@@ -943,10 +1054,7 @@ impl VpShell {
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        if let Some(ref run) = begun {
-                            let _ =
-                                vp_chains::driver::fail_external(&store, &run.run_id, &msg, None);
-                        }
+                        guard.fail(&msg);
                         Err(msg)
                     }
                 }
@@ -1006,6 +1114,19 @@ impl VpShell {
                     break;
                 }
             }
+            // ワーカー panic 等で Finished が届かずチャネルが閉じた場合の固着復旧
+            let _ = this.update(cx, |shell, cx| {
+                if shell.bokka_models.core.fail_stale_transfer(
+                    generation,
+                    BokkaModelsBanner::error("Sync が予期せず中断しました"),
+                ) {
+                    shell.bokka_models.active_transfer_abort = None;
+                    shell.world_panel.sync_in_flight = false;
+                    shell.world_panel.invalidate_overview();
+                    shell.refresh_chain_runs(cx);
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
@@ -1040,15 +1161,21 @@ impl VpShell {
     }
 
     pub(crate) fn trigger_bokka_pin(&mut self, repo_id: String, cx: &mut Context<Self>) {
-        if self.bokka_models.core.is_model_busy(&repo_id) {
+        if self.bokka_models.core.is_transfer_in_flight()
+            || self.world_panel.sync_in_flight
+            || self.bokka_models.core.is_model_busy(&repo_id)
+        {
             return;
         }
+        self.bokka_models.core.cancel_rm();
         self.bokka_models.core.busy_models.insert(repo_id.clone());
         let rt = self.runtime.rt_handle.clone();
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         let target = repo_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || -> Result<(BokkaOverview, String), String> {
+            let res = async {
+                let _guard = lock.lock().await;
+                rt.spawn_blocking(move || -> Result<(BokkaOverview, String), String> {
                     let bokka = vp_bokka::Bokka::from_env().map_err(|e| e.to_string())?;
                     let pin = bokka.pin(&target, None).map_err(|e| e.to_string())?;
                     let ov = load_overview_blocking(bokka.env());
@@ -1056,7 +1183,9 @@ impl VpShell {
                 })
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|r| r);
+                .and_then(|r| r)
+            }
+            .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.bokka_models.core.busy_models.remove(&repo_id);
                 match res {
@@ -1077,15 +1206,21 @@ impl VpShell {
     }
 
     pub(crate) fn trigger_bokka_unpin(&mut self, repo_id: String, cx: &mut Context<Self>) {
-        if self.bokka_models.core.is_model_busy(&repo_id) {
+        if self.bokka_models.core.is_transfer_in_flight()
+            || self.world_panel.sync_in_flight
+            || self.bokka_models.core.is_model_busy(&repo_id)
+        {
             return;
         }
+        self.bokka_models.core.cancel_rm();
         self.bokka_models.core.busy_models.insert(repo_id.clone());
         let rt = self.runtime.rt_handle.clone();
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         let target = repo_id.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || -> Result<(BokkaOverview, String), String> {
+            let res = async {
+                let _guard = lock.lock().await;
+                rt.spawn_blocking(move || -> Result<(BokkaOverview, String), String> {
                     let bokka = vp_bokka::Bokka::from_env().map_err(|e| e.to_string())?;
                     let unpin = bokka.unpin(&target).map_err(|e| e.to_string())?;
                     let ov = load_overview_blocking(bokka.env());
@@ -1093,7 +1228,9 @@ impl VpShell {
                 })
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|r| r);
+                .and_then(|r| r)
+            }
+            .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.bokka_models.core.busy_models.remove(&repo_id);
                 match res {
@@ -1114,6 +1251,14 @@ impl VpShell {
     }
 
     pub(crate) fn trigger_bokka_rm_confirmed(&mut self, target: String, cx: &mut Context<Self>) {
+        if self.bokka_models.core.is_transfer_in_flight() || self.world_panel.sync_in_flight {
+            self.bokka_models.core.cancel_rm();
+            self.bokka_models.core.banner = Some(BokkaModelsBanner::info(
+                "転送中はモデルを削除できません。停止または完了後に実行してください。",
+            ));
+            cx.notify();
+            return;
+        }
         if !self.bokka_models.core.take_confirmed_rm(&target) {
             return;
         }
@@ -1122,10 +1267,12 @@ impl VpShell {
         }
         self.bokka_models.core.busy_models.insert(target.clone());
         let rt = self.runtime.rt_handle.clone();
+        let lock = Arc::clone(&self.bokka_models.config_write_lock);
         let rm_target = target.clone();
         cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn_blocking(move || -> Result<(BokkaOverview, String), String> {
+            let res = async {
+                let _guard = lock.lock().await;
+                rt.spawn_blocking(move || -> Result<(BokkaOverview, String), String> {
                     let bokka = vp_bokka::Bokka::from_env().map_err(|e| e.to_string())?;
                     let rm = bokka.rm(&rm_target, false).map_err(|e| e.to_string())?;
                     let ov = load_overview_blocking(bokka.env());
@@ -1133,7 +1280,9 @@ impl VpShell {
                 })
                 .await
                 .map_err(|e| e.to_string())
-                .and_then(|r| r);
+                .and_then(|r| r)
+            }
+            .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.bokka_models.core.busy_models.remove(&target);
                 match res {
@@ -1272,15 +1421,10 @@ pub(crate) fn render_bokka_models_tab(
 
     // 操作結果バナー
     if let Some(banner) = core.banner.as_ref() {
-        let icon = match banner.tone {
-            BokkaModelsBannerTone::Info => CreoIconName::Info,
-            BokkaModelsBannerTone::Success => CreoIconName::Check,
-            BokkaModelsBannerTone::Error => CreoIconName::Warning,
-        };
-        let border = match banner.tone {
-            BokkaModelsBannerTone::Error => theme.brand_primary,
-            BokkaModelsBannerTone::Success => theme.brand_primary,
-            BokkaModelsBannerTone::Info => theme.surface_border_subtle,
+        let (icon, accent) = match banner.tone {
+            BokkaModelsBannerTone::Info => (CreoIconName::Info, theme.semantic_info),
+            BokkaModelsBannerTone::Success => (CreoIconName::Check, theme.semantic_success),
+            BokkaModelsBannerTone::Error => (CreoIconName::Warning, theme.semantic_error),
         };
         sections.push(
             div()
@@ -1290,7 +1434,7 @@ pub(crate) fn render_bokka_models_tab(
                 .py(logical_px(tokens::SPACING_XS))
                 .rounded(logical_px(tokens::RADIUS_S))
                 .border_1()
-                .border_color(to_rgba(border))
+                .border_color(to_rgba(accent))
                 .bg(to_rgba(theme.surface_bg_subtle))
                 .flex()
                 .items_center()
@@ -1298,30 +1442,38 @@ pub(crate) fn render_bokka_models_tab(
                 .gap(logical_px(tokens::SPACING_S))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(logical_px(tokens::SPACING_XS))
-                        .min_w_0()
                         .child(
-                            CreoIcon::new(icon)
-                                .size(CreoIconSize::Xs)
-                                .color(to_hsla(theme.text_primary)),
+                            div().flex_shrink_0().child(
+                                CreoIcon::new(icon)
+                                    .size(CreoIconSize::Xs)
+                                    .color(to_hsla(accent)),
+                            ),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
                                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                                 .text_color(to_rgba(theme.text_primary))
                                 .child(SharedString::from(banner.message.clone())),
                         ),
                 )
                 .child(
-                    CreoButton::new("bokka-models-banner-dismiss", "閉じる")
-                        .variant(CreoButtonVariant::Ghost)
-                        .size(CreoButtonSize::S)
-                        .on_click(cx.listener(|shell, _ev, _win, cx| {
-                            shell.bokka_models.core.banner = None;
-                            cx.notify();
-                        })),
+                    div().flex_shrink_0().child(
+                        CreoButton::new("bokka-models-banner-dismiss", "閉じる")
+                            .variant(CreoButtonVariant::Ghost)
+                            .size(CreoButtonSize::S)
+                            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                                shell.bokka_models.core.banner = None;
+                                cx.notify();
+                            })),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -1333,7 +1485,8 @@ pub(crate) fn render_bokka_models_tab(
         let percent = progress.progress_percent();
         let model_step = progress
             .model_total
-            .map(|total| format!(" ({}/{total})", progress.model_index.max(1)))
+            .filter(|&total| total > 0)
+            .map(|total| format!(" ({}/{total})", progress.model_index.max(1).min(total)))
             .unwrap_or_default();
         let target_label = progress
             .current_repo_id
@@ -1597,16 +1750,8 @@ pub(crate) fn render_bokka_models_tab(
         .child(catalog_chips);
     sections.push(form_card.into_any_element());
 
-    // モデル一覧（チャット / Embedding）
-    let mut chat_models = Vec::new();
-    let mut embed_models = Vec::new();
-    for row in &overview.models {
-        if is_embed_model_row(row) {
-            embed_models.push(row);
-        } else {
-            chat_models.push(row);
-        }
-    }
+    // モデル一覧（チャット / Embedding — 単一正本: world_center::split_models_by_kind）
+    let (chat_models, embed_models) = super::world_center::split_models_by_kind(&overview.models);
 
     let mut list_body = div()
         .w_full()
@@ -1760,12 +1905,14 @@ fn render_interactive_model_row(
     let pinned = is_pinned_row(row);
     let repo_id_opt = row.repo_id.clone();
     let rm_target_opt = effective_rm_target(row);
+    let transfer_in_flight = core.is_transfer_in_flight() || shell.world_panel.sync_in_flight;
     let row_busy = repo_id_opt
         .as_deref()
         .is_some_and(|r| core.is_model_busy(r))
         || rm_target_opt
             .as_deref()
             .is_some_and(|t| core.is_model_busy(t));
+    let mutate_disabled = row_busy || transfer_in_flight;
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
 
     let mut actions = div()
@@ -1832,10 +1979,12 @@ fn render_interactive_model_row(
         );
 
         let try_model_id = lab_key.clone();
+        let try_disabled = row.pill == ModelPill::NotInstalled;
         actions = actions.child(
             CreoButton::new(SharedString::from(format!("{id}-try-chat")), "Chat で試す")
                 .variant(CreoButtonVariant::Secondary)
                 .size(CreoButtonSize::S)
+                .disabled(try_disabled)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
                     shell.try_bokka_model_in_chat(&try_model_id, cx);
                 })),
@@ -1849,7 +1998,7 @@ fn render_interactive_model_row(
                 CreoButton::new(SharedString::from(format!("{id}-unpin")), "Unpin")
                     .variant(CreoButtonVariant::Ghost)
                     .size(CreoButtonSize::S)
-                    .disabled(row_busy)
+                    .disabled(mutate_disabled)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.trigger_bokka_unpin(rid.clone(), cx);
                     })),
@@ -1859,7 +2008,7 @@ fn render_interactive_model_row(
                 CreoButton::new(SharedString::from(format!("{id}-pin")), "Pin")
                     .variant(CreoButtonVariant::Secondary)
                     .size(CreoButtonSize::S)
-                    .disabled(row_busy)
+                    .disabled(mutate_disabled)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.trigger_bokka_pin(rid.clone(), cx);
                     })),
@@ -1883,7 +2032,7 @@ fn render_interactive_model_row(
                     CreoButton::new(SharedString::from(format!("{id}-rm-confirm")), "削除する")
                         .variant(CreoButtonVariant::Danger)
                         .size(CreoButtonSize::S)
-                        .disabled(row_busy)
+                        .disabled(mutate_disabled)
                         .on_click(cx.listener(move |shell, _ev, _win, cx| {
                             shell.trigger_bokka_rm_confirmed(confirm_target.clone(), cx);
                         })),
@@ -1902,7 +2051,7 @@ fn render_interactive_model_row(
                 CreoButton::new(SharedString::from(format!("{id}-rm")), "Rm")
                     .variant(CreoButtonVariant::Ghost)
                     .size(CreoButtonSize::S)
-                    .disabled(row_busy)
+                    .disabled(mutate_disabled)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
                         shell.bokka_models.core.request_rm(&target);
                         cx.notify();
@@ -2360,5 +2509,110 @@ mod tests {
             model_row_badge(&gguf, None),
             ("Loaded", CreoPillVariant::Success)
         );
+    }
+
+    #[test]
+    fn validate_repo_id_rejects_overlong_input_and_banner_truncates() {
+        let overlong = format!("org/{}", "a".repeat(MAX_REPO_ID_LEN));
+        let err = validate_repo_id(&overlong).expect_err("overlong repo_id must be rejected");
+        assert!(err.contains("長すぎます"));
+        assert!(err.chars().count() < 120);
+
+        let long_msg = "x".repeat(MAX_BANNER_MESSAGE_CHARS + 50);
+        let banner = BokkaModelsBanner::error(long_msg);
+        assert_eq!(banner.message.chars().count(), MAX_BANNER_MESSAGE_CHARS + 1);
+        assert!(banner.message.ends_with('…'));
+    }
+
+    #[test]
+    fn lab_seed_excludes_mmproj_and_embeddings_and_transfer_expands_total_bytes() {
+        let mut core = BokkaModelsCore::default();
+        let mixed = vec![
+            "mmproj-model-f16.gguf".to_string(),
+            "BAAI/bge-m3".to_string(),
+            "intfloat/e5-small".to_string(),
+            "BAAI/bge-reranker-base".to_string(),
+            "pfnet/plamo-3-0.8b-fin-instruct".to_string(),
+            "pfnet/Qwen3-1.7B-pfn-qfin".to_string(),
+            "pfnet/plamo-3-translate-2b".to_string(),
+        ];
+        core.seed_lab_defaults_if_needed(&mixed);
+        assert_eq!(core.lab_selected_models.len(), 2);
+        assert!(core.is_lab_selected("pfnet/plamo-3-0.8b-fin-instruct"));
+        assert!(core.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));
+
+        // 合計サイズ超過時も completed_bytes <= total_bytes が保たれ、total_bytes が拡張される
+        let mut prog = ModelTransferProgress::new(ModelTransferKind::Sync, Some(1));
+        prog.apply(TransferProgressUpdate::ModelStarted {
+            repo_id: "org/m".into(),
+            file_count: 2,
+            total_bytes: 500,
+        });
+        prog.apply(TransferProgressUpdate::FileDone {
+            repo_id: "org/m".into(),
+            path: "a.bin".into(),
+            size: 600,
+        });
+        assert_eq!(prog.completed_bytes, 600);
+        assert_eq!(prog.total_bytes, 600);
+        assert_eq!(prog.progress_percent(), 100);
+        prog.apply(TransferProgressUpdate::FileSkipped {
+            repo_id: "org/m".into(),
+            path: "b.bin".into(),
+            size: 200,
+        });
+        assert_eq!(prog.completed_bytes, 800);
+        assert_eq!(prog.total_bytes, 800);
+        assert_eq!(prog.bytes_summary(), "800 B / 800 B");
+    }
+
+    #[test]
+    fn fail_stale_transfer_recovers_only_matching_active_generation() {
+        let mut core = BokkaModelsCore::default();
+        let (gen1, _cancel1) = core
+            .begin_transfer(ModelTransferKind::Sync, None)
+            .expect("sync starts");
+        // 別世代は無視
+        assert!(!core.fail_stale_transfer(gen1 + 1, BokkaModelsBanner::error("wrong")));
+        assert!(core.is_transfer_in_flight());
+
+        // 同一世代が未決済なら復旧する
+        assert!(core.fail_stale_transfer(gen1, BokkaModelsBanner::error("worker died")));
+        assert!(!core.is_transfer_in_flight());
+        assert_eq!(
+            core.banner.as_ref().map(|b| b.message.as_str()),
+            Some("worker died")
+        );
+
+        // 既に完了/復旧済みなら二重適用しない
+        assert!(!core.fail_stale_transfer(gen1, BokkaModelsBanner::error("dup")));
+    }
+
+    #[test]
+    fn sync_chain_guard_cancels_unfinished_run_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = vp_chains::ChainStore::at(tmp.path().to_path_buf());
+        let repo_root = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        let run = vp_chains::driver::begin_external(
+            &store,
+            &repo_root,
+            vp_chains::driver::BeginRequest {
+                chain_id: BOKKA_SYNC_CHAIN_ID.to_string(),
+                label: Some("Bokka Base · Sync".to_string()),
+                phases: vec!["Check Pins".into(), "Sync Models".into()],
+                slot: Some("bokka-sync".to_string()),
+                ttl_secs: Some(BOKKA_SYNC_LEASE_SECS),
+                notify_to: None,
+                max_rounds: None,
+            },
+        )
+        .unwrap();
+        {
+            let _guard = SyncChainGuard::new(store.clone(), Some(run.run_id.clone()));
+            // finish/fail せずに drop（abort/panic 相当）
+        }
+        let reloaded = store.load(&run.run_id).unwrap();
+        assert_eq!(reloaded.state, vp_chains::ChainRunState::Cancelled);
     }
 }

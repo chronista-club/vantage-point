@@ -30,8 +30,8 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 use vp_bokka::resident::{
-    ENV_INFER_URL, ResidentState, current_endpoint, normalize_status_liveness, normalized_base,
-    probe_models, read_status, resolve_infer_base_url, select_chat_model, touch,
+    ENV_INFER_URL, ResidentState, chat_model_rank, current_endpoint, normalize_status_liveness,
+    normalized_base, probe_models, read_status, resolve_infer_base_url, select_chat_model, touch,
     validate_loopback_url,
 };
 
@@ -667,30 +667,83 @@ pub(crate) struct BokkaChatStore {
     next_seq: u64,
 }
 
-/// 推論モデル名を解決する（`preferred_override` があれば優先し、
-/// `/v1/models` 内で完全一致・末尾名一致を探したうえで無ければ明示指定値をそのまま返す）。
-#[must_use]
+fn normalize_model_tail(tail_lower: &str) -> &str {
+    let stripped = tail_lower.strip_suffix(".gguf").unwrap_or(tail_lower);
+    stripped.strip_suffix("-gguf").unwrap_or(stripped)
+}
+
+/// 推論モデル名を解決する。
+///
+/// まず `chat_model_rank(m).is_some()` なチャット可能モデルのみに絞り込み（`mmproj` / `embedding` /
+/// `rerank` への誤マッチ防止）、`preferred_override` 指定時は以下の優先順位で照合する:
+/// 1. 完全一致
+/// 2. ASCII 小文字完全一致
+/// 3. 末尾セグメント完全一致（`-gguf` / `.gguf` 接尾辞正規化込み）
+/// 4. 末尾セグメントの前方一致（量子化サフィックス付きモデル名に対応、短名横取り禁止）
+///
+/// 明示指定が `/v1/models` のどのチャットモデルとも一致しない場合は生値を送らず案内エラーを返す。
 pub(crate) fn resolve_chat_model(
     available_models: &[String],
     preferred_override: Option<&str>,
-) -> Option<String> {
+) -> Result<String, String> {
+    let chat_models: Vec<&String> = available_models
+        .iter()
+        .filter(|m| chat_model_rank(m).is_some())
+        .collect();
+
     let trimmed_override = preferred_override.map(str::trim).filter(|s| !s.is_empty());
     if let Some(ov) = trimmed_override {
-        if let Some(exact) = available_models.iter().find(|m| m.as_str() == ov) {
-            return Some(exact.clone());
+        // 1. 完全一致
+        if let Some(exact) = chat_models.iter().find(|m| m.as_str() == ov) {
+            return Ok((*exact).clone());
         }
+        // 2. ASCII 小文字完全一致
         let ov_lower = ov.to_ascii_lowercase();
-        let ov_tail = ov_lower.rsplit('/').next().unwrap_or(&ov_lower);
-        if let Some(matched) = available_models.iter().find(|m| {
-            let ml = m.to_ascii_lowercase();
-            let mt = ml.rsplit('/').next().unwrap_or(&ml);
-            ml == ov_lower || mt == ov_tail || ml.contains(&ov_lower) || ov_lower.contains(mt)
-        }) {
-            return Some(matched.clone());
+        if let Some(ci) = chat_models
+            .iter()
+            .find(|m| m.to_ascii_lowercase() == ov_lower)
+        {
+            return Ok((*ci).clone());
         }
-        return Some(ov.to_string());
+        // 3. 末尾セグメント完全一致（-gguf / .gguf 接尾辞を正規化）
+        let ov_tail = ov_lower.rsplit('/').next().unwrap_or(&ov_lower);
+        let ov_norm = normalize_model_tail(ov_tail);
+        if !ov_norm.is_empty() {
+            if let Some(tail_match) = chat_models.iter().find(|m| {
+                let ml = m.to_ascii_lowercase();
+                let mt = ml.rsplit('/').next().unwrap_or(&ml);
+                normalize_model_tail(mt) == ov_norm
+            }) {
+                return Ok((*tail_match).clone());
+            }
+            // 4. 末尾セグメントの前方一致（例: ov = "plamo-3-0.8b-fin-instruct", loaded = "...-Q4_K_M"）
+            if let Some(prefix_match) = chat_models.iter().find(|m| {
+                let ml = m.to_ascii_lowercase();
+                let mt = ml.rsplit('/').next().unwrap_or(&ml);
+                normalize_model_tail(mt).starts_with(ov_norm)
+            }) {
+                return Ok((*prefix_match).clone());
+            }
+        }
+        let loaded = if chat_models.is_empty() {
+            "なし".to_string()
+        } else {
+            chat_models
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        return Err(format!(
+            "指定モデル「{ov}」は推論サーバー上にロードされていません（ロード中のチャットモデル: {loaded}）。対象モデルを読み込むか、ヘッダーの「×」で指定を解除してください。"
+        ));
     }
-    select_chat_model(available_models)
+
+    let owned: Vec<String> = chat_models.into_iter().cloned().collect();
+    select_chat_model(&owned).ok_or_else(|| {
+        "利用可能なチャットモデルが見つかりません。Bokka Base でモデル状態を確認してください。"
+            .to_string()
+    })
 }
 
 /// `begin_turn` が返したストリーミング実行に必要なスナップショット。
@@ -1143,14 +1196,8 @@ async fn stream_inner(
             ),
         ));
     }
-    let model =
-        resolve_chat_model(&probe.models, ticket.preferred_model.as_deref()).ok_or_else(|| {
-            (
-                None,
-                "利用可能なチャットモデルが見つかりません。Bokka Base でモデル状態を確認してください。"
-                    .to_string(),
-            )
-        })?;
+    let model = resolve_chat_model(&probe.models, ticket.preferred_model.as_deref())
+        .map_err(|err| (None, err))?;
     if tx.send(StreamEvent::Model(model.clone())).await.is_err() {
         return Ok(model);
     }
@@ -2647,28 +2694,52 @@ mod tests {
     #[test]
     fn resolve_chat_model_honors_override_and_propagates_to_turn_ticket() {
         let available = vec![
+            "pfnet/plamo-embedding-1b".to_string(),
+            "mmproj-model-f16.gguf".to_string(),
+            "bge-reranker-base".to_string(),
             "Way-plamo3-Q4_K_M".to_string(),
+            "plamo-3-0.8b-fin-instruct-Q4_K_M".to_string(),
             "Qwen3-1.7B-pfn-qfin".to_string(),
+            "foo".to_string(),
         ];
-        // override なしは通常の PLaMo 優先
+        // override なしは通常の PLaMo-3 instruct 優先（embedding / mmproj / rerank は除外）
         assert_eq!(
             resolve_chat_model(&available, None).as_deref(),
-            Some("Way-plamo3-Q4_K_M")
+            Ok("plamo-3-0.8b-fin-instruct-Q4_K_M")
         );
-        // 末尾名/部分一致でサーバー実在 ID へ解決
+        // 1. 完全一致
         assert_eq!(
-            resolve_chat_model(&available, Some("pfnet/Qwen3-1.7B-pfn-qfin")).as_deref(),
-            Some("Qwen3-1.7B-pfn-qfin")
+            resolve_chat_model(&available, Some("Qwen3-1.7B-pfn-qfin")).as_deref(),
+            Ok("Qwen3-1.7B-pfn-qfin")
         );
-        // /v1/models にまだ載っていない明示指定はそのまま返す
+        // 2. 小文字完全一致
+        assert_eq!(
+            resolve_chat_model(&available, Some("qwen3-1.7b-pfn-qfin")).as_deref(),
+            Ok("Qwen3-1.7B-pfn-qfin")
+        );
+        // 3. 末尾セグメント完全一致（-gguf / .gguf 正規化含む）
+        assert_eq!(
+            resolve_chat_model(&available, Some("pfnet/Qwen3-1.7B-pfn-qfin-gguf")).as_deref(),
+            Ok("Qwen3-1.7B-pfn-qfin")
+        );
+        // 4. 量子化サフィックスへの prefix 一致
         assert_eq!(
             resolve_chat_model(&available, Some("pfnet/plamo-3-0.8b-fin-instruct")).as_deref(),
-            Some("pfnet/plamo-3-0.8b-fin-instruct")
+            Ok("plamo-3-0.8b-fin-instruct-Q4_K_M")
         );
-        // 空白のみは無効扱い
+        // 短名横取り（"org/my-foo-model" が "foo" に誤マッチ）を拒否し、未ロード案内エラーを返す
+        let err_short =
+            resolve_chat_model(&available, Some("org/my-foo-model")).expect_err("must reject");
+        assert!(err_short.contains("org/my-foo-model"));
+        assert!(err_short.contains("Way-plamo3-Q4_K_M"));
+        // mmproj / embedding / rerank への誤マッチを拒否
+        assert!(resolve_chat_model(&available, Some("pfnet/plamo-embedding-1b")).is_err());
+        assert!(resolve_chat_model(&available, Some("mmproj-model-f16")).is_err());
+        assert!(resolve_chat_model(&available, Some("bge-reranker-base")).is_err());
+        // 空白のみは無効扱い（通常解決へフォールバック）
         assert_eq!(
             resolve_chat_model(&available, Some("   ")).as_deref(),
-            Some("Way-plamo3-Q4_K_M")
+            Ok("plamo-3-0.8b-fin-instruct-Q4_K_M")
         );
 
         let mut store = BokkaChatStore::default();

@@ -21,10 +21,8 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
-#[cfg(test)]
-use vp_bokka::overview::ModelPill;
 use vp_bokka::overview::{BokkaOverview, ModelRow};
-use vp_bokka::resident::{ResidentState, ResidentStatus};
+use vp_bokka::resident::{ResidentState, ResidentStatus, chat_model_rank};
 use vp_bokka::{BokkaRole, RoleStates};
 use vp_chains::{ChainRun, ChainRunState};
 
@@ -84,18 +82,6 @@ pub(crate) struct WorldTransitionPlan {
     pub(crate) corrected_selection: Option<WorldSelection>,
     /// `BokkaBase` / `BokkaRole` の履歴更新のため Chain runs を取り直すか。
     pub(crate) refresh_chains: bool,
-}
-
-/// モデルピルの表示バリアント（`World Center` のモデル一覧用）。
-#[cfg(test)]
-#[must_use]
-pub(crate) const fn bokka_model_pill_variant(pill: ModelPill) -> CreoPillVariant {
-    match pill {
-        ModelPill::Active => CreoPillVariant::Success,
-        ModelPill::Synced => CreoPillVariant::Info,
-        ModelPill::NotInstalled => CreoPillVariant::Warning,
-        ModelPill::Unmanaged => CreoPillVariant::Neutral,
-    }
 }
 
 /// 役割ノードの短い英語表示名（3 段ツリー・Center 見出し用）。
@@ -427,18 +413,13 @@ pub(crate) fn reconcile_lanes_after_load(
     plan
 }
 
-/// モデル一覧を Chat 系 / Embedding 系に分ける（表示用）。
+/// モデル一覧を Chat 系 / Embedding 系に分ける（単一正本: `bokka_models::is_embed_model_row`）。
 #[must_use]
 pub(crate) fn split_models_by_kind(models: &[ModelRow]) -> (Vec<&ModelRow>, Vec<&ModelRow>) {
     let mut chat = Vec::new();
     let mut embed = Vec::new();
     for row in models {
-        let is_embed = row.name.to_ascii_lowercase().contains("embed")
-            || row
-                .repo_id
-                .as_deref()
-                .is_some_and(|id| id.to_ascii_lowercase().contains("embed"));
-        if is_embed {
+        if super::bokka_models::is_embed_model_row(row) {
             embed.push(row);
         } else {
             chat.push(row);
@@ -807,6 +788,7 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
     let chat_keys: Vec<String> = chat_models
         .iter()
         .map(|row| super::bokka_models::model_lab_key(row))
+        .filter(|key| chat_model_rank(key).is_some())
         .collect();
     shell
         .bokka_models
@@ -899,6 +881,11 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
                 .size(CreoButtonSize::S)
                 .disabled(sync_in_flight)
                 .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    if shell.bokka_models.core.active_tab
+                        != super::bokka_models::BokkaBaseTab::Models
+                    {
+                        shell.select_bokka_base_tab(super::bokka_models::BokkaBaseTab::Models, cx);
+                    }
                     shell.trigger_bokka_sync(cx);
                 })),
             ),
@@ -1083,11 +1070,18 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
             // 対話常駐型 `Bokka Chat` カード（先頭）
             let chat_generating = shell.bokka_chat.is_generating();
             let chat_session_count = shell.bokka_chat.store.sessions().len();
-            let chat_model_label = resident
-                .and_then(|s| s.chat_model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("未割当");
+            let chat_model_label = shell
+                .bokka_chat
+                .preferred_model_override()
+                .map(|ov| format!("指定: {ov}"))
+                .unwrap_or_else(|| {
+                    resident
+                        .and_then(|s| s.chat_model.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("未割当")
+                        .to_string()
+                });
             let chat_status_label = if chat_generating {
                 "生成中"
             } else if resident.is_some_and(|s| s.state == ResidentState::Ready) {
@@ -2407,26 +2401,6 @@ mod tests {
     }
 
     #[test]
-    fn bokka_model_pill_variant_maps_all_variants() {
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::Active),
-            CreoPillVariant::Success
-        );
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::Synced),
-            CreoPillVariant::Info
-        );
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::NotInstalled),
-            CreoPillVariant::Warning
-        );
-        assert_eq!(
-            bokka_model_pill_variant(ModelPill::Unmanaged),
-            CreoPillVariant::Neutral
-        );
-    }
-
-    #[test]
     fn role_status_and_presence_reflect_dependency_and_resident_state() {
         let mut ready = ResidentStatus::new(ResidentState::Ready, "llama-server", "ok");
         ready.chat_model = Some("plamo-2-1b".into());
@@ -2487,12 +2461,36 @@ mod tests {
                 bytes: 2_000,
                 source: "pin".into(),
             },
+            ModelRow {
+                name: "BAAI/bge-m3".into(),
+                repo_id: Some("BAAI/bge-m3".into()),
+                pill: ModelPill::Synced,
+                bytes: 3_000,
+                source: "pin".into(),
+            },
+            ModelRow {
+                name: "intfloat/e5-small".into(),
+                repo_id: Some("intfloat/e5-small".into()),
+                pill: ModelPill::Synced,
+                bytes: 4_000,
+                source: "pin".into(),
+            },
+            ModelRow {
+                name: "BAAI/bge-reranker-base".into(),
+                repo_id: Some("BAAI/bge-reranker-base".into()),
+                pill: ModelPill::Synced,
+                bytes: 5_000,
+                source: "pin".into(),
+            },
         ];
         let (chat, embed) = split_models_by_kind(&models);
         assert_eq!(chat.len(), 1);
-        assert_eq!(embed.len(), 1);
+        assert_eq!(embed.len(), 4);
         assert_eq!(chat[0].name, "pfnet/plamo-2-1b");
-        assert_eq!(embed[0].name, "pfnet/plamo-embedding-1b");
+        assert!(embed.iter().any(|r| r.name == "pfnet/plamo-embedding-1b"));
+        assert!(embed.iter().any(|r| r.name == "BAAI/bge-m3"));
+        assert!(embed.iter().any(|r| r.name == "intfloat/e5-small"));
+        assert!(embed.iter().any(|r| r.name == "BAAI/bge-reranker-base"));
 
         let runs = vec![
             make_run(
