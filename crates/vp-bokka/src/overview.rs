@@ -76,13 +76,6 @@ pub fn role_views(states: RoleStates) -> Vec<RoleView> {
         .collect()
 }
 
-fn strip_gguf_suffix(s: &str) -> &str {
-    s.strip_suffix(".gguf")
-        .or_else(|| s.strip_suffix("-gguf"))
-        .or_else(|| s.strip_suffix("_gguf"))
-        .unwrap_or(s)
-}
-
 fn server_models(status: Option<&ResidentStatus>) -> Vec<&str> {
     let Some(s) = status.filter(|s| s.state == ResidentState::Ready) else {
         return Vec::new();
@@ -90,7 +83,11 @@ fn server_models(status: Option<&ResidentStatus>) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for id in &s.available_models {
         let trimmed = id.trim();
-        if !trimmed.is_empty() && !out.contains(&trimmed) {
+        if !trimmed.is_empty()
+            && !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
             out.push(trimmed);
         }
     }
@@ -103,73 +100,12 @@ fn server_models(status: Option<&ResidentStatus>) -> Vec<&str> {
     out
 }
 
-fn model_id_matches(row_name: &str, server_id: &str) -> bool {
-    let server_lower = server_id.trim().to_ascii_lowercase();
-    let row_lower = row_name.trim().to_ascii_lowercase();
-    if server_lower.is_empty() || row_lower.is_empty() {
-        return false;
-    }
-    // embedding / mmproj とチャット行の誤マッチを防ぐ
-    if crate::resident::is_embedding_model_id(&server_lower)
-        != crate::resident::is_embedding_model_id(&row_lower)
-    {
-        return false;
-    }
-    if server_lower.contains("mmproj") != row_lower.contains("mmproj") {
-        return false;
-    }
-    if row_lower == server_lower {
-        return true;
-    }
-    let row_tail = row_lower.rsplit('/').next().unwrap_or(&row_lower);
-    let row_tail_norm = strip_gguf_suffix(row_tail);
-    let server_tail = server_lower.rsplit('/').next().unwrap_or(&server_lower);
-    let server_tail_norm = strip_gguf_suffix(server_tail);
-    if !row_tail_norm.is_empty() && row_tail_norm == server_tail_norm {
-        return true;
-    }
-    if let Some((parent, _)) = row_lower.split_once('/') {
-        let parent_norm = strip_gguf_suffix(parent);
-        if !parent_norm.is_empty() && parent_norm == server_tail_norm {
-            return true;
-        }
-    }
-    row_lower.contains(&server_lower) || server_lower.contains(row_tail_norm)
-}
-
-fn active_matches(
-    name: &str,
-    path: Option<&Path>,
-    status: Option<&ResidentStatus>,
-    live_models: &[&str],
-    matched_server_ids: &mut [bool],
-) -> bool {
-    let Some(s) = status.filter(|s| s.state == ResidentState::Ready) else {
-        return false;
-    };
-    let mut matched = false;
-    if let (Some(p), Some(mp)) = (path, s.model_path.as_deref())
-        && p == Path::new(mp)
-    {
-        matched = true;
-        if let Some(chat) = s.chat_model.as_deref().map(str::trim) {
-            for (idx, id) in live_models.iter().enumerate() {
-                if id.eq_ignore_ascii_case(chat) {
-                    matched_server_ids[idx] = true;
-                }
-            }
-        }
-    }
-    for (idx, id) in live_models.iter().enumerate() {
-        if model_id_matches(name, id) {
-            matched_server_ids[idx] = true;
-            matched = true;
-        }
-    }
-    matched
-}
-
 /// モデル行を組む（calculation）。pin → 山小屋の非管理 → 検出 `.gguf` → 推論先の順。
+///
+/// - 未取得（`installed.is_none()`）の `pin` 行は `Active` に昇格させず `NotInstalled` を維持する。
+/// - 1 つのサーバーモデル ID は最大 1 つのローカル行へ 1 対 1 で割り当てる
+///   （優先度: `status.model_path` 完全一致 → `gguf` の上位ランク一致 → インストール済み `pin`/`shelter` の上位ランク一致）。
+/// - どのローカル行にも消費されなかった `/v1/models` の ID は `source: "server"` / `Active` で追加する。
 #[must_use]
 pub fn model_rows(
     pins: &[PinEntry],
@@ -177,33 +113,27 @@ pub fn model_rows(
     gguf: &[GgufCandidate],
     status: Option<&ResidentStatus>,
 ) -> Vec<ModelRow> {
-    let live_models = server_models(status);
-    let mut matched_server_ids = vec![false; live_models.len()];
-    let mut rows = Vec::new();
+    let mut rows: Vec<ModelRow> = Vec::new();
+    let mut row_paths: Vec<Option<&Path>> = Vec::new();
+    let mut eligible_for_active: Vec<bool> = Vec::new();
+
     for pin in pins {
         let installed = local
             .iter()
             .find(|e| e.managed && e.repo_id.as_deref() == Some(pin.repo_id.as_str()));
-        let pill = if active_matches(
-            &pin.repo_id,
-            installed.map(|e| e.path.as_path()),
-            status,
-            &live_models,
-            &mut matched_server_ids,
-        ) {
-            ModelPill::Active
-        } else if installed.is_some() {
-            ModelPill::Synced
-        } else {
-            ModelPill::NotInstalled
-        };
         rows.push(ModelRow {
             name: pin.repo_id.clone(),
             repo_id: Some(pin.repo_id.clone()),
-            pill,
+            pill: if installed.is_some() {
+                ModelPill::Synced
+            } else {
+                ModelPill::NotInstalled
+            },
             bytes: installed.map_or(0, |e| e.total_bytes),
             source: "pin".to_string(),
         });
+        row_paths.push(installed.map(|e| e.path.as_path()));
+        eligible_for_active.push(installed.is_some());
     }
     for entry in local {
         let pinned = entry
@@ -217,63 +147,143 @@ pub fn model_rows(
             .repo_id
             .clone()
             .unwrap_or_else(|| entry.dir_name.clone());
-        let pill = if active_matches(
-            &name,
-            Some(&entry.path),
-            status,
-            &live_models,
-            &mut matched_server_ids,
-        ) {
-            ModelPill::Active
-        } else if entry.managed {
-            ModelPill::Synced
-        } else {
-            ModelPill::Unmanaged
-        };
         rows.push(ModelRow {
             name,
             repo_id: entry.repo_id.clone(),
-            pill,
+            pill: if entry.managed {
+                ModelPill::Synced
+            } else {
+                ModelPill::Unmanaged
+            },
             bytes: entry.total_bytes,
             source: "shelter".to_string(),
         });
+        row_paths.push(Some(&entry.path));
+        eligible_for_active.push(true);
     }
     for cand in gguf {
-        let pill = if active_matches(
-            &cand.name,
-            Some(&cand.path),
-            status,
-            &live_models,
-            &mut matched_server_ids,
-        ) {
-            ModelPill::Active
-        } else {
-            ModelPill::Unmanaged
-        };
         rows.push(ModelRow {
             name: cand.name.clone(),
             repo_id: None,
-            pill,
+            pill: ModelPill::Unmanaged,
             bytes: cand.bytes,
             source: "gguf".to_string(),
         });
+        row_paths.push(Some(&cand.path));
+        eligible_for_active.push(true);
     }
-    // 既存のどの行にも一致しなかった /v1/models の全モデルを重複なく Active として追加する。
-    let mut added = std::collections::BTreeSet::new();
-    for (idx, id) in live_models.iter().enumerate() {
-        if matched_server_ids[idx] {
-            continue;
+
+    if let Some(s) = status.filter(|s| s.state == ResidentState::Ready) {
+        let live_models = server_models(Some(s));
+        let mut consumed_server = vec![false; live_models.len()];
+        let mut assigned_row = vec![false; rows.len()];
+
+        // 優先度 1: status.model_path 完全一致
+        if let Some(mp) = s.model_path.as_deref() {
+            let mp_path = Path::new(mp);
+            for r_idx in 0..rows.len() {
+                if !eligible_for_active[r_idx] || assigned_row[r_idx] {
+                    continue;
+                }
+                if row_paths[r_idx] == Some(mp_path) {
+                    rows[r_idx].pill = ModelPill::Active;
+                    assigned_row[r_idx] = true;
+                    let best_srv = live_models
+                        .iter()
+                        .enumerate()
+                        .filter(|(si, _)| !consumed_server[*si])
+                        .filter_map(|(si, id)| {
+                            crate::resident::match_server_model_rank(id, &rows[r_idx].name)
+                                .map(|rank| (rank, si))
+                        })
+                        .min_by_key(|(rank, si)| (*rank, *si))
+                        .map(|(_, si)| si)
+                        .or_else(|| {
+                            let chat = s.chat_model.as_deref().map(str::trim)?;
+                            live_models
+                                .iter()
+                                .enumerate()
+                                .find(|(si, id)| {
+                                    !consumed_server[*si] && id.eq_ignore_ascii_case(chat)
+                                })
+                                .map(|(si, _)| si)
+                        });
+                    if let Some(si) = best_srv {
+                        consumed_server[si] = true;
+                    }
+                }
+            }
         }
-        if added.insert(id.to_ascii_lowercase()) {
-            rows.push(ModelRow {
-                name: (*id).to_string(),
-                repo_id: None,
-                pill: ModelPill::Active,
-                bytes: 0,
-                source: "server".to_string(),
-            });
+
+        // 優先度 2: gguf の上位ランク一致（1 対 1 消費）
+        let mut gguf_pairs: Vec<(u8, usize, usize)> = Vec::new();
+        for (r_idx, row) in rows.iter().enumerate() {
+            if !eligible_for_active[r_idx] || assigned_row[r_idx] || row.source != "gguf" {
+                continue;
+            }
+            for (s_idx, id) in live_models.iter().enumerate() {
+                if consumed_server[s_idx] {
+                    continue;
+                }
+                if let Some(rank) = crate::resident::match_server_model_rank(id, &row.name) {
+                    gguf_pairs.push((rank, r_idx, s_idx));
+                }
+            }
+        }
+        gguf_pairs.sort_unstable();
+        for (_, r_idx, s_idx) in gguf_pairs {
+            if !assigned_row[r_idx] && !consumed_server[s_idx] {
+                rows[r_idx].pill = ModelPill::Active;
+                assigned_row[r_idx] = true;
+                consumed_server[s_idx] = true;
+            }
+        }
+
+        // 優先度 3: インストール済み pin / shelter の上位ランク一致（1 対 1 消費）
+        let mut local_pairs: Vec<(u8, usize, usize)> = Vec::new();
+        for (r_idx, row) in rows.iter().enumerate() {
+            if !eligible_for_active[r_idx]
+                || assigned_row[r_idx]
+                || !matches!(row.source.as_str(), "pin" | "shelter")
+            {
+                continue;
+            }
+            for (s_idx, id) in live_models.iter().enumerate() {
+                if consumed_server[s_idx] {
+                    continue;
+                }
+                if let Some(rank) = crate::resident::match_server_model_rank(id, &row.name) {
+                    local_pairs.push((rank, r_idx, s_idx));
+                }
+            }
+        }
+        local_pairs.sort_unstable();
+        for (_, r_idx, s_idx) in local_pairs {
+            if !assigned_row[r_idx] && !consumed_server[s_idx] {
+                rows[r_idx].pill = ModelPill::Active;
+                assigned_row[r_idx] = true;
+                consumed_server[s_idx] = true;
+            }
+        }
+
+        // 既存のどのローカル行にも消費されなかった /v1/models を重複なく Active として追加する。
+        let mut added = std::collections::BTreeSet::new();
+        for (s_idx, id) in live_models.iter().enumerate() {
+            if consumed_server[s_idx] {
+                continue;
+            }
+            if added.insert(id.to_ascii_lowercase()) {
+                rows.push(ModelRow {
+                    name: (*id).to_string(),
+                    repo_id: None,
+                    pill: ModelPill::Active,
+                    bytes: 0,
+                    source: "server".to_string(),
+                });
+            }
         }
     }
+
     // Active を先頭に寄せ、Active 同士は chat_model_rank 順（PLaMo 第一、embedding 等は後方）で安定ソート。
     rows.sort_by_key(|r| {
         if r.pill == ModelPill::Active {
@@ -506,7 +516,7 @@ mod tests {
             name: "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M".into(),
             bytes: 30,
         }];
-        let mut st = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        let mut st = ResidentStatus::new(ResidentState::Ready, "existing", "ok");
         st.chat_model = Some("way-sft-plamo-3-8b-chat".into());
         st.available_models = vec![
             "text-embedding-nomic-embed-text-v1.5".into(),
@@ -548,18 +558,34 @@ mod tests {
     }
 
     #[test]
-    fn model_id_matches_blocks_embedding_and_mmproj_cross_matches() {
-        assert!(!model_id_matches(
-            "pfnet/plamo-3-0.8b-fin-instruct",
-            "text-embedding-plamo-3-0.8b"
-        ));
-        assert!(!model_id_matches(
-            "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
-            "mmproj-plamo-3-8b-chat"
-        ));
-        assert!(model_id_matches(
-            "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
-            "way-sft-plamo-3-8b-chat"
-        ));
+    fn model_rows_keeps_uninstalled_pin_not_installed_and_consumes_one_to_one() {
+        let pins = vec![PinEntry::new("pfnet/Qwen3-4B", None)];
+        // 未取得 pin と同じモデルがサーバーに載っていても NotInstalled を維持し pins_synced は false
+        let local_entries = vec![local("Qwen3-4B", Some("org/Qwen3-4B"), false, 40)];
+        let gguf = vec![GgufCandidate {
+            path: PathBuf::from("/lm/Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M.gguf"),
+            name: "Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M".into(),
+            bytes: 30,
+        }];
+        let mut st = ResidentStatus::new(ResidentState::Ready, "existing", "ok");
+        st.chat_model = Some("pfnet/Qwen3-4B".into());
+        st.available_models = vec!["pfnet/Qwen3-4B".into()];
+
+        let rows = model_rows(&pins, &local_entries, &gguf, Some(&st));
+        let summary: Vec<(&str, ModelPill, &str)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.pill, r.source.as_str()))
+            .collect();
+        // 1 つの server_id ("pfnet/Qwen3-4B") は gguf 1 行だけに消費され、
+        // 未取得 pin は NotInstalled、shelter 行は Unmanaged のまま残る
+        assert_eq!(
+            summary,
+            vec![
+                ("Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M", ModelPill::Active, "gguf"),
+                ("pfnet/Qwen3-4B", ModelPill::NotInstalled, "pin"),
+                ("org/Qwen3-4B", ModelPill::Unmanaged, "shelter"),
+            ]
+        );
+        assert!(!pins_synced(&rows));
     }
 }

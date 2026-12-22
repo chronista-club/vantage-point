@@ -373,11 +373,11 @@ pub(crate) fn is_stored_only_row(row: &ModelRow) -> bool {
         && matches!(row.pill, ModelPill::Synced | ModelPill::Unmanaged)
 }
 
-/// `Chat で試す` を無効化すべきか（未取得・未ロードの `pin` / `shelter` 行は即実行不可）。
+/// `Chat で試す` を無効化すべきか（未ロードまたはチャット非対応モデルは即実行不可）。
 #[must_use]
 pub(crate) fn is_try_chat_disabled(row: &ModelRow) -> bool {
-    row.pill == ModelPill::NotInstalled
-        || (matches!(row.source.as_str(), "pin" | "shelter") && row.pill != ModelPill::Active)
+    row.pill != ModelPill::Active
+        || vp_bokka::resident::chat_model_rank(&model_lab_key(row)).is_none()
 }
 
 /// モデル行が Embedding 系かどうか（`vp-bokka` の判定を共用）。
@@ -503,22 +503,25 @@ impl BokkaModelsCore {
     }
 
     /// `Active`（`/v1/models` 上で即実行可能）なチャットモデルを優先して Lab 比較の既定選択にする。
-    /// ユーザーがまだ手動トグルしていない間に `Active` モデルが見つかり、かつ現在の選択が未ロードだけなら
-    /// `Active` 側（上位 `DEFAULT_LAB_SELECTION_LIMIT` 件）へ自動差し替えする。
+    /// ユーザーがまだ手動トグルしていない間に `Active` モデルが見つかったときは、非 `Active` を除外しつつ
+    /// 重複なく `DEFAULT_LAB_SELECTION_LIMIT`（2 件）に達するまで `Active` 先頭から補充・更新する。
     /// `mmproj` や embedding / rerank 系は安全側で除外する。
     pub(crate) fn seed_lab_defaults_if_needed(
         &mut self,
         active_chat_keys: &[String],
         fallback_chat_keys: &[String],
     ) {
-        let valid_active: Vec<&String> = active_chat_keys
-            .iter()
-            .filter(|key| vp_bokka::resident::chat_model_rank(key).is_some())
-            .collect();
-        let valid_fallback: Vec<&String> = fallback_chat_keys
-            .iter()
-            .filter(|key| vp_bokka::resident::chat_model_rank(key).is_some())
-            .collect();
+        let dedup_valid = |keys: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for key in keys {
+                if vp_bokka::resident::chat_model_rank(key).is_some() && !out.contains(key) {
+                    out.push(key.clone());
+                }
+            }
+            out
+        };
+        let valid_active = dedup_valid(active_chat_keys);
+        let valid_fallback = dedup_valid(fallback_chat_keys);
 
         if !self.lab_defaults_initialized {
             let source = if !valid_active.is_empty() {
@@ -531,21 +534,19 @@ impl BokkaModelsCore {
             }
             self.lab_defaults_initialized = true;
             for key in source.iter().take(DEFAULT_LAB_SELECTION_LIMIT) {
-                self.lab_selected_models.insert((*key).clone());
+                self.lab_selected_models.insert(key.clone());
             }
             return;
         }
 
         if !self.lab_selection_user_touched && !valid_active.is_empty() {
-            let has_any_active = self
-                .lab_selected_models
+            let target: BTreeSet<String> = valid_active
                 .iter()
-                .any(|sel| valid_active.iter().any(|act| act.as_str() == sel.as_str()));
-            if !has_any_active {
-                self.lab_selected_models.clear();
-                for key in valid_active.iter().take(DEFAULT_LAB_SELECTION_LIMIT) {
-                    self.lab_selected_models.insert((*key).clone());
-                }
+                .take(DEFAULT_LAB_SELECTION_LIMIT)
+                .cloned()
+                .collect();
+            if self.lab_selected_models != target {
+                self.lab_selected_models = target;
             }
         }
     }
@@ -835,6 +836,16 @@ impl VpShell {
     }
 
     pub(crate) fn toggle_bokka_lab_model(&mut self, model_key: &str, cx: &mut Context<Self>) {
+        if !self.bokka_models.core.is_lab_selected(model_key)
+            && self.bokka_models.core.lab_selected_models.len() >= super::bokka_lab::MAX_LAB_MODELS
+        {
+            self.bokka_models.core.banner = Some(BokkaModelsBanner::info(format!(
+                "比較対象は最大 {} モデルまで選択できます（既存のモデルを解除してから追加してください）",
+                super::bokka_lab::MAX_LAB_MODELS
+            )));
+            cx.notify();
+            return;
+        }
         let _ = self.bokka_models.core.toggle_lab_model(model_key);
         cx.notify();
     }
@@ -2301,6 +2312,38 @@ mod tests {
         core2.seed_lab_defaults_if_needed(&active, &unloaded);
         assert!(core2.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));
         assert!(!core2.is_lab_selected("qwen3.8-27b-mlx"));
+
+        // Active 1 件 → 6 件増加・重複キー・片方アンロードに追従する
+        let mut core3 = BokkaModelsCore::default();
+        core3.seed_lab_defaults_if_needed(&["qwen3.8-27b-mlx".to_string()], &unloaded);
+        assert_eq!(core3.lab_selected_models.len(), 1);
+        assert!(core3.is_lab_selected("qwen3.8-27b-mlx"));
+        core3.seed_lab_defaults_if_needed(
+            &[
+                "qwen3.8-27b-mlx".to_string(),
+                "qwen3.8-27b-mlx".to_string(),
+                "google/gemma-4-e4b".to_string(),
+                "openai/gpt-oss-20b".to_string(),
+                "qwen/qwen2.5-coder-14b".to_string(),
+                "llama-3.2-3b".to_string(),
+            ],
+            &unloaded,
+        );
+        assert_eq!(core3.lab_selected_models.len(), 2);
+        assert!(core3.is_lab_selected("qwen3.8-27b-mlx"));
+        assert!(core3.is_lab_selected("google/gemma-4-e4b"));
+        // 片方アンロードされたら残った Active + 次の Active へ自動更新
+        core3.seed_lab_defaults_if_needed(
+            &[
+                "qwen3.8-27b-mlx".to_string(),
+                "openai/gpt-oss-20b".to_string(),
+            ],
+            &unloaded,
+        );
+        assert_eq!(core3.lab_selected_models.len(), 2);
+        assert!(core3.is_lab_selected("qwen3.8-27b-mlx"));
+        assert!(core3.is_lab_selected("openai/gpt-oss-20b"));
+        assert!(!core3.is_lab_selected("google/gemma-4-e4b"));
     }
 
     #[test]
@@ -2317,6 +2360,13 @@ mod tests {
         let shelter_unmanaged = row("local-sf", None, ModelPill::Unmanaged, "shelter");
         assert!(is_stored_only_row(&shelter_unmanaged));
         assert!(is_try_chat_disabled(&shelter_unmanaged));
+
+        let gguf_unloaded = row("local/qwen3-4b.gguf", None, ModelPill::Unmanaged, "gguf");
+        assert!(!is_stored_only_row(&gguf_unloaded));
+        assert!(is_try_chat_disabled(&gguf_unloaded));
+
+        let mmproj_active = row("mmproj-qwen3-4b.gguf", None, ModelPill::Active, "server");
+        assert!(is_try_chat_disabled(&mmproj_active));
 
         let pin_active = row(
             "pfnet/plamo-3-0.8b-fin-instruct",

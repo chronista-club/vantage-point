@@ -414,6 +414,7 @@ pub(crate) fn reconcile_lanes_after_load(
 }
 
 /// モデル一覧を Chat 系 / Embedding 系に分ける（単一正本: `bokka_models::is_embed_model_row`）。
+/// `mmproj` 等のチャット非対応・非 Embedding 行はどちらからも除外する。
 #[must_use]
 pub(crate) fn split_models_by_kind(models: &[ModelRow]) -> (Vec<&ModelRow>, Vec<&ModelRow>) {
     let mut chat = Vec::new();
@@ -421,7 +422,7 @@ pub(crate) fn split_models_by_kind(models: &[ModelRow]) -> (Vec<&ModelRow>, Vec<
     for row in models {
         if super::bokka_models::is_embed_model_row(row) {
             embed.push(row);
-        } else {
+        } else if chat_model_rank(&super::bokka_models::model_lab_key(row)).is_some() {
             chat.push(row);
         }
     }
@@ -796,10 +797,12 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
         .map(|row| super::bokka_models::model_lab_key(row))
         .filter(|key| chat_model_rank(key).is_some())
         .collect();
-    shell
-        .bokka_models
-        .core
-        .seed_lab_defaults_if_needed(&active_chat_keys, &chat_keys);
+    if !shell.bokka_lab.core.running {
+        shell
+            .bokka_models
+            .core
+            .seed_lab_defaults_if_needed(&active_chat_keys, &chat_keys);
+    }
 
     let (avatar, bubble) =
         render_bokka_avatar_with_bubble("world-center-bokka-avatar", shell, &overview, &theme, cx);
@@ -2487,6 +2490,13 @@ mod tests {
                 pill: ModelPill::Synced,
                 bytes: 5_000,
                 source: "pin".into(),
+            },
+            ModelRow {
+                name: "mmproj-Qwen3-VL-4B.gguf".into(),
+                repo_id: None,
+                pill: ModelPill::Active,
+                bytes: 6_000,
+                source: "server".into(),
             },
         ];
         let (chat, embed) = split_models_by_kind(&models);

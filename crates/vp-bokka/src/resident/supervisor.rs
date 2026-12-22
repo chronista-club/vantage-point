@@ -8,6 +8,7 @@
 //! - `VP_BOKKA_IDLE_TTL_SECS` > 0 の時だけ、最後の推論からその秒数で降ろす（次の推論で起き直す）。
 //! - 自分で起こした子は `kill_on_drop`。daemon が落ちて孤児になった常駐は、次の起動で `Resident` として拾う。
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -93,7 +94,7 @@ struct SignificantStatus<'a> {
     backend: &'a str,
     endpoint: Option<&'a str>,
     chat_model: Option<&'a str>,
-    available_models: &'a [String],
+    available_models: BTreeSet<&'a str>,
     pid: Option<u32>,
     message: &'a str,
 }
@@ -104,7 +105,12 @@ fn significant(s: &ResidentStatus) -> SignificantStatus<'_> {
         backend: &s.backend,
         endpoint: s.endpoint.as_deref(),
         chat_model: s.chat_model.as_deref(),
-        available_models: &s.available_models,
+        available_models: s
+            .available_models
+            .iter()
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+            .collect(),
         pid: s.pid,
         message: &s.message,
     }
@@ -430,19 +436,25 @@ impl Supervisor {
             }
             return (inputs, reuse);
         }
-        let resident = probe_models(&loopback_base_for_port(s.port), PROBE_TIMEOUT).await;
-        inputs.resident_alive = resident.ok;
-        if resident.ok {
-            return (inputs, Some(resident));
-        }
+        let resident_base = loopback_base_for_port(s.port);
+        let resident = probe_models(&resident_base, PROBE_TIMEOUT).await;
         for port in PROBE_PORTS {
-            let p = probe_models(&loopback_base_for_port(*port), PROBE_TIMEOUT).await;
+            let candidate_base = loopback_base_for_port(*port);
+            if candidate_base == resident_base {
+                continue;
+            }
+            let p = probe_models(&candidate_base, PROBE_TIMEOUT).await;
             // チャットモデルが載っていないサーバーは「使える既存」と見なさない。
             if p.ok && select_chat_model(&p.models).is_some() {
                 inputs.probed_url = Some(p.endpoint.clone());
                 reuse = Some(p);
                 break;
             }
+        }
+        // 孤児 Resident 稼働中でも、自己ポート以外の PROBE_PORTS にチャット対応サーバーがあれば優先する。
+        if inputs.probed_url.is_none() && resident.ok {
+            inputs.resident_alive = true;
+            return (inputs, Some(resident));
         }
         let exists = |p: &std::path::Path| p.is_file();
         inputs.llama_server = detect_llama_server(|k| std::env::var(k).ok(), exists);
@@ -565,23 +577,30 @@ impl Supervisor {
         {
             self.last_external_probe_at = Some(Instant::now());
             for port in PROBE_PORTS {
-                let ext = probe_models(&loopback_base_for_port(*port), PROBE_TIMEOUT).await;
+                let candidate_base = loopback_base_for_port(*port);
+                if candidate_base == base {
+                    continue;
+                }
+                let ext = probe_models(&candidate_base, PROBE_TIMEOUT).await;
                 if should_switch_to_external(self.cfg.settings.override_url.as_deref(), &base, &ext)
                 {
                     tracing::info!(
                         "bokka-resident: 外部推論サーバー {} を検出したため自前 llama-server を停止して切り替えます",
                         ext.endpoint
                     );
-                    self.stop_child().await;
                     publish_endpoint(Some(ext.endpoint.clone()));
                     self.failures = 0;
-                    self.write(Self::ready_status(
-                        "external",
+                    self.idle_at_secs = None;
+                    self.next_spawn_at = None;
+                    let st = Self::ready_status(
+                        "existing",
                         Some(ExistingSource::Probed),
                         &ext,
                         None,
                         None,
-                    ));
+                    );
+                    self.write(st);
+                    self.stop_child().await;
                     return;
                 }
             }
@@ -805,11 +824,36 @@ mod tests {
 
     #[test]
     fn significant_detects_available_models_changes() {
-        let mut a = ResidentStatus::new(ResidentState::Ready, "external", "ok");
-        a.available_models = vec!["qwen3.8-27b-mlx".into()];
-        let mut b = a.clone();
-        assert_eq!(significant(&a), significant(&b));
-        b.available_models.push("google/gemma-4-e4b".into());
-        assert_ne!(significant(&a), significant(&b));
+        let mut a = ResidentStatus::new(ResidentState::Ready, "existing", "ok");
+        a.available_models = vec!["qwen3.8-27b-mlx".into(), "google/gemma-4-e4b".into()];
+        let mut reordered = a.clone();
+        reordered.available_models = vec![
+            " google/gemma-4-e4b ".into(),
+            "".into(),
+            "qwen3.8-27b-mlx".into(),
+        ];
+        // 応答順序違い・前後空白・空文字では書き直さない
+        assert_eq!(significant(&a), significant(&reordered));
+
+        let mut added = a.clone();
+        added.available_models.push("openai/gpt-oss-20b".into());
+        assert_ne!(significant(&a), significant(&added));
+
+        let st = Supervisor::ready_status(
+            "existing",
+            Some(ExistingSource::Probed),
+            &ProbeResult {
+                endpoint: "http://127.0.0.1:1234".into(),
+                ok: true,
+                latency_ms: Some(4),
+                models: vec!["qwen3.8-27b-mlx".into()],
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(st.backend, "existing");
+        assert_eq!(st.source, Some(ExistingSource::Probed));
+        assert_eq!(st.available_models, vec!["qwen3.8-27b-mlx".to_string()]);
     }
 }
