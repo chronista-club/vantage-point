@@ -1,4 +1,5 @@
 pub mod bokka_acp;
+pub mod bokka_acp_profiles;
 pub mod capability;
 pub mod cli;
 pub mod commands;

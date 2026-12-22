@@ -34,6 +34,10 @@ use vp_bokka::resident::{
     read_status, resolve_infer_base_url, select_chat_model, validate_loopback_url,
 };
 
+use crate::bokka_acp_profiles::{
+    BokkaProfile, BokkaProfileRegistry, DEFAULT_PROFILE_ID, DEFAULT_SYSTEM_PROMPT,
+};
+
 pub const SESSIONS_REL_DIR: &str = "bokka-acp/sessions";
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_TOKENS: u32 = 1024;
@@ -53,15 +57,14 @@ const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 
 const CONFIG_ID_MODEL: &str = "model";
+const CONFIG_ID_PROFILE: &str = "profile";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
 const STOPPED_RESPONSE_MSG: &str = "応答を停止しました";
 const EMPTY_RESPONSE_MSG: &str = "空の応答が返されました（思考ブロックのみ、または出力なし）";
 
-pub const SYSTEM_PROMPT: &str = "あなたは歩荷くん（Vantage Point に常駐するローカルアシスタント）です。\
-簡潔で丁寧な日本語で応答してください。設計の相談・手順の整理・メモの要約など、\
-要点を分かりやすく構造化して答えてください。";
+pub const SYSTEM_PROMPT: &str = DEFAULT_SYSTEM_PROMPT;
 
 // ── 時刻 / ID / パス検証 ────────────────────────────────────────────────────────────────────
 
@@ -122,6 +125,10 @@ pub struct SessionFile {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_explicit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default)]
     pub messages: Vec<StoredMessage>,
     pub created_at_ms: u64,
@@ -131,11 +138,22 @@ pub struct SessionFile {
 impl SessionFile {
     #[must_use]
     pub fn new(id: impl Into<String>, model: Option<String>) -> Self {
+        Self::with_profile(id, model, None)
+    }
+
+    #[must_use]
+    pub fn with_profile(
+        id: impl Into<String>,
+        model: Option<String>,
+        profile: Option<String>,
+    ) -> Self {
         let now = now_epoch_ms();
         Self {
             schema_version: SESSION_SCHEMA_VERSION,
             id: id.into(),
             model,
+            model_explicit: false,
+            profile,
             messages: Vec::new(),
             created_at_ms: now,
             updated_at_ms: now,
@@ -332,6 +350,32 @@ pub fn build_chat_completions_url(base_url: &str) -> Result<String, String> {
 /// 連続 `user` ロール汚染を防ぐ。
 #[must_use]
 pub fn build_chat_request_body(model: &str, history: &[StoredMessage]) -> serde_json::Value {
+    build_chat_request_body_with_options(model, SYSTEM_PROMPT, DEFAULT_MAX_TOKENS, history)
+}
+
+/// アクティブプロファイルの `system_prompt` と `max_tokens` を反映してリクエスト本体を組む。
+#[must_use]
+pub fn build_chat_request_body_with_profile(
+    model: &str,
+    profile: &BokkaProfile,
+    history: &[StoredMessage],
+) -> serde_json::Value {
+    build_chat_request_body_with_options(
+        model,
+        &profile.system_prompt,
+        profile.effective_max_tokens(DEFAULT_MAX_TOKENS),
+        history,
+    )
+}
+
+/// 任意の `system_prompt` と `max_tokens` を指定してリクエスト本体を組む。
+#[must_use]
+pub fn build_chat_request_body_with_options(
+    model: &str,
+    system_prompt: &str,
+    max_tokens: u32,
+    history: &[StoredMessage],
+) -> serde_json::Value {
     let mut pairs: Vec<(&StoredMessage, &StoredMessage)> = Vec::new();
     let mut current_user: Option<&StoredMessage> = None;
 
@@ -381,7 +425,7 @@ pub fn build_chat_request_body(model: &str, history: &[StoredMessage]) -> serde_
         Vec::with_capacity(1 + kept_pairs.len() * 2 + usize::from(current_user.is_some()));
     messages.push(serde_json::json!({
         "role": "system",
-        "content": SYSTEM_PROMPT,
+        "content": system_prompt,
     }));
     for (u, a) in kept_pairs {
         messages.push(serde_json::json!({
@@ -404,7 +448,7 @@ pub fn build_chat_request_body(model: &str, history: &[StoredMessage]) -> serde_
         "model": model,
         "messages": messages,
         "stream": true,
-        "max_tokens": DEFAULT_MAX_TOKENS,
+        "max_tokens": max_tokens,
     })
 }
 
@@ -875,15 +919,53 @@ pub fn build_model_config_options(
     ]
 }
 
+/// ACP 標準の `profile` 設定オプションを組む。
+#[must_use]
+pub fn build_profile_config_option(
+    registry: &BokkaProfileRegistry,
+    selected: Option<&str>,
+) -> SessionConfigOption {
+    let current = registry.resolve(selected).id.clone();
+    let options: Vec<SessionConfigSelectOption> = registry
+        .profiles()
+        .iter()
+        .map(|p| {
+            let mut opt = SessionConfigSelectOption::new(p.id.clone(), p.label.clone());
+            if !p.description.is_empty() {
+                opt.description = Some(p.description.clone());
+            }
+            opt
+        })
+        .collect();
+    SessionConfigOption::select(CONFIG_ID_PROFILE, "Profile", current, options)
+        .category(SessionConfigOptionCategory::Mode)
+        .description("役割・システムプロファイル")
+}
+
+/// ACP の全設定オプション（`model`（候補がある時）＋ `profile`）を組む。
+#[must_use]
+pub fn build_session_config_options(
+    models: &[String],
+    selected_model: Option<&str>,
+    registry: &BokkaProfileRegistry,
+    selected_profile: Option<&str>,
+) -> Vec<SessionConfigOption> {
+    let mut options = build_model_config_options(models, selected_model);
+    options.push(build_profile_config_option(registry, selected_profile));
+    options
+}
+
 // ── サーバー状態 ────────────────────────────────────────────────────────────────────────────
 
 pub struct BokkaAcpState {
     pub state_dir: PathBuf,
     pub sessions_dir: PathBuf,
     pub profile: Option<String>,
+    pub profiles: BokkaProfileRegistry,
     endpoint_override: Option<String>,
     model_override: Option<Vec<String>>,
     sessions: Mutex<HashMap<String, SessionFile>>,
+    persist_lock: Arc<Mutex<()>>,
     active_prompts: Mutex<HashMap<String, CancellationToken>>,
 }
 
@@ -905,14 +987,17 @@ impl Drop for ActivePromptGuard {
 impl BokkaAcpState {
     #[must_use]
     pub fn new(state_dir: PathBuf, profile: Option<String>) -> Self {
+        let profiles = BokkaProfileRegistry::load_default();
         let sessions_dir = sessions_dir(&state_dir);
         Self {
             state_dir,
             sessions_dir,
             profile,
+            profiles,
             endpoint_override: None,
             model_override: None,
             sessions: Mutex::new(HashMap::new()),
+            persist_lock: Arc::new(Mutex::new(())),
             active_prompts: Mutex::new(HashMap::new()),
         }
     }
@@ -923,16 +1008,81 @@ impl BokkaAcpState {
         endpoint_override: String,
         model_override: Option<Vec<String>>,
     ) -> Self {
+        Self::with_override_and_profiles(
+            state_dir,
+            None,
+            BokkaProfileRegistry::builtin(),
+            endpoint_override,
+            model_override,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn with_override_and_profiles(
+        state_dir: PathBuf,
+        profile: Option<String>,
+        profiles: BokkaProfileRegistry,
+        endpoint_override: String,
+        model_override: Option<Vec<String>>,
+    ) -> Self {
         let sessions_dir = sessions_dir(&state_dir);
         Self {
             state_dir,
             sessions_dir,
-            profile: None,
+            profile,
+            profiles,
             endpoint_override: Some(endpoint_override),
             model_override,
             sessions: Mutex::new(HashMap::new()),
+            persist_lock: Arc::new(Mutex::new(())),
             active_prompts: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `persist_lock` を保持したまま最新インメモリ状態をスナップショット保存し、
+    /// `prompt` 完了と設定変更の `rename` 逆転による Lost Update を防ぐ。
+    fn persist_session(&self, session_id: &str, context: &str) {
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(session) = snapshot
+            && let Err(e) = save_session_file(&self.sessions_dir, &session)
+        {
+            tracing::warn!("bokka-acp session {context} 保存失敗: {e}");
+        }
+    }
+
+    fn resolve_profile_id_with_warn(&self, requested: Option<&str>) -> String {
+        match requested {
+            Some(id) if self.profiles.get(id).is_some() => id.to_string(),
+            Some(id) => {
+                tracing::warn!(
+                    profile = %id,
+                    "未知の bokka profile のため default にフォールバックします"
+                );
+                DEFAULT_PROFILE_ID.to_string()
+            }
+            None => DEFAULT_PROFILE_ID.to_string(),
+        }
+    }
+
+    fn select_initial_model(&self, profile_id: &str, models: &[String]) -> Option<String> {
+        let choices = sorted_chat_models(models);
+        if let Some(preferred) = self
+            .profiles
+            .resolve(Some(profile_id))
+            .resolve_preferred_model(&choices)
+        {
+            return Some(preferred);
+        }
+        select_chat_model(models)
     }
 
     async fn resolve_endpoint_and_models(&self) -> (String, Vec<String>) {
@@ -1275,7 +1425,11 @@ async fn stream_chat_completion(
 
 /// 保存済み `session.model` を利用可能なチャットモデル一覧と同期する。
 /// 一覧が非空で保存済みモデルが含まれない場合は先頭（PLaMo 第一）へ切り替える。
-fn sync_selected_model(session: &mut SessionFile, models: &[String]) -> Option<String> {
+fn sync_selected_model(
+    session: &mut SessionFile,
+    models: &[String],
+    profile: &BokkaProfile,
+) -> Option<String> {
     let choices = sorted_chat_models(models);
     if !choices.is_empty() {
         let valid = session
@@ -1283,7 +1437,10 @@ fn sync_selected_model(session: &mut SessionFile, models: &[String]) -> Option<S
             .as_deref()
             .is_some_and(|m| choices.iter().any(|c| c == m));
         if !valid {
-            session.model = choices.first().cloned();
+            session.model = profile
+                .resolve_preferred_model(&choices)
+                .or_else(|| choices.first().cloned());
+            session.model_explicit = false;
         }
     }
     session.model.clone()
@@ -1321,19 +1478,26 @@ pub async fn run_with_transport(
                 let state = Arc::clone(&new_state);
                 cx.spawn(async move {
                     let (_, models) = state.resolve_endpoint_and_models().await;
-                    let selected_model = select_chat_model(&models);
+                    let profile_id = state.resolve_profile_id_with_warn(state.profile.as_deref());
+                    let selected_model = state.select_initial_model(&profile_id, &models);
                     let id = uuid::Uuid::new_v4().to_string();
-                    let session = SessionFile::new(id.clone(), selected_model.clone());
-                    if let Err(e) = save_session_file(&state.sessions_dir, &session) {
-                        tracing::warn!("bokka-acp session 初期保存失敗: {e}");
-                    }
+                    let session = SessionFile::with_profile(
+                        id.clone(),
+                        selected_model.clone(),
+                        Some(profile_id.clone()),
+                    );
                     state
                         .sessions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(id.clone(), session);
-                    let config_options =
-                        build_model_config_options(&models, selected_model.as_deref());
+                    state.persist_session(&id, "初期");
+                    let config_options = build_session_config_options(
+                        &models,
+                        selected_model.as_deref(),
+                        &state.profiles,
+                        Some(profile_id.as_str()),
+                    );
                     let _ = responder
                         .respond(NewSessionResponse::new(id).config_options(config_options));
                     Ok(())
@@ -1368,7 +1532,10 @@ pub async fn run_with_transport(
                         }
                     };
                     let (_, models) = state.resolve_endpoint_and_models().await;
-                    let synced = sync_selected_model(&mut session, &models);
+                    let profile_id = state.resolve_profile_id_with_warn(session.profile.as_deref());
+                    session.profile = Some(profile_id.clone());
+                    let active_profile = state.profiles.resolve(Some(&profile_id));
+                    let synced = sync_selected_model(&mut session, &models, active_profile);
                     // probe 待ちの間に別 prompt が開始されていないか再確認
                     let busy_now = state
                         .active_prompts
@@ -1386,7 +1553,12 @@ pub async fn run_with_transport(
                         let _ = responder.respond_with_error(e);
                         return Ok(());
                     }
-                    let config_options = build_model_config_options(&models, synced.as_deref());
+                    let config_options = build_session_config_options(
+                        &models,
+                        synced.as_deref(),
+                        &state.profiles,
+                        Some(profile_id.as_str()),
+                    );
                     state
                         .sessions
                         .lock()
@@ -1404,62 +1576,115 @@ pub async fn run_with_transport(
                 let state = Arc::clone(&config_state);
                 cx.spawn(async move {
                     let id = req.session_id.to_string();
-                    let config_id = req.config_id.0.as_ref();
-                    if config_id != CONFIG_ID_MODEL {
-                        let _ = responder.respond_with_error(
-                            Error::invalid_params()
-                                .data(format!("未対応の設定項目です: {config_id}")),
-                        );
-                        return Ok(());
-                    }
+                    let config_id = req.config_id.0.as_ref().to_string();
                     let value = match req.value {
                         SessionConfigOptionValue::ValueId { value } => value.0.trim().to_string(),
                         _ => {
-                            let _ = responder
-                                .respond_with_error(Error::invalid_params().data(
-                                    "model には文字列の選択値を指定してください".to_string(),
+                            let _ =
+                                responder.respond_with_error(Error::invalid_params().data(
+                                    format!("{config_id} には文字列の選択値を指定してください"),
                                 ));
                             return Ok(());
                         }
                     };
                     if value.is_empty() {
                         let _ = responder.respond_with_error(
-                            Error::invalid_params().data("model が空です".to_string()),
+                            Error::invalid_params().data(format!("{config_id} が空です")),
                         );
                         return Ok(());
                     }
 
-                    let (_, models) = state.resolve_endpoint_and_models().await;
-                    let sorted = sorted_chat_models(&models);
-                    if !sorted.is_empty() && !sorted.iter().any(|m| m == &value) {
-                        let _ = responder.respond_with_error(
-                            Error::invalid_params()
-                                .data(format!("利用できないモデルです: {value}")),
-                        );
-                        return Ok(());
-                    }
+                    match config_id.as_str() {
+                        CONFIG_ID_MODEL => {
+                            let (_, models) = state.resolve_endpoint_and_models().await;
+                            let sorted = sorted_chat_models(&models);
+                            if !sorted.is_empty() && !sorted.iter().any(|m| m == &value) {
+                                let _ = responder.respond_with_error(
+                                    Error::invalid_params()
+                                        .data(format!("利用できないモデルです: {value}")),
+                                );
+                                return Ok(());
+                            }
 
-                    let updated = {
-                        let mut guard = state
-                            .sessions
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let Some(session) = guard.get_mut(&id) else {
+                            let updated = {
+                                let mut guard = state
+                                    .sessions
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let Some(session) = guard.get_mut(&id) else {
+                                    let _ = responder.respond_with_error(
+                                        Error::invalid_params()
+                                            .data(format!("session が見つかりません: {id}")),
+                                    );
+                                    return Ok(());
+                                };
+                                session.model = Some(value.clone());
+                                session.model_explicit = true;
+                                session.updated_at_ms = now_epoch_ms();
+                                session.clone()
+                            };
+                            state.persist_session(&id, "model");
+                            let config_options = build_session_config_options(
+                                &models,
+                                Some(value.as_str()),
+                                &state.profiles,
+                                updated.profile.as_deref(),
+                            );
+                            let _ = responder
+                                .respond(SetSessionConfigOptionResponse::new(config_options));
+                        }
+                        CONFIG_ID_PROFILE => {
+                            let Some(target_profile) = state.profiles.get(&value).cloned() else {
+                                let _ =
+                                    responder
+                                        .respond_with_error(Error::invalid_params().data(format!(
+                                            "利用できないプロファイルです: {value}"
+                                        )));
+                                return Ok(());
+                            };
+                            let (_, models) = state.resolve_endpoint_and_models().await;
+                            let choices = sorted_chat_models(&models);
+
+                            let updated = {
+                                let mut guard = state
+                                    .sessions
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let Some(session) = guard.get_mut(&id) else {
+                                    let _ = responder.respond_with_error(
+                                        Error::invalid_params()
+                                            .data(format!("session が見つかりません: {id}")),
+                                    );
+                                    return Ok(());
+                                };
+                                session.profile = Some(target_profile.id.clone());
+                                // ユーザーがモデルを明示選択していない場合のみ推奨モデルへ追従する。
+                                if !session.model_explicit
+                                    && let Some(preferred) =
+                                        target_profile.resolve_preferred_model(&choices)
+                                {
+                                    session.model = Some(preferred);
+                                }
+                                session.updated_at_ms = now_epoch_ms();
+                                session.clone()
+                            };
+                            state.persist_session(&id, "profile");
+                            let config_options = build_session_config_options(
+                                &models,
+                                updated.model.as_deref(),
+                                &state.profiles,
+                                updated.profile.as_deref(),
+                            );
+                            let _ = responder
+                                .respond(SetSessionConfigOptionResponse::new(config_options));
+                        }
+                        _ => {
                             let _ = responder.respond_with_error(
                                 Error::invalid_params()
-                                    .data(format!("session が見つかりません: {id}")),
+                                    .data(format!("未対応の設定項目です: {config_id}")),
                             );
-                            return Ok(());
-                        };
-                        session.model = Some(value.clone());
-                        session.updated_at_ms = now_epoch_ms();
-                        session.clone()
-                    };
-                    if let Err(e) = save_session_file(&state.sessions_dir, &updated) {
-                        tracing::warn!("bokka-acp session model 保存失敗: {e}");
+                        }
                     }
-                    let config_options = build_model_config_options(&models, Some(value.as_str()));
-                    let _ = responder.respond(SetSessionConfigOptionResponse::new(config_options));
                     Ok(())
                 })
             },
@@ -1526,7 +1751,7 @@ pub async fn run_with_transport(
                         }
                     };
 
-                    let (model, history_snapshot) = {
+                    let (model, profile_id, history_snapshot) = {
                         let mut guard = state
                             .sessions
                             .lock()
@@ -1538,7 +1763,11 @@ pub async fn run_with_transport(
                             );
                             return Ok(());
                         };
-                        let Some(model) = sync_selected_model(session, &models) else {
+                        let profile_id =
+                            state.resolve_profile_id_with_warn(session.profile.as_deref());
+                        let active_profile = state.profiles.resolve(Some(&profile_id));
+                        let Some(model) = sync_selected_model(session, &models, active_profile)
+                        else {
                             let _ = responder.respond_with_error(
                                 Error::internal_error()
                                     .data("利用可能なチャットモデルが見つかりません".to_string()),
@@ -1547,10 +1776,15 @@ pub async fn run_with_transport(
                         };
                         let mut snapshot = session.messages.clone();
                         snapshot.push(user_msg.clone());
-                        (model, snapshot)
+                        (model, profile_id, snapshot)
                     };
 
-                    let body = build_chat_request_body(&model, &history_snapshot);
+                    let active_profile = state.profiles.resolve(Some(&profile_id));
+                    let body = build_chat_request_body_with_profile(
+                        &model,
+                        active_profile,
+                        &history_snapshot,
+                    );
                     let prefill_think = model_uses_prefill_think(&model);
                     let outcome =
                         stream_chat_completion(&url, &body, prefill_think, &cancel, |segment| {
@@ -1641,23 +1875,23 @@ pub async fn run_with_transport(
                         }
                     };
 
-                    // User + Assistant を 1 回のロックと atomic write で一貫保存する。
-                    let saved = {
+                    // User + Assistant を 1 回のロックと persist_lock 下の atomic write で一貫保存する。
+                    let updated = {
                         let mut guard = state
                             .sessions
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.get_mut(&sid).map(|session| {
+                        if let Some(session) = guard.get_mut(&sid) {
                             session.messages.push(user_msg);
                             session.messages.push(assistant_msg);
                             session.updated_at_ms = now_epoch_ms();
-                            session.clone()
-                        })
+                            true
+                        } else {
+                            false
+                        }
                     };
-                    if let Some(session) = saved
-                        && let Err(e) = save_session_file(&state.sessions_dir, &session)
-                    {
-                        tracing::warn!("bokka-acp session 保存失敗: {e}");
+                    if updated {
+                        state.persist_session(&sid, "履歴");
                     }
 
                     match response {
@@ -1686,11 +1920,12 @@ pub async fn run_with_transport(
 
 /// stdio 上で `vp bokka acp` サーバーを起動する。
 pub async fn run_stdio(profile: Option<String>) -> anyhow::Result<()> {
-    if let Some(ref name) = profile {
-        tracing::debug!(profile = %name, "vp bokka acp: profile 引数は Stage 2 で接続予定");
-    }
     let state_dir = crate::config::vp_state_dir();
     let state = Arc::new(BokkaAcpState::new(state_dir, profile));
+    if let Some(ref name) = state.profile {
+        let resolved = state.resolve_profile_id_with_warn(Some(name.as_str()));
+        tracing::debug!(requested = %name, resolved = %resolved, "vp bokka acp: profile selected");
+    }
     run_with_transport(state, Stdio::new())
         .await
         .map_err(|e| anyhow::anyhow!("bokka acp server error: {e}"))
@@ -2194,13 +2429,13 @@ mod tests {
                     "streamed message missing: {streamed:?}"
                 );
 
-                // load_session で履歴リプレイを検証
+                // load_session で履歴リプレイを検証（model + profile の 2 オプション）
                 updates.lock().unwrap().clear();
                 let loaded: LoadSessionResponse = cx
                     .send_request(LoadSessionRequest::new(sid, tmp.path()))
                     .block_task()
                     .await?;
-                assert_eq!(loaded.config_options.unwrap().len(), 1);
+                assert_eq!(loaded.config_options.unwrap().len(), 2);
                 Ok(())
             })
             .await;
@@ -2417,5 +2652,426 @@ mod tests {
         let _ = agent_task.await;
         let _ = server.await;
         assert_eq!(*requested_model.lock().unwrap(), "plamo-3-chat");
+    }
+
+    #[test]
+    fn session_file_without_profile_field_loads_for_backward_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = sessions_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "id": "legacy-sess-1",
+            "model": "plamo-3-chat",
+            "messages": [],
+            "created_at_ms": 100,
+            "updated_at_ms": 200
+        });
+        std::fs::write(
+            dir.join("legacy-sess-1.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_session_file(&dir, "legacy-sess-1").unwrap();
+        assert_eq!(loaded.profile, None);
+        assert!(!loaded.model_explicit);
+        assert_eq!(loaded.model.as_deref(), Some("plamo-3-chat"));
+    }
+
+    #[tokio::test]
+    async fn acp_profile_cli_switch_prompt_system_and_load_restore() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body)) = raw.split_once("\r\n\r\n")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                {
+                    captured_srv.lock().unwrap().push(v);
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                    .await;
+                let _ = sock
+                    .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+                    .await;
+                let _ = sock.write_all(b"data: [DONE]\n\n").await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let kdl = r#"
+profile "custom-coder" label="専任コード" description="コード専用" model="qwen3-8b" max-tokens=512 {
+    system "CUSTOM_CODER_PROMPT"
+}
+"#;
+        let registry = BokkaProfileRegistry::from_kdl(kdl).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(BokkaAcpState::with_override_and_profiles(
+            tmp.path().to_path_buf(),
+            Some("custom-coder".to_string()),
+            registry.clone(),
+            format!("http://{addr}"),
+            Some(vec!["plamo-3-chat".to_string(), "qwen3-8b".to_string()]),
+        ));
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |_notif: SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let sid = created.session_id.clone();
+                let opts_json: Vec<serde_json::Value> = created
+                    .config_options
+                    .unwrap()
+                    .iter()
+                    .map(|o| serde_json::to_value(o).unwrap())
+                    .collect();
+                assert_eq!(opts_json.len(), 2);
+                assert_eq!(opts_json[0]["id"], "model");
+                assert_eq!(
+                    opts_json[0]["currentValue"], "qwen3-8b",
+                    "preferred_model should be picked on new_session"
+                );
+                assert_eq!(opts_json[1]["id"], "profile");
+                assert_eq!(opts_json[1]["currentValue"], "custom-coder");
+
+                // 未知 profile は invalid_params で拒否
+                let bad_profile = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        sid.clone(),
+                        SessionConfigId::new("profile"),
+                        SessionConfigOptionValue::ValueId {
+                            value: SessionConfigValueId::new("does-not-exist"),
+                        },
+                    ))
+                    .block_task()
+                    .await;
+                assert!(bad_profile.is_err());
+
+                // 1 回目 prompt: custom-coder (CUSTOM_CODER_PROMPT, max_tokens=512)
+                let resp1: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("first"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp1.stop_reason, StopReason::EndTurn);
+
+                // profile を namer に切替
+                let switched: SetSessionConfigOptionResponse = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        sid.clone(),
+                        SessionConfigId::new("profile"),
+                        SessionConfigOptionValue::ValueId {
+                            value: SessionConfigValueId::new("namer"),
+                        },
+                    ))
+                    .block_task()
+                    .await?;
+                let switched_json: Vec<serde_json::Value> = switched
+                    .config_options
+                    .iter()
+                    .map(|o| serde_json::to_value(o).unwrap())
+                    .collect();
+                assert_eq!(switched_json[1]["id"], "profile");
+                assert_eq!(switched_json[1]["currentValue"], "namer");
+
+                // 2 回目 prompt: namer の system_prompt に切り替わる
+                let resp2: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new("second"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp2.stop_reason, StopReason::EndTurn);
+
+                // load_session で profile="namer" が復元される
+                let loaded: LoadSessionResponse = cx
+                    .send_request(LoadSessionRequest::new(sid, tmp.path()))
+                    .block_task()
+                    .await?;
+                let loaded_json: Vec<serde_json::Value> = loaded
+                    .config_options
+                    .unwrap()
+                    .iter()
+                    .map(|o| serde_json::to_value(o).unwrap())
+                    .collect();
+                assert_eq!(loaded_json[1]["id"], "profile");
+                assert_eq!(loaded_json[1]["currentValue"], "namer");
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["messages"][0]["content"], "CUSTOM_CODER_PROMPT");
+        assert_eq!(reqs[0]["max_tokens"], 512);
+        assert_eq!(reqs[0]["model"], "qwen3-8b");
+
+        let namer_prompt = registry.get("namer").unwrap().system_prompt.as_str();
+        assert_eq!(reqs[1]["messages"][0]["content"], namer_prompt);
+        assert_eq!(reqs[1]["max_tokens"], DEFAULT_MAX_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn acp_profile_switch_respects_explicit_model_choice() {
+        let kdl = r#"
+profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
+"#;
+        let registry = BokkaProfileRegistry::from_kdl(kdl).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(BokkaAcpState::with_override_and_profiles(
+            tmp.path().to_path_buf(),
+            None,
+            registry,
+            "http://127.0.0.1:9".to_string(),
+            Some(vec!["plamo-3-chat".to_string(), "qwen3-8b".to_string()]),
+        ));
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |_notif: SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let sid = created.session_id.clone();
+
+                // 初期状態（未明示）で coder-qwen に切り替えると preferred_model に追従する
+                let auto_sw: SetSessionConfigOptionResponse = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        sid.clone(),
+                        SessionConfigId::new("profile"),
+                        SessionConfigOptionValue::ValueId {
+                            value: SessionConfigValueId::new("coder-qwen"),
+                        },
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    serde_json::to_value(&auto_sw.config_options[0]).unwrap()["currentValue"],
+                    "qwen3-8b"
+                );
+
+                // 明示的に plamo-3-chat を選ぶ
+                let _ = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        sid.clone(),
+                        SessionConfigId::new("model"),
+                        SessionConfigOptionValue::ValueId {
+                            value: SessionConfigValueId::new("plamo-3-chat"),
+                        },
+                    ))
+                    .block_task()
+                    .await?;
+
+                // default -> coder-qwen に戻しても明示選択の plamo-3-chat が維持される
+                let _ = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        sid.clone(),
+                        SessionConfigId::new("profile"),
+                        SessionConfigOptionValue::ValueId {
+                            value: SessionConfigValueId::new("default"),
+                        },
+                    ))
+                    .block_task()
+                    .await?;
+                let keep_sw: SetSessionConfigOptionResponse = cx
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        sid,
+                        SessionConfigId::new("profile"),
+                        SessionConfigOptionValue::ValueId {
+                            value: SessionConfigValueId::new("coder-qwen"),
+                        },
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    serde_json::to_value(&keep_sw.config_options[0]).unwrap()["currentValue"],
+                    "plamo-3-chat"
+                );
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+    }
+
+    #[tokio::test]
+    async fn acp_unknown_cli_and_saved_profile_fallback_to_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stale = SessionFile::with_profile(
+            "stale-profile-1",
+            Some("plamo-3-chat".to_string()),
+            Some("removed-profile".to_string()),
+        );
+        save_session_file(&sessions_dir(tmp.path()), &stale).unwrap();
+
+        let state = Arc::new(BokkaAcpState::with_override_and_profiles(
+            tmp.path().to_path_buf(),
+            Some("unknown-cli-profile".to_string()),
+            BokkaProfileRegistry::builtin(),
+            "http://127.0.0.1:9".to_string(),
+            Some(vec!["plamo-3-chat".to_string()]),
+        ));
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |_notif: SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let created_opts = created.config_options.unwrap();
+                assert_eq!(
+                    serde_json::to_value(&created_opts[1]).unwrap()["currentValue"],
+                    "default"
+                );
+
+                let loaded: LoadSessionResponse = cx
+                    .send_request(LoadSessionRequest::new("stale-profile-1", tmp.path()))
+                    .block_task()
+                    .await?;
+                let loaded_opts = loaded.config_options.unwrap();
+                assert_eq!(
+                    serde_json::to_value(&loaded_opts[1]).unwrap()["currentValue"],
+                    "default"
+                );
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+    }
+
+    #[test]
+    fn sync_selected_model_prefers_profile_model_when_current_is_missing() {
+        let registry =
+            BokkaProfileRegistry::from_kdl(r#"profile "coder" model="qwen3-8b""#).unwrap();
+        let coder = registry.get("coder").unwrap();
+        let models = vec!["plamo-3-chat".to_string(), "qwen3-8b".to_string()];
+
+        // 未設定または旧モデル消失時は preferred_model を選ぶ
+        let mut s = SessionFile::with_profile(
+            "s1",
+            Some("removed-model".to_string()),
+            Some("coder".to_string()),
+        );
+        s.model_explicit = true;
+        let chosen = sync_selected_model(&mut s, &models, coder);
+        assert_eq!(chosen.as_deref(), Some("qwen3-8b"));
+        assert!(!s.model_explicit);
+
+        // preferred_model が候補に無い場合は先頭（PLaMo 第一）にフォールバック
+        let mut s2 = SessionFile::with_profile("s2", None, Some("coder".to_string()));
+        let only_plamo = vec!["plamo-3-chat".to_string()];
+        assert_eq!(
+            sync_selected_model(&mut s2, &only_plamo, coder).as_deref(),
+            Some("plamo-3-chat")
+        );
+
+        // 既存モデルがまだ有効なら維持し、model_explicit も保つ
+        let mut s3 = SessionFile::with_profile(
+            "s3",
+            Some("plamo-3-chat".to_string()),
+            Some("coder".to_string()),
+        );
+        s3.model_explicit = true;
+        assert_eq!(
+            sync_selected_model(&mut s3, &models, coder).as_deref(),
+            Some("plamo-3-chat")
+        );
+        assert!(s3.model_explicit);
+    }
+
+    #[test]
+    fn persist_session_writes_latest_snapshot_under_persist_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = BokkaAcpState::with_override(
+            tmp.path().to_path_buf(),
+            "http://127.0.0.1:9".to_string(),
+            Some(vec!["plamo-3-chat".to_string()]),
+        );
+        let session = SessionFile::with_profile(
+            "persist-1",
+            Some("plamo-3-chat".to_string()),
+            Some("default".to_string()),
+        );
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("persist-1".to_string(), session);
+        state.persist_session("persist-1", "初期");
+
+        // プロファイル更新をインメモリへ反映した後に persist_session すると最新値が保存される
+        {
+            let mut guard = state.sessions.lock().unwrap();
+            let s = guard.get_mut("persist-1").unwrap();
+            s.profile = Some("namer".to_string());
+            s.model = Some("qwen3-8b".to_string());
+            s.model_explicit = true;
+        }
+        state.persist_session("persist-1", "profile");
+
+        let loaded = load_session_file(&state.sessions_dir, "persist-1").unwrap();
+        assert_eq!(loaded.profile.as_deref(), Some("namer"));
+        assert_eq!(loaded.model.as_deref(), Some("qwen3-8b"));
+        assert!(loaded.model_explicit);
     }
 }
