@@ -667,12 +667,39 @@ pub(crate) struct BokkaChatStore {
     next_seq: u64,
 }
 
+/// 推論モデル名を解決する（`preferred_override` があれば優先し、
+/// `/v1/models` 内で完全一致・末尾名一致を探したうえで無ければ明示指定値をそのまま返す）。
+#[must_use]
+pub(crate) fn resolve_chat_model(
+    available_models: &[String],
+    preferred_override: Option<&str>,
+) -> Option<String> {
+    let trimmed_override = preferred_override.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(ov) = trimmed_override {
+        if let Some(exact) = available_models.iter().find(|m| m.as_str() == ov) {
+            return Some(exact.clone());
+        }
+        let ov_lower = ov.to_ascii_lowercase();
+        let ov_tail = ov_lower.rsplit('/').next().unwrap_or(&ov_lower);
+        if let Some(matched) = available_models.iter().find(|m| {
+            let ml = m.to_ascii_lowercase();
+            let mt = ml.rsplit('/').next().unwrap_or(&ml);
+            ml == ov_lower || mt == ov_tail || ml.contains(&ov_lower) || ov_lower.contains(mt)
+        }) {
+            return Some(matched.clone());
+        }
+        return Some(ov.to_string());
+    }
+    select_chat_model(available_models)
+}
+
 /// `begin_turn` が返したストリーミング実行に必要なスナップショット。
 #[derive(Debug, Clone)]
 pub(crate) struct TurnTicket {
     pub(crate) generation: u64,
     pub(crate) session_id: String,
     pub(crate) history: Vec<BokkaChatMessage>,
+    pub(crate) preferred_model: Option<String>,
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
@@ -798,12 +825,25 @@ impl BokkaChatStore {
 
     /// ユーザー発話を追加して新しいアシスタント応答ターンを開始する。
     /// 既存の進行中ターンがあれば先にキャンセルして世代番号を進める。
+    #[cfg(test)]
     pub(crate) fn begin_turn(&mut self, prompt: &str, now_ms: u64) -> Option<TurnTicket> {
+        self.begin_turn_with_model(prompt, None, now_ms)
+    }
+
+    pub(crate) fn begin_turn_with_model(
+        &mut self,
+        prompt: &str,
+        preferred_model: Option<String>,
+        now_ms: u64,
+    ) -> Option<TurnTicket> {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
             return None;
         }
         let _ = self.cancel_active_generation(now_ms);
+        let preferred_model = preferred_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let session_id = match self.file.active_session_id.clone() {
             Some(id) if self.file.sessions.iter().any(|s| s.id == id) => id,
@@ -854,7 +894,7 @@ impl BokkaChatStore {
             assistant_msg_id,
             raw_content: String::new(),
             truncated: false,
-            model: None,
+            model: preferred_model.clone(),
             started_at_ms: now_ms,
             cancel: Arc::clone(&cancel),
         });
@@ -863,6 +903,7 @@ impl BokkaChatStore {
             generation,
             session_id,
             history,
+            preferred_model,
             cancel,
         })
     }
@@ -1102,13 +1143,14 @@ async fn stream_inner(
             ),
         ));
     }
-    let model = select_chat_model(&probe.models).ok_or_else(|| {
-        (
-            None,
-            "利用可能なチャットモデルが見つかりません。Bokka Base でモデル状態を確認してください。"
-                .to_string(),
-        )
-    })?;
+    let model =
+        resolve_chat_model(&probe.models, ticket.preferred_model.as_deref()).ok_or_else(|| {
+            (
+                None,
+                "利用可能なチャットモデルが見つかりません。Bokka Base でモデル状態を確認してください。"
+                    .to_string(),
+            )
+        })?;
     if tx.send(StreamEvent::Model(model.clone())).await.is_err() {
         return Ok(model);
     }
@@ -1225,6 +1267,7 @@ pub(crate) struct BokkaChatState {
     pub(crate) store: BokkaChatStore,
     pub(crate) input: Entity<CreoTextarea>,
     pub(crate) scroll: ScrollHandle,
+    pub(crate) preferred_model_override: Option<String>,
     persist_path: PathBuf,
     persist_rev: u64,
     persist_lock: Arc<Mutex<u64>>,
@@ -1291,12 +1334,24 @@ impl BokkaChatState {
             store,
             input,
             scroll: ScrollHandle::new(),
+            preferred_model_override: None,
             persist_path,
             persist_rev: 0,
             persist_lock: Arc::new(Mutex::new(0)),
             active_stream_abort: None,
             scroll_pending: false,
         }
+    }
+
+    pub(crate) fn set_preferred_model_override(&mut self, model: Option<String>) {
+        self.preferred_model_override = model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    #[must_use]
+    pub(crate) fn preferred_model_override(&self) -> Option<&str> {
+        self.preferred_model_override.as_deref()
     }
 
     pub(crate) fn abort_active_stream(&mut self) {
@@ -1375,7 +1430,12 @@ impl VpShell {
         if self.bokka_chat.is_generating() {
             return;
         }
-        let Some(ticket) = self.bokka_chat.store.begin_turn(&prompt, now_epoch_ms()) else {
+        let preferred_model = self.bokka_chat.preferred_model_override.clone();
+        let Some(ticket) =
+            self.bokka_chat
+                .store
+                .begin_turn_with_model(&prompt, preferred_model, now_epoch_ms())
+        else {
             return;
         };
         self.bokka_chat.abort_active_stream();
@@ -1477,19 +1537,25 @@ pub(crate) fn render_bokka_chat_page(
     let resident_dot = bokka_resident_presence(resident);
     let resident_ready = resident.is_some_and(|s| s.state == ResidentState::Ready);
     let resident_summary = bokka_resident_summary(resident);
-    let active_model_label = resident
-        .and_then(|s| s.chat_model.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            shell
-                .bokka_chat
-                .store
-                .active_generation
-                .as_ref()
-                .and_then(|g| g.model.clone())
-        });
+    let preferred_override = shell
+        .bokka_chat
+        .preferred_model_override()
+        .map(ToString::to_string);
+    let active_model_label = preferred_override.clone().or_else(|| {
+        resident
+            .and_then(|s| s.chat_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                shell
+                    .bokka_chat
+                    .store
+                    .active_generation
+                    .as_ref()
+                    .and_then(|g| g.model.clone())
+            })
+    });
 
     let (mood, pose, speech) = bokka_avatar_state(shell, &overview, cx);
     let (avatar, _bubble) =
@@ -1548,7 +1614,41 @@ pub(crate) fn render_bokka_chat_page(
                 })
                 .size(CreoPillSize::S),
         );
-    if let Some(model) = active_model_label {
+    if let Some(ov) = preferred_override {
+        let hover_bg = to_rgba(theme.surface_bg_emphasis);
+        header_pills = header_pills.child(
+            div()
+                .px(logical_px(8.0))
+                .py(logical_px(2.0))
+                .rounded(logical_px(tokens::RADIUS_S))
+                .border_1()
+                .border_color(to_rgba(theme.brand_primary))
+                .bg(to_rgba(theme.brand_primary_subtle))
+                .flex()
+                .items_center()
+                .gap(logical_px(4.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_primary))
+                .child(SharedString::from(format!("指定: {ov}")))
+                .child(
+                    div()
+                        .id("bokka-chat-clear-model-override")
+                        .cursor_pointer()
+                        .p(logical_px(1.0))
+                        .rounded(logical_px(tokens::RADIUS_S))
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|shell, _ev, _win, cx| {
+                            shell.bokka_chat.set_preferred_model_override(None);
+                            cx.notify();
+                        }))
+                        .child(
+                            CreoIcon::new(CreoIconName::Close)
+                                .size(CreoIconSize::Xs)
+                                .color(to_hsla(theme.text_secondary)),
+                        ),
+                ),
+        );
+    } else if let Some(model) = active_model_label {
         header_pills = header_pills.child(
             CreoPill::new(SharedString::from(model))
                 .variant(CreoPillVariant::Neutral)
@@ -1561,6 +1661,18 @@ pub(crate) fn render_bokka_chat_page(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
+    header_right = header_right.child(
+        CreoButton::new("bokka-chat-switch-model", "モデル切替")
+            .variant(CreoButtonVariant::Ghost)
+            .size(CreoButtonSize::S)
+            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                shell
+                    .bokka_models
+                    .core
+                    .select_tab(super::bokka_models::BokkaBaseTab::Models);
+                shell.select_world_target(WorldSelection::BokkaBase, cx);
+            })),
+    );
     if !resident_ready {
         header_right = header_right.child(
             CreoButton::new("bokka-chat-open-base", "Bokka Base")
@@ -2530,5 +2642,54 @@ mod tests {
         assert_eq!(store.delete_session(&s2), (true, true));
         assert!(t4.cancel.load(Ordering::Acquire));
         assert!(!store.is_generating());
+    }
+
+    #[test]
+    fn resolve_chat_model_honors_override_and_propagates_to_turn_ticket() {
+        let available = vec![
+            "Way-plamo3-Q4_K_M".to_string(),
+            "Qwen3-1.7B-pfn-qfin".to_string(),
+        ];
+        // override なしは通常の PLaMo 優先
+        assert_eq!(
+            resolve_chat_model(&available, None).as_deref(),
+            Some("Way-plamo3-Q4_K_M")
+        );
+        // 末尾名/部分一致でサーバー実在 ID へ解決
+        assert_eq!(
+            resolve_chat_model(&available, Some("pfnet/Qwen3-1.7B-pfn-qfin")).as_deref(),
+            Some("Qwen3-1.7B-pfn-qfin")
+        );
+        // /v1/models にまだ載っていない明示指定はそのまま返す
+        assert_eq!(
+            resolve_chat_model(&available, Some("pfnet/plamo-3-0.8b-fin-instruct")).as_deref(),
+            Some("pfnet/plamo-3-0.8b-fin-instruct")
+        );
+        // 空白のみは無効扱い
+        assert_eq!(
+            resolve_chat_model(&available, Some("   ")).as_deref(),
+            Some("Way-plamo3-Q4_K_M")
+        );
+
+        let mut store = BokkaChatStore::default();
+        let _s = store.create_session(1_000);
+        let ticket = store
+            .begin_turn_with_model(
+                "テスト",
+                Some("  pfnet/Qwen3-1.7B-pfn-qfin ".to_string()),
+                1_010,
+            )
+            .unwrap();
+        assert_eq!(
+            ticket.preferred_model.as_deref(),
+            Some("pfnet/Qwen3-1.7B-pfn-qfin")
+        );
+        assert_eq!(
+            store
+                .active_generation
+                .as_ref()
+                .and_then(|g| g.model.as_deref()),
+            Some("pfnet/Qwen3-1.7B-pfn-qfin")
+        );
     }
 }
