@@ -384,7 +384,7 @@ fn kdl_string_literal(value: &str) -> String {
     club_kdl::Value::String(std::borrow::Cow::Borrowed(value)).to_string()
 }
 
-/// 行が単独の自動追記 `profile "<id>" model=<lit>` オーバーライド行であればその `id` を返す。
+/// 行が装飾なしの自動追記 `profile <id> model=<model>` オーバーライド行（正規形完全一致）であればその `id` を返す。
 fn parse_standalone_model_override_line(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
@@ -397,7 +397,12 @@ fn parse_standalone_model_override_line(line: &str) -> Option<String> {
     }
     let node = &nodes[0];
     let entries = node.entries();
-    if node.name() != "profile" || !node.children().is_empty() || entries.len() != 2 {
+    if node.name() != "profile"
+        || node.ty().is_some()
+        || !node.children().is_empty()
+        || entries.len() != 2
+        || entries.iter().any(|e| e.ty().is_some())
+    {
         return None;
     }
     let id = if entries[0].name().is_none() {
@@ -408,22 +413,41 @@ fn parse_standalone_model_override_line(line: &str) -> Option<String> {
     if !is_valid_profile_id(id) || entries[1].name() != Some("model") {
         return None;
     }
-    let model_val = entries[1].value();
-    if model_val.as_string().is_none() && !model_val.is_null() {
+    let model = entries[1].value().as_string()?;
+    let canonical = format!(
+        "profile {} model={}",
+        kdl_string_literal(id),
+        kdl_string_literal(model)
+    );
+    if trimmed != canonical {
         return None;
     }
     Some(id.to_string())
 }
 
-/// 既存 KDL テキストを非破壊で更新し、末尾の自動追記オーバーライド行を差し替えるか 1 行追記する。
-///
-/// - 末尾から連続する単独の `profile "<id>" model=<lit>` 行の範囲内でのみ同一 ID の行を差し替えるため、
-///   コメント・`/-`・複数行文字列 `"""..."""`・ブロック内・未知ノード/属性を 1 バイトも壊さない。
-fn apply_model_override_nondestructive(
-    existing_text: &str,
-    profile_id: &str,
-    model_hint: &str,
-) -> String {
+/// 各行の内容部分（末尾の `\r\n` / `\n` を除く）のバイト範囲を返す。
+fn line_byte_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        let rel_nl = bytes[start..].iter().position(|&b| b == b'\n');
+        let (raw_end, next_start) = match rel_nl {
+            Some(pos) => (start + pos, start + pos + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let content_end = if raw_end > start && bytes[raw_end - 1] == b'\r' {
+            raw_end - 1
+        } else {
+            raw_end
+        };
+        ranges.push((start, content_end));
+        start = next_start;
+    }
+    ranges
+}
+
+fn append_model_override_line(existing_text: &str, profile_id: &str, model_hint: &str) -> String {
     let override_line = format!(
         "profile {} model={}",
         kdl_string_literal(profile_id),
@@ -432,11 +456,37 @@ fn apply_model_override_nondestructive(
     if existing_text.is_empty() {
         return format!("{override_line}\n");
     }
+    let mut out = existing_text.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&override_line);
+    out.push('\n');
+    out
+}
 
-    // 末尾から連続する単独オーバーライド行だけを対象に、同一 profile_id の行を差し替える
-    let mut lines: Vec<&str> = existing_text.lines().collect();
-    let mut replace_idx: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate().rev() {
+/// 既存 KDL テキストを非破壊で更新し、末尾の自動追記オーバーライド行を差し替えるか 1 行追記する。
+///
+/// - 末尾から連続する正規形単独の `profile <id> model=<model>` 行の範囲内でのみ同一 ID の行を
+///   バイト範囲スライスで差し替えるため、CRLF 改行・コメント・`/-`・複数行文字列 `"""..."""`・
+///   ブロック内・未知ノード/属性を 1 バイトも壊さない。
+fn apply_model_override_nondestructive(
+    existing_text: &str,
+    profile_id: &str,
+    model_hint: &str,
+) -> String {
+    if existing_text.is_empty() {
+        return append_model_override_line(existing_text, profile_id, model_hint);
+    }
+
+    let override_line = format!(
+        "profile {} model={}",
+        kdl_string_literal(profile_id),
+        kdl_string_literal(model_hint)
+    );
+    let mut replace_range: Option<(usize, usize)> = None;
+    for (start, end) in line_byte_ranges(existing_text).into_iter().rev() {
+        let line = &existing_text[start..end];
         if line.trim().is_empty() {
             continue;
         }
@@ -444,24 +494,19 @@ fn apply_model_override_nondestructive(
             break;
         };
         if line_id == profile_id {
-            replace_idx = Some(idx);
+            replace_range = Some((start, end));
             break;
         }
     }
 
-    if let Some(idx) = replace_idx {
-        lines[idx] = override_line.as_str();
-        let mut out = lines.join("\n");
-        out.push('\n');
+    if let Some((start, end)) = replace_range {
+        let mut out = String::with_capacity(existing_text.len() + override_line.len());
+        out.push_str(&existing_text[..start]);
+        out.push_str(&override_line);
+        out.push_str(&existing_text[end..]);
         out
     } else {
-        let mut out = existing_text.to_string();
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&override_line);
-        out.push('\n');
-        out
+        append_model_override_line(existing_text, profile_id, model_hint)
     }
 }
 
@@ -652,20 +697,33 @@ pub(crate) fn update_profile_preferred_model(
         ));
     }
 
-    let next_kdl = apply_model_override_nondestructive(&existing_text, profile_id, trimmed_model);
+    let mut next_kdl =
+        apply_model_override_nondestructive(&existing_text, profile_id, trimmed_model);
     if next_kdl.len() as u64 > MAX_PROFILES_FILE_BYTES {
         return Err("bokka-profiles.kdl のサイズが上限（256 KiB）を超えます".to_string());
     }
 
-    let next_registry = LabProfileRegistry::from_kdl(&next_kdl)?;
+    let mut next_registry = LabProfileRegistry::from_kdl(&next_kdl)?;
     if next_registry
         .get(profile_id)
         .and_then(|p| p.preferred_model.as_deref())
         != Some(trimmed_model)
     {
-        return Err(format!(
-            "更新後の bokka-profiles.kdl にプロファイル「{profile_id}」の推奨モデルが反映されませんでした"
-        ));
+        // 複数行 `/-` 直下に該当行があった等で差し替えが効かなかった場合は、元本文末尾への単純追記にフォールバックする
+        next_kdl = append_model_override_line(&existing_text, profile_id, trimmed_model);
+        if next_kdl.len() as u64 > MAX_PROFILES_FILE_BYTES {
+            return Err("bokka-profiles.kdl のサイズが上限（256 KiB）を超えます".to_string());
+        }
+        next_registry = LabProfileRegistry::from_kdl(&next_kdl)?;
+        if next_registry
+            .get(profile_id)
+            .and_then(|p| p.preferred_model.as_deref())
+            != Some(trimmed_model)
+        {
+            return Err(format!(
+                "更新後の bokka-profiles.kdl にプロファイル「{profile_id}」の推奨モデルが反映されませんでした"
+            ));
+        }
     }
 
     atomic_write_private_file(path, next_kdl.as_bytes())?;
@@ -3735,6 +3793,48 @@ mod tests {
         assert_eq!(
             parsed.nodes()[0].arg(0).and_then(|v| v.as_string()),
             Some("a\u{2028}b\u{2029}c\u{0085}d\u{feff}e")
+        );
+
+        // インラインコメント・/- 属性・型注釈付きのユーザー手書き行は置換せず保護して下に追記する
+        let commented_path = tmp.path().join("commented.kdl");
+        let commented_seed = concat!(
+            "profile \"writer\" model=\"old\" // ユーザーメモ\n",
+            "profile \"coder\" model=\"old\" /- max-tokens=2048\n",
+        );
+        std::fs::write(&commented_path, commented_seed).unwrap();
+        let reg_c = update_profile_preferred_model(&commented_path, "writer", "qwen3-8b").unwrap();
+        let saved_c = std::fs::read_to_string(&commented_path).unwrap();
+        assert!(saved_c.starts_with(commented_seed));
+        assert_eq!(
+            reg_c.get("writer").unwrap().preferred_model.as_deref(),
+            Some("qwen3-8b")
+        );
+        assert!(parse_standalone_model_override_line("(myty)profile writer model=old").is_none());
+        assert!(parse_standalone_model_override_line("profile writer model=old // note").is_none());
+        assert!(
+            parse_standalone_model_override_line("profile writer model=old /- max-tokens=2048")
+                .is_none()
+        );
+
+        // CRLF ファイルへの 2 回連続更新で既存行の \r\n が保持される
+        let crlf_path = tmp.path().join("crlf.kdl");
+        let crlf_seed = "// header\r\nprofile coder model=qwen3-4b\r\n";
+        std::fs::write(&crlf_path, crlf_seed).unwrap();
+        let _ = update_profile_preferred_model(&crlf_path, "coder", "qwen3-8b").unwrap();
+        let _ = update_profile_preferred_model(&crlf_path, "coder", "qwen3-14b").unwrap();
+        let saved_crlf = std::fs::read_to_string(&crlf_path).unwrap();
+        assert_eq!(saved_crlf, "// header\r\nprofile coder model=qwen3-14b\r\n");
+
+        // 複数行 /- 直下に該当行があってもフォールバック追記で正常に保存でき、元行も破壊しない
+        let slashdash_path = tmp.path().join("slashdash.kdl");
+        let slashdash_seed = "/-\nprofile writer model=old\n";
+        std::fs::write(&slashdash_path, slashdash_seed).unwrap();
+        let reg_sd = update_profile_preferred_model(&slashdash_path, "writer", "qwen3-8b").unwrap();
+        let saved_sd = std::fs::read_to_string(&slashdash_path).unwrap();
+        assert!(saved_sd.starts_with(slashdash_seed));
+        assert_eq!(
+            reg_sd.get("writer").unwrap().preferred_model.as_deref(),
+            Some("qwen3-8b")
         );
 
         // 未定義プロファイル ID と不正モデルヒントは拒否
