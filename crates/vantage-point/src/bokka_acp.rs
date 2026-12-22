@@ -11,9 +11,10 @@
 //! - **即時中断**: `session/cancel` で進行中セッションの `CancellationToken` を発火し、
 //!   HTTP ストリームを即時破棄して `StopReason::Cancelled` を返す。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,14 +48,17 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_TOKENS: u32 = 1024;
 pub const MAX_HISTORY_TURNS: usize = 12;
 pub const MAX_HISTORY_CHARS: usize = 8_000;
-pub const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 pub const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 pub const MAX_ERROR_BODY_CHARS: usize = 240;
 pub const MAX_SESSION_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_SESSION_ID_LEN: usize = 128;
 pub const MAX_TOOL_ROUNDS: usize = 8;
+pub const MAX_TOOL_CALLS_PER_ROUND: usize = 16;
+pub const MAX_TOOL_NAME_BYTES: usize = 256;
 pub const MAX_TOOL_ARGS_BYTES: usize = 128 * 1024;
+pub const MAX_EXTRA_MESSAGES_BYTES: usize = 256 * 1024;
 
 const PERM_ALLOW_ONCE: &str = "allow_once";
 const PERM_ALLOW_ALWAYS: &str = "allow_always";
@@ -558,9 +562,11 @@ pub struct AssembledToolCall {
 }
 
 /// `index` ごとに `delta.tool_calls` を蓄積・結合するアキュムレータ。
+/// スロット数・ツール名長・引数長の上限超過時は無言切り詰めせず `overflow` エラーを保持する。
 #[derive(Debug, Default)]
 pub struct ToolCallAccumulator {
     slots: std::collections::BTreeMap<usize, (Option<String>, String, String)>,
+    overflow: Option<String>,
 }
 
 impl ToolCallAccumulator {
@@ -570,6 +576,15 @@ impl ToolCallAccumulator {
     }
 
     pub fn push(&mut self, delta: SseToolCallDelta) {
+        if self.overflow.is_some() {
+            return;
+        }
+        if !self.slots.contains_key(&delta.index) && self.slots.len() >= MAX_TOOL_CALLS_PER_ROUND {
+            self.overflow = Some(format!(
+                "1 ラウンドのツール呼び出し件数が上限（{MAX_TOOL_CALLS_PER_ROUND} 件）を超えました"
+            ));
+            return;
+        }
         let entry = self
             .slots
             .entry(delta.index)
@@ -580,27 +595,31 @@ impl ToolCallAccumulator {
             entry.0 = Some(id);
         }
         if let Some(name) = delta.name.filter(|s| !s.is_empty()) {
+            if entry.1.len().saturating_add(name.len()) > MAX_TOOL_NAME_BYTES {
+                self.overflow = Some(format!(
+                    "ツール名が上限サイズ（{MAX_TOOL_NAME_BYTES} bytes）を超えました"
+                ));
+                return;
+            }
             entry.1.push_str(&name);
         }
-        if let Some(args) = delta.arguments.filter(|s| !s.is_empty())
-            && entry.2.len() < MAX_TOOL_ARGS_BYTES
-        {
-            let remaining = MAX_TOOL_ARGS_BYTES - entry.2.len();
-            if args.len() <= remaining {
-                entry.2.push_str(&args);
-            } else {
-                let mut end = remaining;
-                while end > 0 && !args.is_char_boundary(end) {
-                    end -= 1;
-                }
-                entry.2.push_str(&args[..end]);
+        if let Some(args) = delta.arguments.filter(|s| !s.is_empty()) {
+            if entry.2.len().saturating_add(args.len()) > MAX_TOOL_ARGS_BYTES {
+                self.overflow = Some(format!(
+                    "ツール引数が上限サイズ（{MAX_TOOL_ARGS_BYTES} bytes）を超えました"
+                ));
+                return;
             }
+            entry.2.push_str(&args);
         }
     }
 
-    #[must_use]
-    pub fn finish(self) -> Vec<AssembledToolCall> {
-        self.slots
+    pub fn finish(self) -> Result<Vec<AssembledToolCall>, String> {
+        if let Some(err) = self.overflow {
+            return Err(err);
+        }
+        Ok(self
+            .slots
             .into_iter()
             .filter_map(|(idx, (id, name, arguments))| {
                 let name = name.trim().to_string();
@@ -613,7 +632,7 @@ impl ToolCallAccumulator {
                     arguments,
                 })
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -628,11 +647,11 @@ pub enum SseEvent {
     Done,
 }
 
-/// バイト境界・UTF-8 マルチバイト境界・改行分割・64 KiB 行上限に耐える O(N) SSE パーサ。
+/// バイト境界・UTF-8 マルチバイト境界・改行分割・256 KiB 行上限に耐える O(N) SSE パーサ。
+/// 行上限超過時は無言破棄せず `SseEvent::Error` で fail-closed 停止する。
 #[derive(Debug, Default)]
 pub struct SseParser {
     pending: Vec<u8>,
-    dropping_long_line: bool,
     done: bool,
 }
 
@@ -654,14 +673,13 @@ impl SseParser {
             if let Some(rel_nl) = slice.iter().position(|&b| b == b'\n') {
                 let seg = &slice[..rel_nl];
                 cursor += rel_nl + 1;
-                if self.dropping_long_line {
-                    self.dropping_long_line = false;
-                    self.pending.clear();
-                    continue;
-                }
                 if self.pending.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+                    self.done = true;
                     self.pending.clear();
-                    continue;
+                    events.push(SseEvent::Error(format!(
+                        "SSE 行が上限サイズ（{MAX_SSE_LINE_BYTES} bytes）を超えました"
+                    )));
+                    break;
                 }
                 let mut line_bytes = std::mem::take(&mut self.pending);
                 line_bytes.extend_from_slice(seg);
@@ -679,13 +697,14 @@ impl SseParser {
                     break;
                 }
             } else {
-                if !self.dropping_long_line {
-                    if self.pending.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
-                        self.pending.clear();
-                        self.dropping_long_line = true;
-                    } else {
-                        self.pending.extend_from_slice(slice);
-                    }
+                if self.pending.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
+                    self.done = true;
+                    self.pending.clear();
+                    events.push(SseEvent::Error(format!(
+                        "SSE 行が上限サイズ（{MAX_SSE_LINE_BYTES} bytes）を超えました"
+                    )));
+                } else {
+                    self.pending.extend_from_slice(slice);
                 }
                 break;
             }
@@ -695,9 +714,8 @@ impl SseParser {
 
     /// EOF 到達時に末尾の改行なし残余行を処理する。
     pub fn finish(&mut self) -> Vec<SseEvent> {
-        if self.done || self.dropping_long_line || self.pending.is_empty() {
+        if self.done || self.pending.is_empty() {
             self.pending.clear();
-            self.dropping_long_line = false;
             return Vec::new();
         }
         let mut line_bytes = std::mem::take(&mut self.pending);
@@ -755,11 +773,16 @@ impl SseParser {
             }
             if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for (pos, tc) in tool_calls.iter().enumerate() {
-                    let index = tc
-                        .get("index")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(pos);
+                    let index = match tc.get("index") {
+                        None | Some(serde_json::Value::Null) => pos,
+                        Some(val) => {
+                            let Some(idx) = val.as_u64().and_then(|n| usize::try_from(n).ok())
+                            else {
+                                continue;
+                            };
+                            idx
+                        }
+                    };
                     let id = tc
                         .get("id")
                         .and_then(|v| v.as_str())
@@ -1134,6 +1157,12 @@ enum PermissionMemory {
     RejectAlways,
 }
 
+#[derive(Debug, Clone)]
+enum SessionActivity {
+    Prompt(CancellationToken),
+    Loading,
+}
+
 #[cfg(test)]
 type ToolExecutorFactory = Arc<dyn Fn(&[McpServer]) -> Arc<dyn ToolExecutor> + Send + Sync>;
 
@@ -1150,18 +1179,19 @@ pub struct BokkaAcpState {
     session_tools: Mutex<HashMap<String, Arc<dyn ToolExecutor>>>,
     session_permissions: Mutex<HashMap<String, HashMap<String, PermissionMemory>>>,
     persist_lock: Arc<Mutex<()>>,
-    active_prompts: Mutex<HashMap<String, CancellationToken>>,
+    active_sessions: Mutex<HashMap<String, SessionActivity>>,
+    next_tool_call_seq: AtomicU64,
 }
 
-struct ActivePromptGuard {
+struct SessionBusyGuard {
     state: Arc<BokkaAcpState>,
     session_id: String,
 }
 
-impl Drop for ActivePromptGuard {
+impl Drop for SessionBusyGuard {
     fn drop(&mut self) {
         self.state
-            .active_prompts
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.session_id);
@@ -1186,7 +1216,8 @@ impl BokkaAcpState {
             session_tools: Mutex::new(HashMap::new()),
             session_permissions: Mutex::new(HashMap::new()),
             persist_lock: Arc::new(Mutex::new(())),
-            active_prompts: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashMap::new()),
+            next_tool_call_seq: AtomicU64::new(1),
         }
     }
 
@@ -1227,7 +1258,8 @@ impl BokkaAcpState {
             session_tools: Mutex::new(HashMap::new()),
             session_permissions: Mutex::new(HashMap::new()),
             persist_lock: Arc::new(Mutex::new(())),
-            active_prompts: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashMap::new()),
+            next_tool_call_seq: AtomicU64::new(1),
         }
     }
 
@@ -1243,7 +1275,16 @@ impl BokkaAcpState {
         self
     }
 
-    async fn build_tools_for_servers(&self, mcp_servers: &[McpServer]) -> Arc<dyn ToolExecutor> {
+    fn next_tool_call_seq(&self) -> u64 {
+        self.next_tool_call_seq
+            .fetch_add(1, AtomicOrdering::Relaxed)
+    }
+
+    async fn build_tools_for_servers(
+        &self,
+        mcp_servers: &[McpServer],
+        cwd: Option<&Path>,
+    ) -> Arc<dyn ToolExecutor> {
         #[cfg(test)]
         if let Some(ref factory) = self.tool_executor_factory {
             return factory(mcp_servers);
@@ -1251,18 +1292,40 @@ impl BokkaAcpState {
         if mcp_servers.is_empty() {
             return Arc::new(EmptyToolExecutor);
         }
-        BokkaMcpHub::connect_all(mcp_servers).await
+        BokkaMcpHub::connect_all_with_cwd(mcp_servers, cwd).await
     }
 
-    async fn replace_session_tools(&self, session_id: &str, new_tools: Arc<dyn ToolExecutor>) {
-        let prev = self
-            .session_tools
+    /// 新しい `ToolExecutor` をセッションへ設定し、当該セッションの承認記憶をクリアしたうえで
+    /// 旧ハブを返す（呼び出し側は排他ガード解放後に `shutdown().await` する）。
+    fn replace_session_tools_take_old(
+        &self,
+        session_id: &str,
+        new_tools: Arc<dyn ToolExecutor>,
+    ) -> Option<Arc<dyn ToolExecutor>> {
+        self.session_permissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_string(), new_tools);
-        if let Some(old_hub) = prev {
-            old_hub.shutdown().await;
-        }
+            .remove(session_id);
+        self.session_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_string(), new_tools)
+    }
+
+    /// 全セッションの MCP ハブを切断し、承認記憶もクリアする。
+    async fn shutdown_all_tools(&self) {
+        let hubs: Vec<Arc<dyn ToolExecutor>> = {
+            let mut guard = self
+                .session_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().map(|(_, hub)| hub).collect()
+        };
+        self.session_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let _ = futures::future::join_all(hubs.iter().map(|hub| hub.shutdown())).await;
     }
 
     fn get_session_tools(&self, session_id: &str) -> Arc<dyn ToolExecutor> {
@@ -1274,21 +1337,25 @@ impl BokkaAcpState {
             .unwrap_or_else(|| Arc::new(EmptyToolExecutor))
     }
 
-    fn get_permission_memory(&self, session_id: &str, fn_name: &str) -> Option<PermissionMemory> {
+    fn get_permission_memory(
+        &self,
+        session_id: &str,
+        permission_key: &str,
+    ) -> Option<PermissionMemory> {
         self.session_permissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
-            .and_then(|map| map.get(fn_name).copied())
+            .and_then(|map| map.get(permission_key).copied())
     }
 
-    fn set_permission_memory(&self, session_id: &str, fn_name: &str, mem: PermissionMemory) {
+    fn set_permission_memory(&self, session_id: &str, permission_key: &str, mem: PermissionMemory) {
         self.session_permissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(session_id.to_string())
             .or_default()
-            .insert(fn_name.to_string(), mem);
+            .insert(permission_key.to_string(), mem);
     }
 
     /// `persist_lock` を保持したまま最新インメモリ状態をスナップショット保存し、
@@ -1357,28 +1424,81 @@ impl BokkaAcpState {
         (base_url, models)
     }
 
-    fn begin_prompt(&self, session_id: &str) -> Result<CancellationToken, Error> {
+    fn begin_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<(CancellationToken, SessionBusyGuard), Error> {
         let mut active = self
-            .active_prompts
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(session_id) {
-            return Err(Error::invalid_request()
-                .data("prompt already in progress for this session".to_string()));
+        if let Some(existing) = active.get(session_id) {
+            let msg = match existing {
+                SessionActivity::Prompt(_) => "prompt already in progress for this session",
+                SessionActivity::Loading => "session load already in progress for this session",
+            };
+            return Err(Error::invalid_request().data(msg.to_string()));
         }
         let token = CancellationToken::new();
-        active.insert(session_id.to_string(), token.clone());
-        Ok(token)
+        active.insert(
+            session_id.to_string(),
+            SessionActivity::Prompt(token.clone()),
+        );
+        Ok((
+            token,
+            SessionBusyGuard {
+                state: Arc::clone(self),
+                session_id: session_id.to_string(),
+            },
+        ))
+    }
+
+    fn begin_load(self: &Arc<Self>, session_id: &str) -> Result<SessionBusyGuard, Error> {
+        let mut active = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = active.get(session_id) {
+            let msg = match existing {
+                SessionActivity::Prompt(_) => "prompt already in progress for this session",
+                SessionActivity::Loading => "session load already in progress for this session",
+            };
+            return Err(Error::invalid_request().data(msg.to_string()));
+        }
+        active.insert(session_id.to_string(), SessionActivity::Loading);
+        Ok(SessionBusyGuard {
+            state: Arc::clone(self),
+            session_id: session_id.to_string(),
+        })
     }
 
     fn cancel_prompt(&self, session_id: &str) {
         let token = self
-            .active_prompts
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
-            .cloned();
+            .and_then(|activity| match activity {
+                SessionActivity::Prompt(token) => Some(token.clone()),
+                SessionActivity::Loading => None,
+            });
         if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn cancel_all_prompts(&self) {
+        let tokens: Vec<CancellationToken> = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|activity| match activity {
+                SessionActivity::Prompt(token) => Some(token.clone()),
+                SessionActivity::Loading => None,
+            })
+            .collect();
+        for token in tokens {
             token.cancel();
         }
     }
@@ -1519,7 +1639,7 @@ async fn check_tool_permission(
     if route.read_only {
         return PermissionCheckResult::Allowed;
     }
-    match state.get_permission_memory(session_id, &route.function_name) {
+    match state.get_permission_memory(session_id, &route.permission_key) {
         Some(PermissionMemory::AllowAlways) => return PermissionCheckResult::Allowed,
         Some(PermissionMemory::RejectAlways) => {
             return PermissionCheckResult::Rejected(
@@ -1560,7 +1680,7 @@ async fn check_tool_permission(
                     PERM_ALLOW_ALWAYS => {
                         state.set_permission_memory(
                             session_id,
-                            &route.function_name,
+                            &route.permission_key,
                             PermissionMemory::AllowAlways,
                         );
                         PermissionCheckResult::Allowed
@@ -1571,7 +1691,7 @@ async fn check_tool_permission(
                     PERM_REJECT_ALWAYS => {
                         state.set_permission_memory(
                             session_id,
-                            &route.function_name,
+                            &route.permission_key,
                             PermissionMemory::RejectAlways,
                         );
                         PermissionCheckResult::Rejected(
@@ -1641,18 +1761,6 @@ enum PromptTurnOutcome {
     },
 }
 
-fn push_tool_result_message(
-    extra_messages: &mut Vec<serde_json::Value>,
-    tool_call_id: &str,
-    content: &str,
-) {
-    extra_messages.push(serde_json::json!({
-        "role": "tool",
-        "tool_call_id": tool_call_id,
-        "content": content,
-    }));
-}
-
 fn parse_tool_arguments(raw_args: &str) -> (serde_json::Value, Result<serde_json::Value, String>) {
     let trimmed = raw_args.trim();
     if trimmed.is_empty() {
@@ -1704,9 +1812,26 @@ async fn run_prompt_with_tools(
         .map(ToolRoute::to_openai_tool)
         .collect();
     let mut extra_messages: Vec<serde_json::Value> = Vec::new();
+    let mut extra_messages_bytes: usize = 0;
+    let mut used_openai_ids: HashSet<String> = HashSet::new();
     let mut accumulated_text = String::new();
 
-    for _round in 0..MAX_TOOL_ROUNDS {
+    let push_extra = |extra: &mut Vec<serde_json::Value>,
+                      bytes: &mut usize,
+                      msg: serde_json::Value|
+     -> Result<(), String> {
+        let len = serde_json::to_string(&msg).map_or(usize::MAX, |s| s.len());
+        if bytes.saturating_add(len) > MAX_EXTRA_MESSAGES_BYTES {
+            return Err(format!(
+                "ターン内のツール履歴が上限サイズ（{MAX_EXTRA_MESSAGES_BYTES} bytes）を超えました"
+            ));
+        }
+        *bytes = bytes.saturating_add(len);
+        extra.push(msg);
+        Ok(())
+    };
+
+    for round in 0..MAX_TOOL_ROUNDS {
         if cancel.is_cancelled() {
             return PromptTurnOutcome::Cancelled {
                 assistant_text: accumulated_text,
@@ -1761,33 +1886,73 @@ async fn run_prompt_with_tools(
                 } else {
                     serde_json::Value::String(assistant_text)
                 };
-                let tool_calls_json: Vec<serde_json::Value> = tool_calls
+
+                // 全ツール呼び出しに対してセッション内一意な ACP ToolCallId と
+                // ターン内一意な OpenAI tool_call_id を先に確定し、空 arguments を "{}" へ正規化する。
+                let normalized: Vec<(AssembledToolCall, ToolCallId, String, String)> = tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, tc)| {
+                        let acp_seq = state.next_tool_call_seq();
+                        let acp_id = ToolCallId::new(format!("bokka_tc_{acp_seq}"));
+                        let raw_id = tc.id.trim();
+                        let openai_id =
+                            if !raw_id.is_empty() && used_openai_ids.insert(raw_id.to_string()) {
+                                raw_id.to_string()
+                            } else {
+                                let mut attempt = acp_seq;
+                                loop {
+                                    let candidate = format!("call_r{round}_{idx}_{attempt}");
+                                    if used_openai_ids.insert(candidate.clone()) {
+                                        break candidate;
+                                    }
+                                    attempt = attempt.saturating_add(1);
+                                }
+                            };
+                        let norm_args = if tc.arguments.trim().is_empty() {
+                            "{}".to_string()
+                        } else {
+                            tc.arguments.clone()
+                        };
+                        (tc, acp_id, openai_id, norm_args)
+                    })
+                    .collect();
+
+                let tool_calls_json: Vec<serde_json::Value> = normalized
                     .iter()
-                    .map(|tc| {
+                    .map(|(tc, _, openai_id, norm_args)| {
                         serde_json::json!({
-                            "id": tc.id,
+                            "id": openai_id,
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                "arguments": tc.arguments,
+                                "arguments": norm_args,
                             },
                         })
                     })
                     .collect();
-                extra_messages.push(serde_json::json!({
-                    "role": "assistant",
-                    "content": assistant_content,
-                    "tool_calls": tool_calls_json,
-                }));
+                if let Err(err) = push_extra(
+                    &mut extra_messages,
+                    &mut extra_messages_bytes,
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": assistant_content,
+                        "tool_calls": tool_calls_json,
+                    }),
+                ) {
+                    return PromptTurnOutcome::Failed {
+                        assistant_text: accumulated_text,
+                        error: err,
+                    };
+                }
 
-                for tc in tool_calls {
+                for (tc, acp_id, openai_id, norm_args) in normalized {
                     if cancel.is_cancelled() {
                         return PromptTurnOutcome::Cancelled {
                             assistant_text: accumulated_text,
                         };
                     }
-                    let acp_id = ToolCallId::new(tc.id.clone());
-                    let (raw_input, parsed_args) = parse_tool_arguments(&tc.arguments);
+                    let (raw_input, parsed_args) = parse_tool_arguments(&norm_args);
 
                     let Some(route) = tools.get_route(&tc.name) else {
                         let msg = format!("エラー: 未知のツール '{}' です。", tc.name);
@@ -1808,7 +1973,20 @@ async fn run_prompt_with_tools(
                             Some(&msg),
                             None,
                         );
-                        push_tool_result_message(&mut extra_messages, &tc.id, &msg);
+                        if let Err(err) = push_extra(
+                            &mut extra_messages,
+                            &mut extra_messages_bytes,
+                            serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": openai_id,
+                                "content": msg,
+                            }),
+                        ) {
+                            return PromptTurnOutcome::Failed {
+                                assistant_text: accumulated_text,
+                                error: err,
+                            };
+                        }
                         continue;
                     };
 
@@ -1839,7 +2017,20 @@ async fn run_prompt_with_tools(
                                 Some(&err_msg),
                                 None,
                             );
-                            push_tool_result_message(&mut extra_messages, &tc.id, &err_msg);
+                            if let Err(err) = push_extra(
+                                &mut extra_messages,
+                                &mut extra_messages_bytes,
+                                serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": openai_id,
+                                    "content": err_msg,
+                                }),
+                            ) {
+                                return PromptTurnOutcome::Failed {
+                                    assistant_text: accumulated_text,
+                                    error: err,
+                                };
+                            }
                             continue;
                         }
                     };
@@ -1859,7 +2050,20 @@ async fn run_prompt_with_tools(
                                 Some(&reason),
                                 None,
                             );
-                            push_tool_result_message(&mut extra_messages, &tc.id, &reason);
+                            if let Err(err) = push_extra(
+                                &mut extra_messages,
+                                &mut extra_messages_bytes,
+                                serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": openai_id,
+                                    "content": reason,
+                                }),
+                            ) {
+                                return PromptTurnOutcome::Failed {
+                                    assistant_text: accumulated_text,
+                                    error: err,
+                                };
+                            }
                             continue;
                         }
                         PermissionCheckResult::Cancelled => {
@@ -1924,7 +2128,20 @@ async fn run_prompt_with_tools(
                             error: format!("ACP 通知送信失敗: {e}"),
                         };
                     }
-                    push_tool_result_message(&mut extra_messages, &tc.id, &outcome.content);
+                    if let Err(err) = push_extra(
+                        &mut extra_messages,
+                        &mut extra_messages_bytes,
+                        serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": openai_id,
+                            "content": outcome.content,
+                        }),
+                    ) {
+                        return PromptTurnOutcome::Failed {
+                            assistant_text: accumulated_text,
+                            error: err,
+                        };
+                    }
                 }
             }
         }
@@ -2167,7 +2384,15 @@ async fn stream_chat_completion(
         }
     }
 
-    let tool_calls = tool_acc.finish();
+    let tool_calls = match tool_acc.finish() {
+        Ok(calls) => calls,
+        Err(error) => {
+            return RoundOutcome::Failed {
+                assistant_text,
+                error,
+            };
+        }
+    };
     if !tool_calls.is_empty() && !truncated {
         RoundOutcome::ToolCalls {
             assistant_text,
@@ -2215,7 +2440,7 @@ pub async fn run_with_transport(
     let prompt_state = Arc::clone(&state);
     let cancel_state = Arc::clone(&state);
 
-    Agent
+    let result = Agent
         .v1()
         .name("vp-bokka")
         .on_receive_request(
@@ -2235,9 +2460,12 @@ pub async fn run_with_transport(
             async move |req: NewSessionRequest, responder, cx| {
                 let state = Arc::clone(&new_state);
                 let mcp_servers = req.mcp_servers;
+                let cwd = req.cwd;
                 cx.spawn(async move {
                     let (_, models) = state.resolve_endpoint_and_models().await;
-                    let tools = state.build_tools_for_servers(&mcp_servers).await;
+                    let tools = state
+                        .build_tools_for_servers(&mcp_servers, Some(&cwd))
+                        .await;
                     let profile_id = state.resolve_profile_id_with_warn(state.profile.as_deref());
                     let selected_model = state.select_initial_model(&profile_id, &models);
                     let id = uuid::Uuid::new_v4().to_string();
@@ -2251,7 +2479,10 @@ pub async fn run_with_transport(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(id.clone(), session);
-                    state.replace_session_tools(&id, tools).await;
+                    let old = state.replace_session_tools_take_old(&id, tools);
+                    if let Some(old_hub) = old {
+                        old_hub.shutdown().await;
+                    }
                     state.persist_session(&id, "初期");
                     let config_options = build_session_config_options(
                         &models,
@@ -2269,51 +2500,34 @@ pub async fn run_with_transport(
         .on_receive_request(
             async move |req: LoadSessionRequest, responder, cx| {
                 let state = Arc::clone(&load_state);
+                let id = req.session_id.to_string();
                 let mcp_servers = req.mcp_servers;
+                let cwd = req.cwd;
+                let load_guard = match state.begin_load(&id) {
+                    Ok(g) => g,
+                    Err(e) => return responder.respond_with_error(e),
+                };
                 let cx = cx.clone();
                 cx.clone().spawn(async move {
-                    let id = req.session_id.to_string();
-                    let busy = state
-                        .active_prompts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains_key(&id);
-                    if busy {
-                        let _ = responder.respond_with_error(
-                            Error::invalid_request()
-                                .data("prompt already in progress for this session".to_string()),
-                        );
-                        return Ok(());
-                    }
                     let mut session = match load_session_file(&state.sessions_dir, &id) {
                         Ok(s) => s,
                         Err(e) => {
+                            drop(load_guard);
                             let _ = responder
                                 .respond_with_error(Error::invalid_params().data(e.to_string()));
                             return Ok(());
                         }
                     };
                     let (_, models) = state.resolve_endpoint_and_models().await;
-                    let tools = state.build_tools_for_servers(&mcp_servers).await;
+                    let tools = state
+                        .build_tools_for_servers(&mcp_servers, Some(&cwd))
+                        .await;
                     let profile_id = state.resolve_profile_id_with_warn(session.profile.as_deref());
                     session.profile = Some(profile_id.clone());
                     let active_profile = state.profiles.resolve(Some(&profile_id));
                     let synced = sync_selected_model(&mut session, &models, active_profile);
-                    // probe / MCP 接続待ちの間に別 prompt が開始されていないか再確認
-                    let busy_now = state
-                        .active_prompts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains_key(&id);
-                    if busy_now {
-                        tools.shutdown().await;
-                        let _ = responder.respond_with_error(
-                            Error::invalid_request()
-                                .data("prompt already in progress for this session".to_string()),
-                        );
-                        return Ok(());
-                    }
                     if let Err(e) = replay_messages(&cx, &session) {
+                        drop(load_guard);
                         tools.shutdown().await;
                         let _ = responder.respond_with_error(e);
                         return Ok(());
@@ -2329,7 +2543,12 @@ pub async fn run_with_transport(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(id.clone(), session);
-                    state.replace_session_tools(&id, tools).await;
+                    let old_hub = state.replace_session_tools_take_old(&id, tools);
+                    // 排他ガード解放後に旧 MCP ハブを終了する（ロック保持中の await を避ける）
+                    drop(load_guard);
+                    if let Some(hub) = old_hub {
+                        hub.shutdown().await;
+                    }
                     let _ = responder
                         .respond(LoadSessionResponse::new().config_options(config_options));
                     Ok(())
@@ -2476,14 +2695,9 @@ pub async fn run_with_transport(
                         Error::invalid_params().data(format!("session が見つかりません: {sid}")),
                     );
                 }
-                let cancel = match state.begin_prompt(&sid) {
-                    Ok(token) => token,
+                let (cancel, guard) = match state.begin_prompt(&sid) {
+                    Ok(pair) => pair,
                     Err(e) => return responder.respond_with_error(e),
-                };
-                // spawn の外でガードを構築し、未 poll で drop されても active_prompts から必ず解放する。
-                let guard = ActivePromptGuard {
-                    state: Arc::clone(&state),
-                    session_id: sid.clone(),
                 };
 
                 let cx_task = cx.clone();
@@ -2623,15 +2837,18 @@ pub async fn run_with_transport(
                                 }
                             }
                             PromptTurnOutcome::MaxTurnRequests { assistant_text } => {
-                                let err = if assistant_text.trim().is_empty() {
-                                    Some(MAX_TOOL_ROUNDS_MSG.to_string())
+                                let (content, err) = if assistant_text.trim().is_empty() {
+                                    let _ = send_chunk(
+                                        &cx_task,
+                                        &sid,
+                                        StreamSegment::Message(MAX_TOOL_ROUNDS_MSG.to_string()),
+                                    );
+                                    (
+                                        MAX_TOOL_ROUNDS_MSG.to_string(),
+                                        Some(MAX_TOOL_ROUNDS_MSG.to_string()),
+                                    )
                                 } else {
-                                    None
-                                };
-                                let content = if assistant_text.trim().is_empty() {
-                                    MAX_TOOL_ROUNDS_MSG.to_string()
-                                } else {
-                                    assistant_text
+                                    (assistant_text, None)
                                 };
                                 (
                                     StoredMessage {
@@ -2707,7 +2924,10 @@ pub async fn run_with_transport(
             agent_client_protocol::on_receive_notification!(),
         )
         .connect_to(transport)
-        .await
+        .await;
+    state.cancel_all_prompts();
+    state.shutdown_all_tools().await;
+    result
 }
 
 /// stdio 上で `vp bokka acp` サーバーを起動する。
@@ -2809,15 +3029,19 @@ mod tests {
             ]
         );
 
-        // 64 KiB 超の異常行は破棄して次行を正常再開
+        // MAX_SSE_LINE_BYTES 超の異常行は fail-closed で Error を返し以降の行を処理しない
         let mut huge = vec![b'x'; MAX_SSE_LINE_BYTES + 128];
         huge.push(b'\n');
-        let mut events = parser.push_bytes(&huge);
-        events
-            .extend(parser.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n"));
-        assert_eq!(events, vec![SseEvent::Delta("ok".to_string())]);
+        let events = parser.push_bytes(&huge);
+        assert!(
+            matches!(events.as_slice(), [SseEvent::Error(_)]),
+            "oversized SSE line must fail closed: {events:?}"
+        );
+        let after = parser.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n");
+        assert!(after.is_empty(), "parser should stay done after error");
 
-        // error JSON 検知
+        // error JSON 検知（新パーサで検証）
+        let mut parser = SseParser::new();
         let events = parser.push_bytes(b"data: {\"error\":{\"message\":\"context overflow\"}}\n");
         assert_eq!(
             events,
@@ -3960,8 +4184,10 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
     }
 
     fn mock_route(server: &str, tool: &str, read_only: bool, kind: ToolKind) -> ToolRoute {
+        let fn_name = format!("mcp__{server}__{tool}");
         ToolRoute {
-            function_name: format!("mcp__{server}__{tool}"),
+            permission_key: fn_name.clone(),
+            function_name: fn_name,
             server_name: server.to_string(),
             tool_name: tool.to_string(),
             description: Some(format!("{tool} description")),
@@ -4092,7 +4318,7 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
         }
         assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(
-            acc.finish(),
+            acc.finish().unwrap(),
             vec![
                 AssembledToolCall {
                     id: "call_1".to_string(),
@@ -4106,6 +4332,53 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
                 },
             ]
         );
+    }
+
+    #[test]
+    fn sse_parser_ignores_invalid_tool_call_index_and_accumulator_detects_overflow() {
+        let mut parser = SseParser::new();
+        let bad_index = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":\"bad\",\"id\":\"x\",\"function\":{\"name\":\"foo\",\"arguments\":\"{}\"}},{\"index\":-1,\"id\":\"y\",\"function\":{\"name\":\"bar\",\"arguments\":\"{}\"}},{\"index\":null,\"id\":\"ok_null\",\"function\":{\"name\":\"baz\",\"arguments\":\"{}\"}}]}}]}\n\n";
+        let events = parser.push_bytes(bad_index.as_bytes());
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SseEvent::ToolCallDelta(d) => {
+                assert_eq!(d.id.as_deref(), Some("ok_null"));
+                assert_eq!(d.index, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // スロット数上限超過
+        let mut acc_slots = ToolCallAccumulator::new();
+        for i in 0..=MAX_TOOL_CALLS_PER_ROUND {
+            acc_slots.push(SseToolCallDelta {
+                index: i,
+                id: Some(format!("c{i}")),
+                name: Some("t".to_string()),
+                arguments: Some("{}".to_string()),
+            });
+        }
+        assert!(acc_slots.finish().is_err());
+
+        // name 長上限超過
+        let mut acc_name = ToolCallAccumulator::new();
+        acc_name.push(SseToolCallDelta {
+            index: 0,
+            id: Some("c0".to_string()),
+            name: Some("a".repeat(MAX_TOOL_NAME_BYTES + 1)),
+            arguments: Some("{}".to_string()),
+        });
+        assert!(acc_name.finish().is_err());
+
+        // arguments 長上限超過
+        let mut acc_args = ToolCallAccumulator::new();
+        acc_args.push(SseToolCallDelta {
+            index: 0,
+            id: Some("c0".to_string()),
+            name: Some("t".to_string()),
+            arguments: Some("a".repeat(MAX_TOOL_ARGS_BYTES + 1)),
+        });
+        assert!(acc_args.finish().is_err());
     }
 
     #[test]
@@ -4635,8 +4908,21 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
         let (client_ch, agent_ch) = Channel::duplex();
         let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
 
+        let updates = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let updates_rx = Arc::clone(&updates);
+
         let result = Client
             .v1()
+            .on_receive_notification(
+                async move |notif: SessionNotification, _cx| {
+                    updates_rx
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(notif.update).unwrap());
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
             .connect_with(client_ch, async move |cx| {
                 let _init: InitializeResponse = cx
                     .send_request(InitializeRequest::new(
@@ -4664,6 +4950,14 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
         let _ = agent_task.await;
         let _ = server.await;
         assert_eq!(executor.recorded_calls().len(), MAX_TOOL_ROUNDS);
+        let notifs = updates.lock().unwrap();
+        assert!(
+            notifs
+                .iter()
+                .any(|u| u["sessionUpdate"] == "agent_message_chunk"
+                    && u["content"]["text"] == MAX_TOOL_ROUNDS_MSG),
+            "MaxTurnRequests live message missing: {notifs:?}"
+        );
     }
 
     #[tokio::test]
@@ -4798,6 +5092,11 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
                     state_check.get_session_tools(&sid.to_string()).list_tools()[0].tool_name,
                     "read_one"
                 );
+                state_check.set_permission_memory(
+                    &sid.to_string(),
+                    "mcp__s1__read_one",
+                    PermissionMemory::AllowAlways,
+                );
                 let _loaded: LoadSessionResponse = cx
                     .send_request(LoadSessionRequest::new(sid.clone(), tmp.path()))
                     .block_task()
@@ -4806,6 +5105,12 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
                     state_check.get_session_tools(&sid.to_string()).list_tools()[0].tool_name,
                     "read_two"
                 );
+                assert!(
+                    state_check
+                        .get_permission_memory(&sid.to_string(), "mcp__s1__read_one")
+                        .is_none(),
+                    "load_session must clear session_permissions"
+                );
                 Ok(())
             })
             .await;
@@ -4813,6 +5118,176 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
         result.unwrap();
         let _ = agent_task.await;
         assert!(first.shutdown_called.load(Ordering::SeqCst));
-        assert!(!second.shutdown_called.load(Ordering::SeqCst));
+        assert!(
+            second.shutdown_called.load(Ordering::SeqCst),
+            "shutdown_all_tools must shut down active hubs on transport exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_duplicate_tool_call_ids_and_empty_args_are_normalized() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            // Round 1: duplicate "call_0" twice with empty arguments
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[
+                    ("call_0", "mcp__vp__get_status", ""),
+                    ("call_0", "mcp__vp__get_status", "   "),
+                ]),
+            )
+            .await;
+
+            // Round 2: another duplicate "call_0"
+            let (mut s, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("call_0", "mcp__vp__get_status", "")]),
+            )
+            .await;
+
+            // Round 3: final response
+            let (mut s, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+        });
+
+        let executor = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "vp",
+            "get_status",
+            true,
+            ToolKind::Read,
+        )]));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let acp_tc_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let acp_tc_ids_rx = Arc::clone(&acp_tc_ids);
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |notif: SessionNotification, _cx| {
+                    let val = serde_json::to_value(notif.update).unwrap();
+                    if val["sessionUpdate"] == "tool_call"
+                        && let Some(id) = val["toolCallId"].as_str()
+                    {
+                        acp_tc_ids_rx.lock().unwrap().push(id.to_string());
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        created.session_id,
+                        vec![ContentBlock::Text(TextContent::new("重複ID"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+
+        let ids = acp_tc_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3);
+        let unique_acp: HashSet<&String> = ids.iter().collect();
+        assert_eq!(
+            unique_acp.len(),
+            3,
+            "ACP ToolCallIds must be unique: {ids:?}"
+        );
+
+        let reqs = captured.lock().unwrap();
+        let final_msgs = reqs[1]["messages"].as_array().unwrap();
+        let mut assistant_ids = Vec::new();
+        let mut tool_ids = Vec::new();
+        for msg in final_msgs {
+            if msg["role"] == "assistant"
+                && let Some(tcs) = msg["tool_calls"].as_array()
+            {
+                for tc in tcs {
+                    assistant_ids.push(tc["id"].as_str().unwrap().to_string());
+                    assert_eq!(
+                        tc["function"]["arguments"], "{}",
+                        "empty arguments must be normalized to \"{{}}\""
+                    );
+                }
+            }
+            if msg["role"] == "tool" {
+                tool_ids.push(msg["tool_call_id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(assistant_ids.len(), 3);
+        assert_eq!(assistant_ids, tool_ids);
+        let unique_openai: HashSet<&String> = assistant_ids.iter().collect();
+        assert_eq!(
+            unique_openai.len(),
+            3,
+            "OpenAI tool_call_ids must be unique across rounds: {assistant_ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_permission_memory_is_bound_to_permission_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = BokkaAcpState::with_override(
+            tmp.path().to_path_buf(),
+            "http://127.0.0.1:9".to_string(),
+            Some(vec!["plamo-3-chat".to_string()]),
+        );
+        let mut r1 = mock_route("creo", "patch_memory", false, ToolKind::Edit);
+        r1.permission_key = "mcp:server_a_hash".to_string();
+        let mut r2 = mock_route("creo", "patch_memory", false, ToolKind::Edit);
+        r2.permission_key = "mcp:server_b_hash".to_string();
+
+        state.set_permission_memory("s1", &r1.permission_key, PermissionMemory::AllowAlways);
+        assert_eq!(
+            state.get_permission_memory("s1", &r1.permission_key),
+            Some(PermissionMemory::AllowAlways)
+        );
+        assert_eq!(state.get_permission_memory("s1", &r2.permission_key), None);
     }
 }

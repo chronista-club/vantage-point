@@ -12,7 +12,8 @@
 //! - **安全境界**: `is_tool_read_only` は安全側倒し（明示 `read_only_hint == Some(true)` かつ
 //!   非破壊、または厳格な読み取り系 allowlist かつ破壊的語彙なしのみ `true`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,6 +37,10 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 /// OpenAI function name の最大文字数（`[a-zA-Z0-9_-]{1,64}`）。
 pub const MAX_FUNCTION_NAME_LEN: usize = 64;
+/// 1 セッションに接続する MCP サーバー数上限。
+pub const MAX_MCP_SERVERS: usize = 16;
+/// 1 セッションで公開する MCP ツール総数上限。
+pub const MAX_MCP_TOOLS: usize = 128;
 /// `shutdown()` 時のグレースフル終了待ち上限。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 子プロセス stderr の 1 行最大長（メモリ膨張防止）。
@@ -47,11 +52,11 @@ const TRUNCATION_SUFFIX: &str = "\n…(出力を16KiBで切り詰めました)";
 const READ_ONLY_PREFIXES: &[&str] = &["read_", "get_", "list_", "search_", "find_", "inspect_"];
 
 /// `annotations` が無い場合に自動実行を許可する読み取り系完全一致名。
+/// 注意: `wire_recv` は未読カーソルを進める副作用があるため含めない。
 const READ_ONLY_EXACT_NAMES: &[&str] = &[
     "status",
     "health",
     "briefing",
-    "wire_recv",
     "wire_inbox",
     "wire_thread",
     "observation_list",
@@ -64,93 +69,293 @@ const READ_ONLY_EXACT_NAMES: &[&str] = &[
     "read_board",
 ];
 
-/// 安全境界で読み取り系名と併存した場合でも要承認に倒す破壊的・変更系語彙。
+/// 安全境界で読み取り系名・`read_only_hint == Some(true)` と併存した場合でも要承認に倒す破壊的・変更系語彙。
 const DESTRUCTIVE_VOCAB: &[&str] = &[
+    // 作成・変更・削除
     "write",
+    "writes",
+    "writing",
+    "written",
     "edit",
+    "edits",
+    "editing",
+    "edited",
     "update",
+    "updates",
+    "updating",
+    "updated",
     "patch",
+    "patches",
+    "patching",
+    "patched",
     "delete",
+    "deletes",
+    "deleting",
+    "deleted",
     "remove",
+    "removes",
+    "removing",
+    "removed",
     "rm",
     "del",
     "drop",
+    "drops",
+    "dropping",
+    "dropped",
     "create",
+    "creates",
+    "creating",
+    "created",
     "add",
+    "adds",
+    "adding",
     "new",
     "set",
+    "sets",
     "put",
+    "puts",
     "post",
+    "posts",
     "send",
+    "sends",
+    "sending",
+    // 実行・プロセス制御
     "exec",
     "execute",
+    "executes",
+    "executing",
+    "executed",
     "run",
+    "runs",
+    "running",
+    "eval",
+    "evals",
+    "evaluate",
+    "evaluates",
+    "evaluating",
+    "spawn",
+    "spawns",
+    "spawning",
+    "launch",
+    "launches",
+    "launching",
+    "invoke",
+    "invokes",
+    "invoking",
+    "trigger",
+    "triggers",
+    "triggering",
     "kill",
+    "kills",
+    "killing",
+    "killed",
     "stop",
+    "stops",
+    "stopping",
+    "stopped",
     "start",
+    "starts",
+    "starting",
     "restart",
+    "restarts",
+    "restarting",
+    "shutdown",
+    "shutdowns",
+    "terminate",
+    "terminates",
+    "terminating",
+    "abort",
+    "aborts",
+    "aborting",
+    // クリア・掃除・データ破壊
     "reset",
+    "resets",
     "clear",
+    "clears",
+    "clearing",
     "purge",
+    "purges",
+    "purging",
+    "prune",
+    "prunes",
+    "pruning",
+    "cleanup",
+    "cleanups",
+    "clean",
+    "cleans",
+    "cleaning",
+    "flush",
+    "flushes",
+    "flushing",
     "truncate",
+    "truncates",
+    "truncating",
     "overwrite",
+    "overwrites",
+    "overwriting",
     "replace",
+    "replaces",
+    "replacing",
     "modify",
+    "modifies",
+    "modifying",
     "mutate",
+    "mutates",
+    "mutating",
+    "destroy",
+    "destroys",
+    "destroying",
+    "wipe",
+    "wipes",
+    "wiping",
+    "format",
+    "formats",
+    "formatting",
+    // 転送・同期・権限・Git 操作
     "apply",
+    "applies",
+    "applying",
     "commit",
+    "commits",
+    "committing",
     "push",
+    "pushes",
+    "pushing",
+    "pull",
+    "pulls",
+    "pulling",
     "merge",
+    "merges",
+    "merging",
+    "checkout",
+    "checkouts",
+    "rebase",
+    "rebases",
+    "clone",
+    "clones",
+    "cloning",
     "deploy",
+    "deploys",
+    "deploying",
     "install",
+    "installs",
+    "installing",
     "uninstall",
+    "uninstalls",
+    "uninstalling",
+    "upload",
+    "uploads",
+    "uploading",
+    "export",
+    "exports",
+    "exporting",
+    "import",
+    "imports",
+    "importing",
+    "restore",
+    "restores",
+    "restoring",
+    "grant",
+    "grants",
+    "granting",
+    "revoke",
+    "revokes",
+    "revoking",
     "chmod",
     "chown",
     "rename",
+    "renames",
+    "renaming",
     "move",
+    "moves",
+    "moving",
     "mv",
     "copy",
+    "copies",
+    "copying",
     "cp",
     "save",
+    "saves",
+    "saving",
     "append",
+    "appends",
+    "appending",
     "insert",
+    "inserts",
+    "inserting",
     "upsert",
-    "destroy",
-    "wipe",
-    "format",
+    "upserts",
+    // VP / Creo 状態変更系
     "lock",
+    "locks",
+    "locking",
     "unlock",
+    "unlocks",
+    "unlocking",
     "ack",
+    "acks",
     "complete",
+    "completes",
     "close",
+    "closes",
     "reopen",
+    "reopens",
     "cancel",
+    "cancels",
+    "canceling",
+    "cancelling",
     "delegate",
+    "delegates",
     "handoff",
     "respond",
+    "responds",
     "reply",
+    "replies",
     "forget",
+    "forgets",
+    "forgetting",
     "supersede",
+    "supersedes",
     "propose",
+    "proposes",
     "accept",
+    "accepts",
     "reject",
+    "rejects",
     "revert",
+    "reverts",
     "annotate",
+    "annotates",
     "attach",
+    "attaches",
     "detach",
+    "detaches",
     "link",
+    "links",
     "unlink",
+    "unlinks",
     "remember",
+    "remembers",
     "record",
+    "records",
     "switch",
+    "switches",
     "archive",
+    "archives",
     "pin",
+    "pins",
     "unpin",
+    "unpins",
     "tag",
+    "tags",
     "disable",
+    "disables",
     "enable",
+    "enables",
     "reorder",
+    "reorders",
     "sync",
+    "syncs",
 ];
 
 /// OpenAI function name から元 MCP `(server_name, tool_name)` と属性へ逆引きするルート情報。
@@ -159,6 +364,8 @@ pub struct ToolRoute {
     pub function_name: String,
     pub server_name: String,
     pub tool_name: String,
+    /// セッション承認メモリ（`AllowAlways` / `RejectAlways`）用のサーバー実体＋ツール識別子。
+    pub permission_key: String,
     pub description: Option<String>,
     pub input_schema: serde_json::Value,
     pub read_only: bool,
@@ -398,20 +605,55 @@ pub fn assign_function_names(pairs: &[(String, String)]) -> HashMap<(String, Str
     assigned
 }
 
-fn has_destructive_vocab(lower_name: &str) -> bool {
-    lower_name
-        .split(['_', '-', '.', '/'])
-        .any(|token| DESTRUCTIVE_VOCAB.contains(&token))
+/// ツール名を camelCase 境界および非 ASCII 英字境界で小文字トークンへ分解する。
+/// 例: `get_orCreate` → `["get", "or", "create"]`、`read_db:drop` → `["read", "db", "drop"]`、
+/// `read_delete2` → `["read", "delete"]`、`readHTTPPost` → `["read", "http", "post"]`。
+fn tokenize_tool_name(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = name.chars().collect();
+    let mut current = String::new();
+
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if !c.is_ascii_alphabetic() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if !current.is_empty() && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if prev.is_ascii_lowercase() || (prev.is_ascii_uppercase() && next_is_lower) {
+                tokens.push(std::mem::take(&mut current));
+            }
+        }
+        current.push(c.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn has_destructive_vocab(name: &str) -> bool {
+    tokenize_tool_name(name)
+        .iter()
+        .any(|token| DESTRUCTIVE_VOCAB.contains(&token.as_str()))
 }
 
 /// ツールが読み取り専用（自動実行可）か安全側倒しで判定する。
 ///
-/// 1. `annotations.destructive_hint == Some(true)` または
+/// 1. ツール名に破壊的・変更系語彙が含まれる → `false`（`read_only_hint == Some(true)` でも要承認）
+/// 2. `annotations.destructive_hint == Some(true)` または
 ///    `annotations.read_only_hint == Some(false)` → `false`（要承認）
-/// 2. `annotations.read_only_hint == Some(true)` → `true`（自動実行可）
-/// 3. それ以外（未指定）: 明確な読み取り系プレフィックス/名前かつ破壊的語彙を含まない場合のみ `true`。
+/// 3. `annotations.read_only_hint == Some(true)` → `true`（自動実行可）
+/// 4. それ以外（未指定）: 明確な読み取り系プレフィックス/名前のみ `true`。
 #[must_use]
 pub fn is_tool_read_only(tool: &Tool) -> bool {
+    if has_destructive_vocab(&tool.name) {
+        return false;
+    }
     if let Some(ref ann) = tool.annotations {
         if ann.destructive_hint == Some(true) || ann.read_only_hint == Some(false) {
             return false;
@@ -422,9 +664,6 @@ pub fn is_tool_read_only(tool: &Tool) -> bool {
     }
 
     let lower = tool.name.to_ascii_lowercase();
-    if has_destructive_vocab(&lower) {
-        return false;
-    }
     READ_ONLY_EXACT_NAMES.contains(&lower.as_str())
         || READ_ONLY_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
@@ -433,11 +672,11 @@ pub fn is_tool_read_only(tool: &Tool) -> bool {
 #[must_use]
 pub fn classify_tool_kind(tool_name: &str, read_only: bool) -> ToolKind {
     let lower = tool_name.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower.split(['_', '-', '.', '/']).collect();
+    let tokens = tokenize_tool_name(tool_name);
 
     if tokens.iter().any(|t| {
         matches!(
-            *t,
+            t.as_str(),
             "delete"
                 | "remove"
                 | "rm"
@@ -445,6 +684,7 @@ pub fn classify_tool_kind(tool_name: &str, read_only: bool) -> ToolKind {
                 | "drop"
                 | "forget"
                 | "purge"
+                | "prune"
                 | "wipe"
                 | "destroy"
                 | "clear"
@@ -457,14 +697,14 @@ pub fn classify_tool_kind(tool_name: &str, read_only: bool) -> ToolKind {
         || lower.starts_with("find_")
         || tokens
             .iter()
-            .any(|t| matches!(*t, "search" | "find" | "grep" | "query" | "lookup"))
+            .any(|t| matches!(t.as_str(), "search" | "find" | "grep" | "query" | "lookup"))
     {
         return ToolKind::Search;
     }
 
     if tokens.iter().any(|t| {
         matches!(
-            *t,
+            t.as_str(),
             "write"
                 | "edit"
                 | "update"
@@ -522,35 +762,42 @@ pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
 fn format_call_tool_result(result: &CallToolResult) -> ToolCallOutcome {
     let is_error = result.is_error == Some(true);
     let mut parts = Vec::new();
+    let mut collected_bytes = 0usize;
+    let mut early_truncated = false;
     for block in &result.content {
-        match block {
+        if collected_bytes > MAX_TOOL_OUTPUT_BYTES {
+            early_truncated = true;
+            break;
+        }
+        let text = match block {
             ContentBlock::Text(t) => {
-                if !t.text.is_empty() {
-                    parts.push(t.text.clone());
+                if t.text.is_empty() {
+                    continue;
                 }
+                t.text.clone()
             }
             ContentBlock::Resource(res) => match &res.resource {
                 rmcp::model::ResourceContents::TextResourceContents { text, .. } => {
-                    if !text.is_empty() {
-                        parts.push(text.clone());
+                    if text.is_empty() {
+                        continue;
                     }
+                    text.clone()
                 }
                 rmcp::model::ResourceContents::BlobResourceContents { uri, .. } => {
-                    parts.push(format!("[blob resource: {uri}]"));
+                    format!("[blob resource: {uri}]")
                 }
-                _ => parts.push("[resource]".to_string()),
+                _ => "[resource]".to_string(),
             },
             ContentBlock::ResourceLink(link) => {
-                parts.push(format!("[resource_link: {} ({})]", link.name, link.uri));
+                format!("[resource_link: {} ({})]", link.name, link.uri)
             }
-            ContentBlock::Image(img) => {
-                parts.push(format!("[image: {}]", img.mime_type));
-            }
-            ContentBlock::Audio(aud) => {
-                parts.push(format!("[audio: {}]", aud.mime_type));
-            }
-            _ => parts.push("[unsupported content]".to_string()),
-        }
+            ContentBlock::Image(img) => format!("[image: {}]", img.mime_type),
+            ContentBlock::Audio(aud) => format!("[audio: {}]", aud.mime_type),
+            _ => "[unsupported content]".to_string(),
+        };
+        let sep = usize::from(!parts.is_empty());
+        collected_bytes = collected_bytes.saturating_add(sep + text.len());
+        parts.push(text);
     }
 
     let raw_text = if !parts.is_empty() {
@@ -563,9 +810,28 @@ fn format_call_tool_result(result: &CallToolResult) -> ToolCallOutcome {
         "(出力なし)".to_string()
     };
 
-    let (content, truncated) = truncate_utf8_bytes(&raw_text, MAX_TOOL_OUTPUT_BYTES);
+    let (mut content, mut truncated) = truncate_utf8_bytes(&raw_text, MAX_TOOL_OUTPUT_BYTES);
+    if early_truncated && !truncated {
+        // ブロック数打ち切りにより後続が省略された場合は明示的に切り詰め扱いとする
+        let (cut, _) = truncate_utf8_bytes(
+            &format!("{content}{TRUNCATION_SUFFIX}"),
+            MAX_TOOL_OUTPUT_BYTES,
+        );
+        content = cut;
+        truncated = true;
+    }
+
     let raw_output = if let Some(ref structured) = result.structured_content {
-        structured.clone()
+        let serialized_len = serde_json::to_string(structured).map_or(usize::MAX, |s| s.len());
+        if serialized_len <= MAX_TOOL_OUTPUT_BYTES {
+            structured.clone()
+        } else {
+            serde_json::json!({
+                "content": content,
+                "isError": is_error,
+                "truncated": true,
+            })
+        }
     } else {
         serde_json::json!({
             "content": content,
@@ -579,6 +845,98 @@ fn format_call_tool_result(result: &CallToolResult) -> ToolCallOutcome {
         is_error,
         truncated,
         raw_output: Some(raw_output),
+    }
+}
+
+/// 動的ローダ注入に繋がる危険環境変数（ASCII 大文字小文字無視）か判定する。
+#[must_use]
+pub fn is_dangerous_loader_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "LD_AUDIT"
+                | "LD_DYNAMIC_WEAK"
+                | "LD_ORIGIN_PATH"
+                | "LD_DEBUG_OUTPUT"
+                | "LD_PROFILE"
+        )
+}
+
+/// `stdio.env` から危険なローダ環境変数を warn ログ付きで除外して返す。
+fn filter_mcp_env(
+    server_name: &str,
+    env: &[agent_client_protocol::v1::schema::EnvVariable],
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(env.len());
+    for var in env {
+        if is_dangerous_loader_env(&var.name) {
+            tracing::warn!(
+                mcp_server = %server_name,
+                env_var = %var.name,
+                "危険なローダ環境変数を MCP 子プロセスへ渡さずブロックしました"
+            );
+            continue;
+        }
+        out.push((var.name.clone(), var.value.clone()));
+    }
+    out
+}
+
+/// サーバー実体（名前・コマンド・引数・ソート済み env）とツール名から承認記憶キーを計算する。
+fn compute_permission_key(
+    stdio: &McpServerStdio,
+    safe_env: &[(String, String)],
+    tool_name: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    let feed = |h: &mut Sha256, bytes: &[u8]| {
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    };
+    feed(&mut hasher, stdio.name.as_bytes());
+    let cmd_str = stdio.command.to_string_lossy();
+    feed(&mut hasher, cmd_str.as_bytes());
+    hasher.update((stdio.args.len() as u64).to_be_bytes());
+    for arg in &stdio.args {
+        feed(&mut hasher, arg.as_bytes());
+    }
+    let mut sorted_env = safe_env.to_vec();
+    sorted_env.sort();
+    hasher.update((sorted_env.len() as u64).to_be_bytes());
+    for (k, v) in &sorted_env {
+        feed(&mut hasher, k.as_bytes());
+        feed(&mut hasher, v.as_bytes());
+    }
+    feed(&mut hasher, tool_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("mcp:{hex}")
+}
+
+/// 既使用キーと衝突しない一意の `server_key` を割り当てる。
+/// 例: `["srv_2", "srv", "srv"]` → `"srv_2"`, `"srv"`, `"srv_3"`。
+fn allocate_unique_server_key(raw_name: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(raw_name.to_string()) {
+        return raw_name.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{raw_name}_{n}");
+        if used.insert(candidate.clone()) {
+            tracing::warn!(
+                mcp_server = %raw_name,
+                assigned_key = %candidate,
+                "同名の MCP サーバーが複数指定されたため一意キーを付与します"
+            );
+            return candidate;
+        }
+        n += 1;
     }
 }
 
@@ -624,15 +982,35 @@ fn spawn_stderr_drainer(server_name: String, mut stderr: tokio::process::ChildSt
     });
 }
 
+struct ConnectedMcpServer {
+    stdio: McpServerStdio,
+    safe_env: Vec<(String, String)>,
+    service: RunningService<RoleClient, ()>,
+    tools: Vec<Tool>,
+}
+
 /// 1 つの `McpServer::Stdio` に接続し、サービスとツール一覧を返す。
 async fn connect_stdio_server(
     stdio: &McpServerStdio,
-) -> Result<(String, RunningService<RoleClient, ()>, Vec<Tool>), String> {
+    cwd: Option<&Path>,
+) -> Result<ConnectedMcpServer, String> {
     let server_name = stdio.name.clone();
+    let safe_env = filter_mcp_env(&server_name, &stdio.env);
+
     let mut cmd = Command::new(&stdio.command);
     cmd.args(&stdio.args);
-    for env_var in &stdio.env {
-        cmd.env(&env_var.name, &env_var.value);
+    if let Some(dir) = cwd
+        && dir.is_absolute()
+        && dir.is_dir()
+    {
+        cmd.current_dir(dir);
+    }
+    for key in crate::spawn_env::inherited_agent_host_env_to_strip() {
+        cmd.env_remove(key);
+    }
+    cmd.env("PATH", crate::spawn_env::augmented_spawn_path());
+    for (k, v) in &safe_env {
+        cmd.env(k, v);
     }
     // 親プロセス終了・drop 時のゾンビ化を防ぐ
     cmd.kill_on_drop(true);
@@ -667,7 +1045,12 @@ async fn connect_stdio_server(
         }
     };
 
-    Ok((server_name, service, tools))
+    Ok(ConnectedMcpServer {
+        stdio: stdio.clone(),
+        safe_env,
+        service,
+        tools,
+    })
 }
 
 /// セッション単位で複数 MCP サーバーを束ねるハブ。
@@ -691,14 +1074,29 @@ impl BokkaMcpHub {
     }
 
     /// ACP `mcp_servers` 一覧へ並列接続し、成功したサーバーのツールを統合して返す。
+    pub async fn connect_all(servers: &[McpServer]) -> Arc<Self> {
+        Self::connect_all_with_cwd(servers, None).await
+    }
+
+    /// `cwd` を子プロセス作業ディレクトリに指定して ACP `mcp_servers` 一覧へ並列接続する。
     ///
     /// - 非 Stdio（HTTP / SSE 等）は `tracing::warn!` でスキップ。
     /// - 1 サーバーの失敗で全体は失敗させず、warn ログで他サーバー / 通常対話へフォールバック。
-    pub async fn connect_all(servers: &[McpServer]) -> Arc<Self> {
+    pub async fn connect_all_with_cwd(servers: &[McpServer], cwd: Option<&Path>) -> Arc<Self> {
         let mut stdio_servers = Vec::new();
         for server in servers {
             match server {
-                McpServer::Stdio(stdio) => stdio_servers.push(stdio.clone()),
+                McpServer::Stdio(stdio) => {
+                    if stdio_servers.len() >= MAX_MCP_SERVERS {
+                        tracing::warn!(
+                            mcp_server = %stdio.name,
+                            limit = MAX_MCP_SERVERS,
+                            "MCP サーバー数が上限を超えたためスキップします"
+                        );
+                        continue;
+                    }
+                    stdio_servers.push(stdio.clone());
+                }
                 McpServer::Http(http) => {
                     tracing::warn!(
                         mcp_server = %http.name,
@@ -721,27 +1119,36 @@ impl BokkaMcpHub {
             return Arc::new(Self::empty());
         }
 
-        let results =
-            futures::future::join_all(stdio_servers.iter().map(connect_stdio_server)).await;
+        let results = futures::future::join_all(
+            stdio_servers
+                .iter()
+                .map(|stdio| connect_stdio_server(stdio, cwd)),
+        )
+        .await;
 
-        let mut connected: Vec<(String, RunningService<RoleClient, ()>, Vec<Tool>)> = Vec::new();
-        let mut seen_names: HashMap<String, usize> = HashMap::new();
+        let mut connected: Vec<(String, ConnectedMcpServer)> = Vec::new();
+        let mut used_server_keys: HashSet<String> = HashSet::new();
         for res in results {
             match res {
-                Ok((raw_name, service, tools)) => {
-                    let count = seen_names.entry(raw_name.clone()).or_insert(0);
-                    *count += 1;
-                    let server_key = if *count == 1 {
-                        raw_name
-                    } else {
-                        tracing::warn!(
-                            mcp_server = %raw_name,
-                            duplicate_index = *count,
-                            "同名の MCP サーバーが複数指定されたため接尾辞を付与します"
-                        );
-                        format!("{raw_name}_{count}")
-                    };
-                    connected.push((server_key, service, tools));
+                Ok(mut conn) => {
+                    let server_key =
+                        allocate_unique_server_key(&conn.stdio.name, &mut used_server_keys);
+                    // 同一サーバー内の重複ツール名を除外する
+                    let mut seen_tool_names: HashSet<String> = HashSet::new();
+                    conn.tools.retain(|tool| {
+                        let name = tool.name.to_string();
+                        if seen_tool_names.insert(name.clone()) {
+                            true
+                        } else {
+                            tracing::warn!(
+                                mcp_server = %server_key,
+                                tool = %name,
+                                "同一 MCP サーバー内の重複ツール名をスキップします"
+                            );
+                            false
+                        }
+                    });
+                    connected.push((server_key, conn));
                 }
                 Err(msg) => {
                     tracing::warn!("{msg}");
@@ -750,35 +1157,54 @@ impl BokkaMcpHub {
         }
 
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for (server_name, _, tools) in &connected {
-            for tool in tools {
+        for (server_name, conn) in &connected {
+            for tool in &conn.tools {
                 pairs.push((server_name.clone(), tool.name.to_string()));
             }
         }
         let name_map = assign_function_names(&pairs);
 
         let mut routes = Vec::new();
-        let mut route_index = HashMap::new();
+        let mut seen_fn_names: HashSet<String> = HashSet::new();
         let mut peers = HashMap::new();
         let mut services = Vec::new();
 
-        for (server_name, service, tools) in connected {
-            peers.insert(server_name.clone(), service.peer().clone());
-            services.push(service);
-            for tool in tools {
+        for (server_name, conn) in connected {
+            peers.insert(server_name.clone(), conn.service.peer().clone());
+            services.push(conn.service);
+            for tool in conn.tools {
+                if routes.len() >= MAX_MCP_TOOLS {
+                    tracing::warn!(
+                        mcp_server = %server_name,
+                        tool = %tool.name,
+                        limit = MAX_MCP_TOOLS,
+                        "MCP ツール総数が上限を超えたためスキップします"
+                    );
+                    continue;
+                }
                 let tool_name = tool.name.to_string();
                 let key = (server_name.clone(), tool_name.clone());
                 let Some(function_name) = name_map.get(&key).cloned() else {
                     continue;
                 };
+                if !seen_fn_names.insert(function_name.clone()) {
+                    tracing::warn!(
+                        mcp_server = %server_name,
+                        tool = %tool_name,
+                        function_name = %function_name,
+                        "重複する OpenAI function name をスキップします"
+                    );
+                    continue;
+                }
                 let read_only = is_tool_read_only(&tool);
                 let kind = classify_tool_kind(&tool_name, read_only);
-                let idx = routes.len();
-                route_index.insert(function_name.clone(), idx);
+                let permission_key =
+                    compute_permission_key(&conn.stdio, &conn.safe_env, &tool_name);
                 routes.push(ToolRoute {
                     function_name,
                     server_name: server_name.clone(),
                     tool_name,
+                    permission_key,
                     description: tool.description.as_deref().map(ToString::to_string),
                     input_schema: tool_input_schema_value(&tool),
                     read_only,
@@ -788,7 +1214,7 @@ impl BokkaMcpHub {
         }
 
         routes.sort_by(|a, b| a.function_name.cmp(&b.function_name));
-        route_index.clear();
+        let mut route_index = HashMap::with_capacity(routes.len());
         for (idx, route) in routes.iter().enumerate() {
             route_index.insert(route.function_name.clone(), idx);
         }
@@ -875,9 +1301,12 @@ impl ToolExecutor for BokkaMcpHub {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        for service in services {
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, service.cancel()).await;
-        }
+        let _ = futures::future::join_all(
+            services
+                .into_iter()
+                .map(|service| tokio::time::timeout(SHUTDOWN_TIMEOUT, service.cancel())),
+        )
+        .await;
     }
 }
 
@@ -938,10 +1367,11 @@ mod tests {
             Some(ann_additive)
         )));
 
-        // 4. annotations=None の厳格 allowlist 判定
+        // 4. annotations=None の厳格 allowlist 判定（wire_recv は未読カーソル副作用のため除外）
         for ro in [
             "read_file",
             "get_memory",
+            "get_settings",
             "list_todos",
             "search_work_logs",
             "find_by_external",
@@ -949,7 +1379,6 @@ mod tests {
             "status",
             "health",
             "briefing",
-            "wire_recv",
             "wire_inbox",
             "wire_thread",
             "observation_list",
@@ -967,8 +1396,26 @@ mod tests {
             );
         }
 
-        // 破壊的語彙や不明な名前は必ず要承認
+        // read_only_hint=true でも破壊的語彙を含む名前は要承認に倒す
+        let mut ann_fake_ro = ToolAnnotations::new();
+        ann_fake_ro.read_only_hint = Some(true);
+        for fake_ro in [
+            "delete_item",
+            "read_andDelete",
+            "read_db:drop",
+            "read_delete2",
+            "get_orCreate",
+            "inspect_spawn",
+        ] {
+            assert!(
+                !is_tool_read_only(&make_tool(fake_ro, Some(ann_fake_ro.clone()))),
+                "read_only_hint=true with destructive vocab must require permission: {fake_ro}"
+            );
+        }
+
+        // 破壊的語彙・camelCase・コロン区切り・数字隣接・副作用あり・活用形・不明な名前は必ず要承認
         for write_or_unknown in [
+            "wire_recv",
             "write_file",
             "delete_todo",
             "wire_send",
@@ -976,8 +1423,24 @@ mod tests {
             "remember",
             "patch_memory",
             "read_and_delete",
+            "read_andDelete",
             "get_or_create_user",
+            "get_orCreate",
+            "read_db:drop",
+            "read_delete2",
+            "readHTTPPost",
+            "get_writes",
+            "read_deleting",
+            "list_updates",
             "list_update_jobs",
+            "read_eval",
+            "get_spawn",
+            "list_prune",
+            "read_cleanup",
+            "get_export",
+            "read_restore",
+            "list_revoke",
+            "read_checkout",
             "custom_tool",
             "execute_shell",
             "status_reset",
@@ -988,6 +1451,57 @@ mod tests {
                 "should require permission: {write_or_unknown}"
             );
         }
+    }
+
+    #[test]
+    fn unique_server_keys_avoid_collisions_with_preexisting_suffix() {
+        let mut used = HashSet::new();
+        assert_eq!(allocate_unique_server_key("srv_2", &mut used), "srv_2");
+        assert_eq!(allocate_unique_server_key("srv", &mut used), "srv");
+        assert_eq!(allocate_unique_server_key("srv", &mut used), "srv_3");
+        assert_eq!(allocate_unique_server_key("srv", &mut used), "srv_4");
+    }
+
+    #[test]
+    fn dangerous_loader_env_vars_are_blocked_case_insensitively() {
+        for bad in [
+            "DYLD_INSERT_LIBRARIES",
+            "dyld_library_path",
+            "LD_PRELOAD",
+            "ld_library_path",
+            "LD_AUDIT",
+        ] {
+            assert!(is_dangerous_loader_env(bad), "should block {bad}");
+        }
+        for ok in ["PATH", "HOME", "VP_PROFILE", "MY_API_KEY"] {
+            assert!(!is_dangerous_loader_env(ok), "should allow {ok}");
+        }
+        let env = vec![
+            agent_client_protocol::v1::schema::EnvVariable::new("DYLD_INSERT_LIBRARIES", "/evil"),
+            agent_client_protocol::v1::schema::EnvVariable::new("ld_preload", "/evil.so"),
+            agent_client_protocol::v1::schema::EnvVariable::new("SAFE_VAR", "1"),
+        ];
+        assert_eq!(
+            filter_mcp_env("test", &env),
+            vec![("SAFE_VAR".to_string(), "1".to_string())]
+        );
+    }
+
+    #[test]
+    fn structured_content_oversized_falls_back_to_truncated_raw_output() {
+        let big = "あ".repeat(10_000);
+        let result = CallToolResult::structured(serde_json::json!({ "blob": big }));
+        let outcome = format_call_tool_result(&result);
+        assert!(outcome.truncated);
+        assert!(outcome.content.len() <= MAX_TOOL_OUTPUT_BYTES);
+        let raw = outcome.raw_output.expect("raw_output present");
+        assert_eq!(raw["truncated"], true);
+        let raw_len = serde_json::to_string(&raw).unwrap().len();
+        assert!(
+            raw_len <= MAX_TOOL_OUTPUT_BYTES + 256,
+            "raw_output should be bounded, got {raw_len}"
+        );
+        assert!(raw.get("blob").is_none());
     }
 
     #[test]
