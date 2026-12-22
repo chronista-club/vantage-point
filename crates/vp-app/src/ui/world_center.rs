@@ -790,10 +790,16 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
         .map(|row| super::bokka_models::model_lab_key(row))
         .filter(|key| chat_model_rank(key).is_some())
         .collect();
+    let active_chat_keys: Vec<String> = chat_models
+        .iter()
+        .filter(|row| row.pill == vp_bokka::overview::ModelPill::Active)
+        .map(|row| super::bokka_models::model_lab_key(row))
+        .filter(|key| chat_model_rank(key).is_some())
+        .collect();
     shell
         .bokka_models
         .core
-        .seed_lab_defaults_if_needed(&chat_keys);
+        .seed_lab_defaults_if_needed(&active_chat_keys, &chat_keys);
 
     let (avatar, bubble) =
         render_bokka_avatar_with_bubble("world-center-bokka-avatar", shell, &overview, &theme, cx);

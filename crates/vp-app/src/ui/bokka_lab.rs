@@ -36,7 +36,10 @@ use vp_bokka::resident::{
 };
 
 use super::VpShell;
-use super::bokka_chat::{build_chat_completions_url, format_elapsed_ms, resolve_chat_model};
+use super::bokka_chat::{
+    LAB_UNLOADED_MODEL_HINT, build_chat_completions_url, format_elapsed_ms,
+    resolve_chat_model_with_hint,
+};
 use super::bokka_models::{BokkaBaseTab, model_lab_key};
 use super::world_center::split_models_by_kind;
 
@@ -1318,6 +1321,23 @@ impl LabColumnState {
     pub(crate) fn display_name(&self) -> &str {
         self.resolved_model.as_deref().unwrap_or(&self.model_key)
     }
+
+    /// 表示用の `Total` メトリクス文字列。
+    /// 未開始・解決エラー、または本文・思考とも空で `0ms` のときは `—` を返す。
+    #[must_use]
+    pub(crate) fn format_total_metric(&self) -> String {
+        let unstarted_error = self.status == LabColumnStatus::Error
+            && self.metrics.ttft_ms.is_none()
+            && self.metrics.elapsed_ms.is_none();
+        let zero_ms_empty = self.metrics.elapsed_ms == Some(0)
+            && self.content.is_empty()
+            && self.thought.is_empty();
+        if unstarted_error || zero_ms_empty {
+            "—".to_string()
+        } else {
+            self.metrics.format_total()
+        }
+    }
 }
 
 /// Models タブの `lab_selected_models`（`BTreeSet`）から最大 `MAX_LAB_MODELS` 件を切り出す。
@@ -1914,7 +1934,11 @@ async fn run_single_column(
     let started = Instant::now();
     let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let resolved_model = match resolve_chat_model(&available_models, Some(&model_key)) {
+    let resolved_model = match resolve_chat_model_with_hint(
+        &available_models,
+        Some(&model_key),
+        LAB_UNLOADED_MODEL_HINT,
+    ) {
         Ok(m) => m,
         Err(err) => {
             let _ = tx
@@ -2658,9 +2682,13 @@ fn render_controls_card(
 
     // 比較対象モデルチップ（Models タブの選択状態と双方向同期・最大 4 モデル）
     let (chat_models, _embed_models) = split_models_by_kind(&overview.models);
+    let mut active_model_keys: BTreeSet<String> = BTreeSet::new();
     let mut all_model_keys: Vec<String> = Vec::new();
-    for row in chat_models {
+    for row in &chat_models {
         let key = model_lab_key(row);
+        if row.pill == vp_bokka::overview::ModelPill::Active {
+            active_model_keys.insert(key.clone());
+        }
         if chat_model_rank(&key).is_some() && !all_model_keys.contains(&key) {
             all_model_keys.push(key);
         }
@@ -2670,6 +2698,8 @@ fn render_controls_card(
             all_model_keys.push(key.clone());
         }
     }
+    // Active（ロード中）を先頭に安定ソート
+    all_model_keys.sort_by_key(|k| !active_model_keys.contains(k));
 
     let mut model_chips = div()
         .w_full()
@@ -2690,6 +2720,7 @@ fn render_controls_card(
     } else {
         for (idx, model_key) in all_model_keys.iter().enumerate() {
             let is_selected = selected_set.contains(model_key);
+            let is_loaded = active_model_keys.contains(model_key);
             let toggle_key = model_key.clone();
             let mut chip = div()
                 .id(SharedString::from(format!("bokka-lab-model-chip-{idx}")))
@@ -2729,7 +2760,15 @@ fn render_controls_card(
                         theme.text_tertiary
                     })),
                 )
-                .child(SharedString::from(model_key.clone()));
+                .child(SharedString::from(model_key.clone()))
+                .when(!is_loaded, |d| {
+                    d.child(
+                        div()
+                            .text_size(logical_px(10.0))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child("（未ロード）"),
+                    )
+                });
 
             if !running {
                 chip = chip
@@ -3221,7 +3260,7 @@ fn render_comparison_grid(
             ))
             .child(render_metric_item(
                 "Total",
-                col.metrics.format_total(),
+                col.format_total_metric(),
                 theme,
             ));
 
@@ -3363,12 +3402,14 @@ fn render_comparison_grid(
                     .border_color(to_rgba(theme.surface_border_subtle))
                     .bg(to_rgba(theme.surface_bg_subtle))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(logical_px(6.0))
                     .child(
-                        CreoIcon::new(CreoIconName::Warning)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(accent)),
+                        div().flex_shrink_0().mt(logical_px(2.0)).child(
+                            CreoIcon::new(CreoIconName::Warning)
+                                .size(CreoIconSize::Xs)
+                                .color(to_hsla(accent)),
+                        ),
                     )
                     .child(
                         div()
@@ -3621,6 +3662,43 @@ mod tests {
         assert_eq!(exact.format_ttft(), "200ms");
         assert_eq!(exact.format_total(), "1.5s");
         assert_eq!(exact.format_tok_per_sec(), "30.0 tok/s");
+    }
+
+    #[test]
+    fn lab_total_metric_shows_dash_for_unstarted_and_zero_ms_empty_errors() {
+        let mut unstarted = LabColumnState::new("m1".into());
+        unstarted.status = LabColumnStatus::Error;
+        assert_eq!(unstarted.format_total_metric(), "—");
+
+        let mut zero_ms_empty = LabColumnState::new("m2".into());
+        zero_ms_empty.status = LabColumnStatus::Error;
+        zero_ms_empty.metrics.elapsed_ms = Some(0);
+        assert_eq!(zero_ms_empty.format_total_metric(), "—");
+
+        let mut zero_ms_with_output = LabColumnState::new("m3".into());
+        zero_ms_with_output.status = LabColumnStatus::Done;
+        zero_ms_with_output.metrics.elapsed_ms = Some(0);
+        zero_ms_with_output.content = "ok".into();
+        assert_eq!(zero_ms_with_output.format_total_metric(), "0ms");
+
+        let mut timed_err = LabColumnState::new("m4".into());
+        timed_err.status = LabColumnStatus::Error;
+        timed_err.metrics.elapsed_ms = Some(420);
+        assert_eq!(timed_err.format_total_metric(), "420ms");
+    }
+
+    #[test]
+    fn lab_unloaded_model_error_uses_lab_specific_guidance() {
+        let available = vec!["qwen3.8-27b-mlx".to_string()];
+        let err = resolve_chat_model_with_hint(
+            &available,
+            Some("pfnet/plamo-3-0.8b-fin-instruct"),
+            LAB_UNLOADED_MODEL_HINT,
+        )
+        .expect_err("unloaded model must error");
+        assert!(err.contains("LM Studio"));
+        assert!(err.contains("上の比較対象チップから外してください"));
+        assert!(!err.contains("ヘッダーの「×」"));
     }
 
     #[test]

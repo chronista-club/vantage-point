@@ -550,6 +550,8 @@ pub struct ResidentStatus {
     pub chat_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -583,6 +585,7 @@ impl ResidentStatus {
             endpoint: None,
             chat_model: None,
             embed_model: None,
+            available_models: Vec::new(),
             model_path: None,
             pid: None,
             latency_ms: None,
@@ -1256,6 +1259,24 @@ mod tests {
         let lines = diagnose(Some(&ready), RoleStates::default(), Some(&probe), false);
         assert!(lines.iter().any(|l| l.contains("vp bokka sync")));
         assert!(diagnose(None, RoleStates::default(), None, true)[0].contains("vp bokka serve"));
+    }
+
+    #[test]
+    fn resident_status_available_models_serde_backward_compatible() {
+        let mut st = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        st.available_models = s(&["way-sft-plamo-3-8b-chat", "qwen3.8-27b-mlx"]);
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(json.contains("\"available_models\""));
+        let decoded: ResidentStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.available_models, st.available_models);
+
+        // 空のときは省略され、旧形式 JSON（フィールド無し）からも復元できる
+        let mut empty = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        empty.available_models.clear();
+        let empty_json = serde_json::to_string(&empty).unwrap();
+        assert!(!empty_json.contains("available_models"));
+        let decoded_legacy: ResidentStatus = serde_json::from_str(&empty_json).unwrap();
+        assert!(decoded_legacy.available_models.is_empty());
     }
 
     #[test]

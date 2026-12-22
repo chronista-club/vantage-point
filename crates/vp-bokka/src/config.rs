@@ -26,6 +26,16 @@ pub const PFNET_CATALOG: &[&str] = &[
     "pfnet/plamo-2-translate",
 ];
 
+/// UI のおすすめカタログで案内する日本語圏 PLaMo-3 GGUF / Embedding 候補。
+pub const RECOMMENDED_JP_CATALOG: &[&str] = &[
+    "Unigohan/Way-sft-plamo-3-8b-chat-GGUF",
+    "pfnet/plamo-3-translate-0.8b-GGUF",
+    "pfnet/plamo-3-translate-2b-GGUF",
+    "mradermacher/plamo-3-0.8b-fin-instruct-GGUF",
+    "mradermacher/plamo-3-8b-fin-instruct-GGUF",
+    "pfnet/plamo-embedding-1b",
+];
+
 /// 既定の Hugging Face ベース URL。
 pub const DEFAULT_HF_BASE_URL: &str = "https://huggingface.co";
 

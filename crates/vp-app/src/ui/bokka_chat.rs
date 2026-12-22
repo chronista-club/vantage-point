@@ -709,7 +709,12 @@ fn starts_with_segment_boundary(haystack: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(['-', '_', '.']))
 }
 
-/// 推論モデル名を解決する。
+pub(crate) const CHAT_UNLOADED_MODEL_HINT: &str =
+    "対象モデルを読み込むか、ヘッダーの「×」で指定を解除してください。";
+pub(crate) const LAB_UNLOADED_MODEL_HINT: &str =
+    "対象モデルを LM Studio 等にロードするか、上の比較対象チップから外してください。";
+
+/// 推論モデル名を解決する（未ロード時の案内文を呼び出し元ごとに切り替え可能）。
 ///
 /// まず `chat_model_rank(m).is_some()` なチャット可能モデルのみに絞り込み（`mmproj` / `embedding` /
 /// `rerank` への誤マッチ防止）、`preferred_override` 指定時は以下の優先順位で照合する:
@@ -719,9 +724,10 @@ fn starts_with_segment_boundary(haystack: &str, prefix: &str) -> bool {
 /// 4. 境界付き前方一致（`'-'` / `'_'` / `'.'` 直後のみ）および量子化サフィックス除去後の完全一致
 ///
 /// 明示指定が `/v1/models` のどのチャットモデルとも一致しない場合は生値を送らず案内エラーを返す。
-pub(crate) fn resolve_chat_model(
+pub(crate) fn resolve_chat_model_with_hint(
     available_models: &[String],
     preferred_override: Option<&str>,
+    unloaded_hint: &str,
 ) -> Result<String, String> {
     let chat_models: Vec<&String> = available_models
         .iter()
@@ -794,7 +800,7 @@ pub(crate) fn resolve_chat_model(
                 .join(", ")
         };
         return Err(format!(
-            "指定モデル「{ov}」は推論サーバー上にロードされていません（ロード中のチャットモデル: {loaded}）。対象モデルを読み込むか、ヘッダーの「×」で指定を解除してください。"
+            "指定モデル「{ov}」は推論サーバー上にロードされていません（ロード中のチャットモデル: {loaded}）。{unloaded_hint}"
         ));
     }
 
@@ -803,6 +809,18 @@ pub(crate) fn resolve_chat_model(
         "利用可能なチャットモデルが見つかりません。Bokka Base でモデル状態を確認してください。"
             .to_string()
     })
+}
+
+/// Bokka Chat 用の推論モデル解決（ヘッダーの「×」解除案内付き）。
+pub(crate) fn resolve_chat_model(
+    available_models: &[String],
+    preferred_override: Option<&str>,
+) -> Result<String, String> {
+    resolve_chat_model_with_hint(
+        available_models,
+        preferred_override,
+        CHAT_UNLOADED_MODEL_HINT,
+    )
 }
 
 /// `begin_turn` が返したストリーミング実行に必要なスナップショット。

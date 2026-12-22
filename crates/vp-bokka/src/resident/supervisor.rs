@@ -30,6 +30,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// 状態に変化が無くても書き直す間隔（`updated_at` の鮮度）。
 const HEARTBEAT: Duration = Duration::from_secs(120);
+/// 自前 `llama-server` 稼働中に外部サーバー（LM Studio 等）を再プローブする最小間隔。
+const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(12);
 
 /// supervisor の設定。
 #[derive(Debug, Clone)]
@@ -69,25 +71,43 @@ struct Managed {
     ready: bool,
 }
 
+/// 自前 `llama-server` 実行中に見つかった外部サーバー（LM Studio 等）へ切り替えるべきか判定する（純関数）。
+fn should_switch_to_external(
+    override_url: Option<&str>,
+    managed_base: &str,
+    candidate: &ProbeResult,
+) -> bool {
+    let has_override = override_url.map(str::trim).is_some_and(|s| !s.is_empty());
+    if has_override {
+        return false;
+    }
+    candidate.ok
+        && candidate.endpoint != managed_base
+        && select_chat_model(&candidate.models).is_some()
+}
+
 /// 状態のうち「変わったら書く」部分。
-fn significant(
-    s: &ResidentStatus,
-) -> (
-    ResidentState,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<u32>,
-    String,
-) {
-    (
-        s.state,
-        s.backend.clone(),
-        s.endpoint.clone(),
-        s.chat_model.clone(),
-        s.pid,
-        s.message.clone(),
-    )
+#[derive(Debug, PartialEq, Eq)]
+struct SignificantStatus<'a> {
+    state: ResidentState,
+    backend: &'a str,
+    endpoint: Option<&'a str>,
+    chat_model: Option<&'a str>,
+    available_models: &'a [String],
+    pid: Option<u32>,
+    message: &'a str,
+}
+
+fn significant(s: &ResidentStatus) -> SignificantStatus<'_> {
+    SignificantStatus {
+        state: s.state,
+        backend: &s.backend,
+        endpoint: s.endpoint.as_deref(),
+        chat_model: s.chat_model.as_deref(),
+        available_models: &s.available_models,
+        pid: s.pid,
+        message: &s.message,
+    }
 }
 
 struct Supervisor {
@@ -98,6 +118,7 @@ struct Supervisor {
     lms_attempted: bool,
     idle_at_secs: Option<u64>,
     last_written: Option<(ResidentStatus, Instant)>,
+    last_external_probe_at: Option<Instant>,
 }
 
 /// supervisor 単一所有ロックファイルの置き場（daemon と `vp bokka serve` の二重稼働防止）。
@@ -175,6 +196,7 @@ pub async fn run_with_lock(
         lms_attempted: false,
         idle_at_secs: None,
         last_written: None,
+        last_external_probe_at: None,
     };
     loop {
         if *shutdown.borrow() {
@@ -268,6 +290,7 @@ impl Supervisor {
         st.endpoint = Some(probe.endpoint.clone());
         st.chat_model = select_chat_model(&probe.models);
         st.embed_model = select_embed_model(&probe.models);
+        st.available_models = probe.models.clone();
         st.latency_ms = probe.latency_ms;
         st.model_path = model_path;
         st.pid = pid;
@@ -527,6 +550,42 @@ impl Supervisor {
             return;
         }
         let base = m.base.clone();
+        // override 未設定時は後から起動した LM Studio 等（:1234）を検出し、見つかったら切り替える。
+        let no_override = self
+            .cfg
+            .settings
+            .override_url
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if no_override
+            && self
+                .last_external_probe_at
+                .is_none_or(|at| at.elapsed() >= EXTERNAL_PROBE_INTERVAL)
+        {
+            self.last_external_probe_at = Some(Instant::now());
+            for port in PROBE_PORTS {
+                let ext = probe_models(&loopback_base_for_port(*port), PROBE_TIMEOUT).await;
+                if should_switch_to_external(self.cfg.settings.override_url.as_deref(), &base, &ext)
+                {
+                    tracing::info!(
+                        "bokka-resident: 外部推論サーバー {} を検出したため自前 llama-server を停止して切り替えます",
+                        ext.endpoint
+                    );
+                    self.stop_child().await;
+                    publish_endpoint(Some(ext.endpoint.clone()));
+                    self.failures = 0;
+                    self.write(Self::ready_status(
+                        "external",
+                        Some(ExistingSource::Probed),
+                        &ext,
+                        None,
+                        None,
+                    ));
+                    return;
+                }
+            }
+        }
         let probe = probe_models(&base, PROBE_TIMEOUT).await;
         let Some(m) = self.child.as_mut() else {
             return;
@@ -622,6 +681,7 @@ mod tests {
             lms_attempted: false,
             idle_at_secs: None,
             last_written: None,
+            last_external_probe_at: None,
         };
         let (inputs, _) = sup.observe().await;
         assert!(
@@ -704,5 +764,52 @@ mod tests {
             read_status(&state_dir).unwrap().state,
             ResidentState::Stopped
         );
+    }
+
+    #[test]
+    fn should_switch_to_external_respects_override_endpoint_and_chat_models() {
+        let managed = "http://127.0.0.1:39281";
+        let lmstudio = ProbeResult {
+            endpoint: "http://127.0.0.1:1234".into(),
+            ok: true,
+            latency_ms: Some(5),
+            models: vec!["qwen3.8-27b-mlx".into()],
+            error: None,
+        };
+        assert!(should_switch_to_external(None, managed, &lmstudio));
+        assert!(should_switch_to_external(Some("  "), managed, &lmstudio));
+        // override 指定中は切り替えない
+        assert!(!should_switch_to_external(
+            Some("http://127.0.0.1:9999"),
+            managed,
+            &lmstudio
+        ));
+        // 同一エンドポイントは切り替えない
+        assert!(!should_switch_to_external(
+            None,
+            "http://127.0.0.1:1234",
+            &lmstudio
+        ));
+        // embedding のみ / 未応答は切り替えない
+        let embed_only = ProbeResult {
+            models: vec!["text-embedding-nomic-embed-text-v1.5".into()],
+            ..lmstudio.clone()
+        };
+        assert!(!should_switch_to_external(None, managed, &embed_only));
+        let down = ProbeResult {
+            ok: false,
+            ..lmstudio
+        };
+        assert!(!should_switch_to_external(None, managed, &down));
+    }
+
+    #[test]
+    fn significant_detects_available_models_changes() {
+        let mut a = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        a.available_models = vec!["qwen3.8-27b-mlx".into()];
+        let mut b = a.clone();
+        assert_eq!(significant(&a), significant(&b));
+        b.available_models.push("google/gemma-4-e4b".into());
+        assert_ne!(significant(&a), significant(&b));
     }
 }

@@ -76,21 +76,97 @@ pub fn role_views(states: RoleStates) -> Vec<RoleView> {
         .collect()
 }
 
-fn active_matches(name: &str, path: Option<&Path>, status: Option<&ResidentStatus>) -> bool {
+fn strip_gguf_suffix(s: &str) -> &str {
+    s.strip_suffix(".gguf")
+        .or_else(|| s.strip_suffix("-gguf"))
+        .or_else(|| s.strip_suffix("_gguf"))
+        .unwrap_or(s)
+}
+
+fn server_models(status: Option<&ResidentStatus>) -> Vec<&str> {
+    let Some(s) = status.filter(|s| s.state == ResidentState::Ready) else {
+        return Vec::new();
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for id in &s.available_models {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    }
+    if out.is_empty()
+        && let Some(chat) = s.chat_model.as_deref().map(str::trim)
+        && !chat.is_empty()
+    {
+        out.push(chat);
+    }
+    out
+}
+
+fn model_id_matches(row_name: &str, server_id: &str) -> bool {
+    let server_lower = server_id.trim().to_ascii_lowercase();
+    let row_lower = row_name.trim().to_ascii_lowercase();
+    if server_lower.is_empty() || row_lower.is_empty() {
+        return false;
+    }
+    // embedding / mmproj とチャット行の誤マッチを防ぐ
+    if crate::resident::is_embedding_model_id(&server_lower)
+        != crate::resident::is_embedding_model_id(&row_lower)
+    {
+        return false;
+    }
+    if server_lower.contains("mmproj") != row_lower.contains("mmproj") {
+        return false;
+    }
+    if row_lower == server_lower {
+        return true;
+    }
+    let row_tail = row_lower.rsplit('/').next().unwrap_or(&row_lower);
+    let row_tail_norm = strip_gguf_suffix(row_tail);
+    let server_tail = server_lower.rsplit('/').next().unwrap_or(&server_lower);
+    let server_tail_norm = strip_gguf_suffix(server_tail);
+    if !row_tail_norm.is_empty() && row_tail_norm == server_tail_norm {
+        return true;
+    }
+    if let Some((parent, _)) = row_lower.split_once('/') {
+        let parent_norm = strip_gguf_suffix(parent);
+        if !parent_norm.is_empty() && parent_norm == server_tail_norm {
+            return true;
+        }
+    }
+    row_lower.contains(&server_lower) || server_lower.contains(row_tail_norm)
+}
+
+fn active_matches(
+    name: &str,
+    path: Option<&Path>,
+    status: Option<&ResidentStatus>,
+    live_models: &[&str],
+    matched_server_ids: &mut [bool],
+) -> bool {
     let Some(s) = status.filter(|s| s.state == ResidentState::Ready) else {
         return false;
     };
+    let mut matched = false;
     if let (Some(p), Some(mp)) = (path, s.model_path.as_deref())
         && p == Path::new(mp)
     {
-        return true;
+        matched = true;
+        if let Some(chat) = s.chat_model.as_deref().map(str::trim) {
+            for (idx, id) in live_models.iter().enumerate() {
+                if id.eq_ignore_ascii_case(chat) {
+                    matched_server_ids[idx] = true;
+                }
+            }
+        }
     }
-    let Some(chat) = s.chat_model.as_deref().map(str::to_ascii_lowercase) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    let tail = lower.rsplit('/').next().unwrap_or(&lower);
-    !chat.is_empty() && (lower.contains(&chat) || chat.contains(tail))
+    for (idx, id) in live_models.iter().enumerate() {
+        if model_id_matches(name, id) {
+            matched_server_ids[idx] = true;
+            matched = true;
+        }
+    }
+    matched
 }
 
 /// モデル行を組む（calculation）。pin → 山小屋の非管理 → 検出 `.gguf` → 推論先の順。
@@ -101,12 +177,20 @@ pub fn model_rows(
     gguf: &[GgufCandidate],
     status: Option<&ResidentStatus>,
 ) -> Vec<ModelRow> {
+    let live_models = server_models(status);
+    let mut matched_server_ids = vec![false; live_models.len()];
     let mut rows = Vec::new();
     for pin in pins {
         let installed = local
             .iter()
             .find(|e| e.managed && e.repo_id.as_deref() == Some(pin.repo_id.as_str()));
-        let pill = if active_matches(&pin.repo_id, installed.map(|e| e.path.as_path()), status) {
+        let pill = if active_matches(
+            &pin.repo_id,
+            installed.map(|e| e.path.as_path()),
+            status,
+            &live_models,
+            &mut matched_server_ids,
+        ) {
             ModelPill::Active
         } else if installed.is_some() {
             ModelPill::Synced
@@ -133,7 +217,13 @@ pub fn model_rows(
             .repo_id
             .clone()
             .unwrap_or_else(|| entry.dir_name.clone());
-        let pill = if active_matches(&name, Some(&entry.path), status) {
+        let pill = if active_matches(
+            &name,
+            Some(&entry.path),
+            status,
+            &live_models,
+            &mut matched_server_ids,
+        ) {
             ModelPill::Active
         } else if entry.managed {
             ModelPill::Synced
@@ -149,7 +239,13 @@ pub fn model_rows(
         });
     }
     for cand in gguf {
-        let pill = if active_matches(&cand.name, Some(&cand.path), status) {
+        let pill = if active_matches(
+            &cand.name,
+            Some(&cand.path),
+            status,
+            &live_models,
+            &mut matched_server_ids,
+        ) {
             ModelPill::Active
         } else {
             ModelPill::Unmanaged
@@ -162,25 +258,33 @@ pub fn model_rows(
             source: "gguf".to_string(),
         });
     }
-    // 推論先が使っているモデルが一覧に無ければ（LM Studio 側で読み込んだもの等）、Active として足す。
-    if let Some(chat) = status
-        .filter(|s| s.state == ResidentState::Ready)
-        .and_then(|s| s.chat_model.clone())
-        && !rows.iter().any(|r| r.pill == ModelPill::Active)
-    {
-        rows.insert(
-            0,
-            ModelRow {
-                name: chat,
+    // 既存のどの行にも一致しなかった /v1/models の全モデルを重複なく Active として追加する。
+    let mut added = std::collections::BTreeSet::new();
+    for (idx, id) in live_models.iter().enumerate() {
+        if matched_server_ids[idx] {
+            continue;
+        }
+        if added.insert(id.to_ascii_lowercase()) {
+            rows.push(ModelRow {
+                name: (*id).to_string(),
                 repo_id: None,
                 pill: ModelPill::Active,
                 bytes: 0,
                 source: "server".to_string(),
-            },
-        );
+            });
+        }
     }
-    // Active を先頭に寄せる（同じ pill の中は元の順）。
-    rows.sort_by_key(|r| r.pill != ModelPill::Active);
+    // Active を先頭に寄せ、Active 同士は chat_model_rank 順（PLaMo 第一、embedding 等は後方）で安定ソート。
+    rows.sort_by_key(|r| {
+        if r.pill == ModelPill::Active {
+            (
+                0u8,
+                crate::resident::chat_model_rank(&r.name).unwrap_or(u8::MAX),
+            )
+        } else {
+            (1u8, 0u8)
+        }
+    });
     rows
 }
 
@@ -383,5 +487,79 @@ mod tests {
             "Stopped 化後に古い Active ピルが残ってはならない: {:?}",
             ov.models
         );
+    }
+
+    #[test]
+    fn model_rows_reflects_all_available_models_deduped_and_sorted_by_rank() {
+        let pins = vec![
+            PinEntry::new("pfnet/plamo-3-0.8b-fin-instruct", None),
+            PinEntry::new("pfnet/plamo-embedding-1b", None),
+        ];
+        let local = vec![local(
+            "pfnet__plamo-3-0.8b-fin-instruct",
+            Some("pfnet/plamo-3-0.8b-fin-instruct"),
+            true,
+            100,
+        )];
+        let gguf = vec![GgufCandidate {
+            path: PathBuf::from("/lm/Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M.gguf"),
+            name: "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M".into(),
+            bytes: 30,
+        }];
+        let mut st = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        st.chat_model = Some("way-sft-plamo-3-8b-chat".into());
+        st.available_models = vec![
+            "text-embedding-nomic-embed-text-v1.5".into(),
+            "openai/gpt-oss-20b".into(),
+            "qwen3.8-27b-mlx".into(),
+            "qwen/qwen2.5-coder-14b".into(),
+            "google/gemma-4-e4b".into(),
+            "way-sft-plamo-3-8b-chat".into(),
+            "WAY-SFT-PLAMO-3-8B-CHAT".into(),
+            "openai/gpt-oss-20b".into(),
+        ];
+
+        let rows = model_rows(&pins, &local, &gguf, Some(&st));
+        let summary: Vec<(&str, ModelPill, &str)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.pill, r.source.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
+                    ModelPill::Active,
+                    "gguf"
+                ),
+                ("qwen3.8-27b-mlx", ModelPill::Active, "server"),
+                ("qwen/qwen2.5-coder-14b", ModelPill::Active, "server"),
+                ("google/gemma-4-e4b", ModelPill::Active, "server"),
+                ("openai/gpt-oss-20b", ModelPill::Active, "server"),
+                (
+                    "text-embedding-nomic-embed-text-v1.5",
+                    ModelPill::Active,
+                    "server"
+                ),
+                ("pfnet/plamo-3-0.8b-fin-instruct", ModelPill::Synced, "pin"),
+                ("pfnet/plamo-embedding-1b", ModelPill::NotInstalled, "pin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_id_matches_blocks_embedding_and_mmproj_cross_matches() {
+        assert!(!model_id_matches(
+            "pfnet/plamo-3-0.8b-fin-instruct",
+            "text-embedding-plamo-3-0.8b"
+        ));
+        assert!(!model_id_matches(
+            "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
+            "mmproj-plamo-3-8b-chat"
+        ));
+        assert!(model_id_matches(
+            "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
+            "way-sft-plamo-3-8b-chat"
+        ));
     }
 }
