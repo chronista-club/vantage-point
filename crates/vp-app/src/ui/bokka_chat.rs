@@ -668,8 +668,45 @@ pub(crate) struct BokkaChatStore {
 }
 
 fn normalize_model_tail(tail_lower: &str) -> &str {
-    let stripped = tail_lower.strip_suffix(".gguf").unwrap_or(tail_lower);
-    stripped.strip_suffix("-gguf").unwrap_or(stripped)
+    tail_lower
+        .strip_suffix(".gguf")
+        .or_else(|| tail_lower.strip_suffix("-gguf"))
+        .or_else(|| tail_lower.strip_suffix("_gguf"))
+        .unwrap_or(tail_lower)
+}
+
+fn gguf_parent_candidate(ov_lower: &str) -> Option<&str> {
+    let (head, _tail) = ov_lower.split_once('/')?;
+    let stripped = head
+        .strip_suffix("-gguf")
+        .or_else(|| head.strip_suffix("_gguf"))
+        .or_else(|| head.strip_suffix(".gguf"))?;
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+fn strip_quant_suffix(name_norm: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "-q4_k_m", "-q4_k_s", "-q4_0", "-q4_1", "-q5_k_m", "-q5_k_s", "-q5_0", "-q5_1", "-q6_k",
+        "-q8_0", "-iq4_xs", "-iq4_nl", "-iq3_xxs", "-iq3_xs", "-iq3_m", "-iq2_xxs", "-iq2_xs",
+        "-f16", "-f32", "-bf16", "-fp16", "-mlx", "-4bit", "-8bit",
+    ];
+    let mut cur = name_norm;
+    for _ in 0..2 {
+        let Some(next) = SUFFIXES.iter().find_map(|sfx| cur.strip_suffix(sfx)) else {
+            break;
+        };
+        if next.is_empty() {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn starts_with_segment_boundary(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with(['-', '_', '.']))
 }
 
 /// 推論モデル名を解決する。
@@ -678,8 +715,8 @@ fn normalize_model_tail(tail_lower: &str) -> &str {
 /// `rerank` への誤マッチ防止）、`preferred_override` 指定時は以下の優先順位で照合する:
 /// 1. 完全一致
 /// 2. ASCII 小文字完全一致
-/// 3. 末尾セグメント完全一致（`-gguf` / `.gguf` 接尾辞正規化込み）
-/// 4. 末尾セグメントの前方一致（量子化サフィックス付きモデル名に対応、短名横取り禁止）
+/// 3. 末尾セグメント完全一致（`-gguf` / `_gguf` / `.gguf` 正規化および GGUF 親ディレクトリ名込み）
+/// 4. 境界付き前方一致（`'-'` / `'_'` / `'.'` 直後のみ）および量子化サフィックス除去後の完全一致
 ///
 /// 明示指定が `/v1/models` のどのチャットモデルとも一致しない場合は生値を送らず案内エラーを返す。
 pub(crate) fn resolve_chat_model(
@@ -705,9 +742,10 @@ pub(crate) fn resolve_chat_model(
         {
             return Ok((*ci).clone());
         }
-        // 3. 末尾セグメント完全一致（-gguf / .gguf 接尾辞を正規化）
+        // 3. 末尾セグメント完全一致（-gguf / _gguf / .gguf 正規化 + GGUF 親ディレクトリ候補）
         let ov_tail = ov_lower.rsplit('/').next().unwrap_or(&ov_lower);
         let ov_norm = normalize_model_tail(ov_tail);
+        let parent_norm = gguf_parent_candidate(&ov_lower);
         if !ov_norm.is_empty() {
             if let Some(tail_match) = chat_models.iter().find(|m| {
                 let ml = m.to_ascii_lowercase();
@@ -716,13 +754,34 @@ pub(crate) fn resolve_chat_model(
             }) {
                 return Ok((*tail_match).clone());
             }
-            // 4. 末尾セグメントの前方一致（例: ov = "plamo-3-0.8b-fin-instruct", loaded = "...-Q4_K_M"）
+            if let Some(parent) = parent_norm
+                && let Some(parent_match) = chat_models.iter().find(|m| {
+                    let ml = m.to_ascii_lowercase();
+                    let mt = ml.rsplit('/').next().unwrap_or(&ml);
+                    normalize_model_tail(mt) == parent
+                })
+            {
+                return Ok((*parent_match).clone());
+            }
+            // 4. 境界付き前方一致（例: "plamo-3-0.8b-fin-instruct" → "...-Q4_K_M"、"qwen3-1" → "qwen3-14b" は拒否）
             if let Some(prefix_match) = chat_models.iter().find(|m| {
                 let ml = m.to_ascii_lowercase();
                 let mt = ml.rsplit('/').next().unwrap_or(&ml);
-                normalize_model_tail(mt).starts_with(ov_norm)
+                starts_with_segment_boundary(normalize_model_tail(mt), ov_norm)
             }) {
                 return Ok((*prefix_match).clone());
+            }
+            // 4b. 逆向き: 量子化サフィックスを剥がしたベース名の完全一致
+            let ov_base = strip_quant_suffix(ov_norm);
+            if ov_base != ov_norm
+                && !ov_base.is_empty()
+                && let Some(base_match) = chat_models.iter().find(|m| {
+                    let ml = m.to_ascii_lowercase();
+                    let mt = ml.rsplit('/').next().unwrap_or(&ml);
+                    normalize_model_tail(mt) == ov_base
+                })
+            {
+                return Ok((*base_match).clone());
             }
         }
         let loaded = if chat_models.is_empty() {
@@ -2741,6 +2800,52 @@ mod tests {
             resolve_chat_model(&available, Some("   ")).as_deref(),
             Ok("plamo-3-0.8b-fin-instruct-Q4_K_M")
         );
+
+        // Round 2 回帰: GGUF 親ディレクトリ名で LM Studio 側のモデル ID と照合
+        assert_eq!(
+            resolve_chat_model(
+                &["way-sft-plamo-3-8b-chat".to_string()],
+                Some("Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M"),
+            )
+            .as_deref(),
+            Ok("way-sft-plamo-3-8b-chat")
+        );
+        assert_eq!(
+            resolve_chat_model(
+                &["mmnga/way-sft-plamo-3-8b-chat".to_string()],
+                Some("Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M"),
+            )
+            .as_deref(),
+            Ok("mmnga/way-sft-plamo-3-8b-chat")
+        );
+        // Round 2 回帰: llama-server のファイル stem 側にもそのまま一致
+        assert_eq!(
+            resolve_chat_model(
+                &["Way-plamo3-Q4_K_M".to_string()],
+                Some("Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M"),
+            )
+            .as_deref(),
+            Ok("Way-plamo3-Q4_K_M")
+        );
+        // Round 2 回帰: 量子化サフィックス付き GGUF 行 → LM Studio 非量子化 ID
+        assert_eq!(
+            resolve_chat_model(
+                &["lmstudio-community/qwen2.5-7b-instruct".to_string()],
+                Some("Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M"),
+            )
+            .as_deref(),
+            Ok("lmstudio-community/qwen2.5-7b-instruct")
+        );
+        assert_eq!(
+            resolve_chat_model(
+                &["lmstudio-community/qwen2.5-7b-instruct".to_string()],
+                Some("models/Qwen2.5-7B-Instruct-Q4_K_M"),
+            )
+            .as_deref(),
+            Ok("lmstudio-community/qwen2.5-7b-instruct")
+        );
+        // Round 2 回帰: Pass 4 境界チェック ("qwen3-1" が "qwen3-14b" に誤マッチしない)
+        assert!(resolve_chat_model(&["qwen3-14b".to_string()], Some("org/qwen3-1")).is_err());
 
         let mut store = BokkaChatStore::default();
         let _s = store.create_session(1_000);

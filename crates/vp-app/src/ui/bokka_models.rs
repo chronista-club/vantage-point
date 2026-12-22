@@ -1067,6 +1067,7 @@ impl VpShell {
         self.bokka_models.active_transfer_abort = Some(join.abort_handle());
 
         cx.spawn(async move |this, cx| {
+            let mut finished_cleanly = false;
             while let Ok(ev) = rx.recv().await {
                 let keep_going = this
                     .update(cx, |shell, cx| match ev {
@@ -1101,6 +1102,7 @@ impl VpShell {
                                 }
                             };
                             if applied {
+                                finished_cleanly = true;
                                 shell.bokka_models.active_transfer_abort = None;
                                 shell.world_panel.sync_in_flight = false;
                                 shell.refresh_chain_runs(cx);
@@ -1114,7 +1116,8 @@ impl VpShell {
                     break;
                 }
             }
-            // ワーカー panic 等で Finished が届かずチャネルが閉じた場合の固着復旧
+            // ワーカー終了直後（SyncChainGuard::drop による cancel_run 確定後）に
+            // 未決済復旧およびキャンセル時の chain runs 再取得を確実に反映する。
             let _ = this.update(cx, |shell, cx| {
                 if shell.bokka_models.core.fail_stale_transfer(
                     generation,
@@ -1125,6 +1128,8 @@ impl VpShell {
                     shell.world_panel.invalidate_overview();
                     shell.refresh_chain_runs(cx);
                     cx.notify();
+                } else if !finished_cleanly {
+                    shell.refresh_chain_runs(cx);
                 }
             });
         })
