@@ -81,7 +81,7 @@ tokio-util = "0.7"
 reqwest = { workspace = true }
 
 # MCP (Model Context Protocol)
-rmcp = { version = "3.5", features = ["server", "transport-io"] }
+rmcp = { version = "3.5", features = ["server", "client", "transport-io", "transport-child-process"] }
 schemars = "1"
 
 # QUIC protocol (crates.io package = club-unison、 Rust 識別子 = unison。 VP-185 で alias)

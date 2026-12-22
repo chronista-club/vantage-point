@@ -11,20 +11,24 @@
 //! - **即時中断**: `session/cancel` で進行中セッションの `CancellationToken` を発火し、
 //!   HTTP ストリームを即時破棄して `StopReason::Cancelled` を返す。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, TextContent,
+    AgentCapabilities, CancelNotification, Content, ContentBlock, ContentChunk, Implementation,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
+    ToolCall, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    ToolKind,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, Stdio};
 use serde::{Deserialize, Serialize};
@@ -34,6 +38,7 @@ use vp_bokka::resident::{
     read_status, resolve_infer_base_url, select_chat_model, validate_loopback_url,
 };
 
+use crate::bokka_acp_mcp::{BokkaMcpHub, EmptyToolExecutor, ToolExecutor, ToolRoute};
 use crate::bokka_acp_profiles::{
     BokkaProfile, BokkaProfileRegistry, DEFAULT_PROFILE_ID, DEFAULT_SYSTEM_PROMPT,
 };
@@ -43,12 +48,23 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_TOKENS: u32 = 1024;
 pub const MAX_HISTORY_TURNS: usize = 12;
 pub const MAX_HISTORY_CHARS: usize = 8_000;
-pub const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 pub const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 pub const MAX_ERROR_BODY_CHARS: usize = 240;
 pub const MAX_SESSION_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_SESSION_ID_LEN: usize = 128;
+pub const MAX_TOOL_ROUNDS: usize = 8;
+pub const MAX_TOOL_CALLS_PER_ROUND: usize = 16;
+pub const MAX_TOOL_NAME_BYTES: usize = 256;
+pub const MAX_TOOL_ARGS_BYTES: usize = 128 * 1024;
+pub const MAX_EXTRA_MESSAGES_BYTES: usize = 256 * 1024;
+
+const PERM_ALLOW_ONCE: &str = "allow_once";
+const PERM_ALLOW_ALWAYS: &str = "allow_always";
+const PERM_REJECT_ONCE: &str = "reject_once";
+const PERM_REJECT_ALWAYS: &str = "reject_always";
+const MAX_TOOL_ROUNDS_MSG: &str = "ツール呼び出し回数の上限（8 回）に達しました";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -376,6 +392,37 @@ pub fn build_chat_request_body_with_options(
     max_tokens: u32,
     history: &[StoredMessage],
 ) -> serde_json::Value {
+    build_chat_request_body_full(model, system_prompt, max_tokens, history, &[], &[])
+}
+
+/// ターン内マルチツールループ用メッセージと `tools` 配列を含めてリクエスト本体を組む。
+/// `tools` が空のときは JSON に `tools` キー自体を含めない。
+#[must_use]
+pub fn build_chat_request_body_with_tools(
+    model: &str,
+    profile: &BokkaProfile,
+    history: &[StoredMessage],
+    extra_messages: &[serde_json::Value],
+    tools: &[serde_json::Value],
+) -> serde_json::Value {
+    build_chat_request_body_full(
+        model,
+        &profile.system_prompt,
+        profile.effective_max_tokens(DEFAULT_MAX_TOKENS),
+        history,
+        extra_messages,
+        tools,
+    )
+}
+
+fn build_chat_request_body_full(
+    model: &str,
+    system_prompt: &str,
+    max_tokens: u32,
+    history: &[StoredMessage],
+    extra_messages: &[serde_json::Value],
+    tools: &[serde_json::Value],
+) -> serde_json::Value {
     let mut pairs: Vec<(&StoredMessage, &StoredMessage)> = Vec::new();
     let mut current_user: Option<&StoredMessage> = None;
 
@@ -421,8 +468,9 @@ pub fn build_chat_request_body_with_options(
     }
     kept_pairs.reverse();
 
-    let mut messages =
-        Vec::with_capacity(1 + kept_pairs.len() * 2 + usize::from(current_user.is_some()));
+    let mut messages = Vec::with_capacity(
+        1 + kept_pairs.len() * 2 + usize::from(current_user.is_some()) + extra_messages.len(),
+    );
     messages.push(serde_json::json!({
         "role": "system",
         "content": system_prompt,
@@ -443,13 +491,23 @@ pub fn build_chat_request_body_with_options(
             "content": u.content,
         }));
     }
+    messages.extend(extra_messages.iter().cloned());
 
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "messages": messages,
         "stream": true,
         "max_tokens": max_tokens,
-    })
+    });
+    if !tools.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "tools".to_string(),
+            serde_json::Value::Array(tools.to_vec()),
+        );
+    }
+    body
 }
 
 fn truncate_error_body(text: &str) -> String {
@@ -486,20 +544,114 @@ async fn read_error_body_capped(mut resp: reqwest::Response, max_bytes: usize) -
 
 // ── SSE パーサ ──────────────────────────────────────────────────────────────────────────────
 
+/// `delta.tool_calls[]` の 1 チャンク。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseToolCallDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+}
+
+/// 分割チャンクを組み立て終えた OpenAI tool call。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// `index` ごとに `delta.tool_calls` を蓄積・結合するアキュムレータ。
+/// スロット数・ツール名長・引数長の上限超過時は無言切り詰めせず `overflow` エラーを保持する。
+#[derive(Debug, Default)]
+pub struct ToolCallAccumulator {
+    slots: std::collections::BTreeMap<usize, (Option<String>, String, String)>,
+    overflow: Option<String>,
+}
+
+impl ToolCallAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, delta: SseToolCallDelta) {
+        if self.overflow.is_some() {
+            return;
+        }
+        if !self.slots.contains_key(&delta.index) && self.slots.len() >= MAX_TOOL_CALLS_PER_ROUND {
+            self.overflow = Some(format!(
+                "1 ラウンドのツール呼び出し件数が上限（{MAX_TOOL_CALLS_PER_ROUND} 件）を超えました"
+            ));
+            return;
+        }
+        let entry = self
+            .slots
+            .entry(delta.index)
+            .or_insert_with(|| (None, String::new(), String::new()));
+        if let Some(id) = delta.id.filter(|s| !s.is_empty())
+            && entry.0.is_none()
+        {
+            entry.0 = Some(id);
+        }
+        if let Some(name) = delta.name.filter(|s| !s.is_empty()) {
+            if entry.1.len().saturating_add(name.len()) > MAX_TOOL_NAME_BYTES {
+                self.overflow = Some(format!(
+                    "ツール名が上限サイズ（{MAX_TOOL_NAME_BYTES} bytes）を超えました"
+                ));
+                return;
+            }
+            entry.1.push_str(&name);
+        }
+        if let Some(args) = delta.arguments.filter(|s| !s.is_empty()) {
+            if entry.2.len().saturating_add(args.len()) > MAX_TOOL_ARGS_BYTES {
+                self.overflow = Some(format!(
+                    "ツール引数が上限サイズ（{MAX_TOOL_ARGS_BYTES} bytes）を超えました"
+                ));
+                return;
+            }
+            entry.2.push_str(&args);
+        }
+    }
+
+    pub fn finish(self) -> Result<Vec<AssembledToolCall>, String> {
+        if let Some(err) = self.overflow {
+            return Err(err);
+        }
+        Ok(self
+            .slots
+            .into_iter()
+            .filter_map(|(idx, (id, name, arguments))| {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(AssembledToolCall {
+                    id: id.unwrap_or_else(|| format!("call_{idx}")),
+                    name,
+                    arguments,
+                })
+            })
+            .collect())
+    }
+}
+
 /// OpenAI 互換 SSE ストリームから抽出したイベント。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SseEvent {
     Reasoning(String),
     Delta(String),
+    ToolCallDelta(SseToolCallDelta),
+    FinishReason(String),
     Error(String),
     Done,
 }
 
-/// バイト境界・UTF-8 マルチバイト境界・改行分割・64 KiB 行上限に耐える O(N) SSE パーサ。
+/// バイト境界・UTF-8 マルチバイト境界・改行分割・256 KiB 行上限に耐える O(N) SSE パーサ。
+/// 行上限超過時は無言破棄せず `SseEvent::Error` で fail-closed 停止する。
 #[derive(Debug, Default)]
 pub struct SseParser {
     pending: Vec<u8>,
-    dropping_long_line: bool,
     done: bool,
 }
 
@@ -521,14 +673,13 @@ impl SseParser {
             if let Some(rel_nl) = slice.iter().position(|&b| b == b'\n') {
                 let seg = &slice[..rel_nl];
                 cursor += rel_nl + 1;
-                if self.dropping_long_line {
-                    self.dropping_long_line = false;
-                    self.pending.clear();
-                    continue;
-                }
                 if self.pending.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+                    self.done = true;
                     self.pending.clear();
-                    continue;
+                    events.push(SseEvent::Error(format!(
+                        "SSE 行が上限サイズ（{MAX_SSE_LINE_BYTES} bytes）を超えました"
+                    )));
+                    break;
                 }
                 let mut line_bytes = std::mem::take(&mut self.pending);
                 line_bytes.extend_from_slice(seg);
@@ -546,13 +697,14 @@ impl SseParser {
                     break;
                 }
             } else {
-                if !self.dropping_long_line {
-                    if self.pending.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
-                        self.pending.clear();
-                        self.dropping_long_line = true;
-                    } else {
-                        self.pending.extend_from_slice(slice);
-                    }
+                if self.pending.len().saturating_add(slice.len()) > MAX_SSE_LINE_BYTES {
+                    self.done = true;
+                    self.pending.clear();
+                    events.push(SseEvent::Error(format!(
+                        "SSE 行が上限サイズ（{MAX_SSE_LINE_BYTES} bytes）を超えました"
+                    )));
+                } else {
+                    self.pending.extend_from_slice(slice);
                 }
                 break;
             }
@@ -562,9 +714,8 @@ impl SseParser {
 
     /// EOF 到達時に末尾の改行なし残余行を処理する。
     pub fn finish(&mut self) -> Vec<SseEvent> {
-        if self.done || self.dropping_long_line || self.pending.is_empty() {
+        if self.done || self.pending.is_empty() {
             self.pending.clear();
-            self.dropping_long_line = false;
             return Vec::new();
         }
         let mut line_bytes = std::mem::take(&mut self.pending);
@@ -601,27 +752,70 @@ impl SseParser {
                 .unwrap_or_else(|| err_val.to_string());
             return vec![SseEvent::Error(truncate_error_body(&msg))];
         }
-        let Some(delta) = json
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("delta"))
-        else {
+        let Some(choice) = json.get("choices").and_then(|c| c.get(0)) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Some(reasoning) = delta
-            .get("reasoning_content")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            out.push(SseEvent::Reasoning(reasoning.to_string()));
+        if let Some(delta) = choice.get("delta") {
+            if let Some(reasoning) = delta
+                .get("reasoning_content")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                out.push(SseEvent::Reasoning(reasoning.to_string()));
+            }
+            if let Some(content) = delta
+                .get("content")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                out.push(SseEvent::Delta(content.to_string()));
+            }
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for (pos, tc) in tool_calls.iter().enumerate() {
+                    let index = match tc.get("index") {
+                        None | Some(serde_json::Value::Null) => pos,
+                        Some(val) => {
+                            let Some(idx) = val.as_u64().and_then(|n| usize::try_from(n).ok())
+                            else {
+                                continue;
+                            };
+                            idx
+                        }
+                    };
+                    let id = tc
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let func = tc.get("function");
+                    let name = func
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let arguments = func
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    if id.is_some() || name.is_some() || arguments.is_some() {
+                        out.push(SseEvent::ToolCallDelta(SseToolCallDelta {
+                            index,
+                            id,
+                            name,
+                            arguments,
+                        }));
+                    }
+                }
+            }
         }
-        if let Some(content) = delta
-            .get("content")
+        if let Some(reason) = choice
+            .get("finish_reason")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
-            out.push(SseEvent::Delta(content.to_string()));
+            out.push(SseEvent::FinishReason(reason.to_string()));
         }
         out
     }
@@ -957,6 +1151,21 @@ pub fn build_session_config_options(
 
 // ── サーバー状態 ────────────────────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionMemory {
+    AllowAlways,
+    RejectAlways,
+}
+
+#[derive(Debug, Clone)]
+enum SessionActivity {
+    Prompt(CancellationToken),
+    Loading,
+}
+
+#[cfg(test)]
+type ToolExecutorFactory = Arc<dyn Fn(&[McpServer]) -> Arc<dyn ToolExecutor> + Send + Sync>;
+
 pub struct BokkaAcpState {
     pub state_dir: PathBuf,
     pub sessions_dir: PathBuf,
@@ -964,20 +1173,25 @@ pub struct BokkaAcpState {
     pub profiles: BokkaProfileRegistry,
     endpoint_override: Option<String>,
     model_override: Option<Vec<String>>,
+    #[cfg(test)]
+    tool_executor_factory: Option<ToolExecutorFactory>,
     sessions: Mutex<HashMap<String, SessionFile>>,
+    session_tools: Mutex<HashMap<String, Arc<dyn ToolExecutor>>>,
+    session_permissions: Mutex<HashMap<String, HashMap<String, PermissionMemory>>>,
     persist_lock: Arc<Mutex<()>>,
-    active_prompts: Mutex<HashMap<String, CancellationToken>>,
+    active_sessions: Mutex<HashMap<String, SessionActivity>>,
+    next_tool_call_seq: AtomicU64,
 }
 
-struct ActivePromptGuard {
+struct SessionBusyGuard {
     state: Arc<BokkaAcpState>,
     session_id: String,
 }
 
-impl Drop for ActivePromptGuard {
+impl Drop for SessionBusyGuard {
     fn drop(&mut self) {
         self.state
-            .active_prompts
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.session_id);
@@ -996,9 +1210,14 @@ impl BokkaAcpState {
             profiles,
             endpoint_override: None,
             model_override: None,
+            #[cfg(test)]
+            tool_executor_factory: None,
             sessions: Mutex::new(HashMap::new()),
+            session_tools: Mutex::new(HashMap::new()),
+            session_permissions: Mutex::new(HashMap::new()),
             persist_lock: Arc::new(Mutex::new(())),
-            active_prompts: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashMap::new()),
+            next_tool_call_seq: AtomicU64::new(1),
         }
     }
 
@@ -1033,10 +1252,110 @@ impl BokkaAcpState {
             profiles,
             endpoint_override: Some(endpoint_override),
             model_override,
+            #[cfg(test)]
+            tool_executor_factory: None,
             sessions: Mutex::new(HashMap::new()),
+            session_tools: Mutex::new(HashMap::new()),
+            session_permissions: Mutex::new(HashMap::new()),
             persist_lock: Arc::new(Mutex::new(())),
-            active_prompts: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashMap::new()),
+            next_tool_call_seq: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_tool_executor(mut self, executor: Arc<dyn ToolExecutor>) -> Self {
+        self.tool_executor_factory = Some(Arc::new(move |_| Arc::clone(&executor)));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_tool_executor_factory(mut self, factory: ToolExecutorFactory) -> Self {
+        self.tool_executor_factory = Some(factory);
+        self
+    }
+
+    fn next_tool_call_seq(&self) -> u64 {
+        self.next_tool_call_seq
+            .fetch_add(1, AtomicOrdering::Relaxed)
+    }
+
+    async fn build_tools_for_servers(
+        &self,
+        mcp_servers: &[McpServer],
+        cwd: Option<&Path>,
+    ) -> Arc<dyn ToolExecutor> {
+        #[cfg(test)]
+        if let Some(ref factory) = self.tool_executor_factory {
+            return factory(mcp_servers);
+        }
+        if mcp_servers.is_empty() {
+            return Arc::new(EmptyToolExecutor);
+        }
+        BokkaMcpHub::connect_all_with_cwd(mcp_servers, cwd).await
+    }
+
+    /// 新しい `ToolExecutor` をセッションへ設定し、当該セッションの承認記憶をクリアしたうえで
+    /// 旧ハブを返す（呼び出し側は排他ガード解放後に `shutdown().await` する）。
+    fn replace_session_tools_take_old(
+        &self,
+        session_id: &str,
+        new_tools: Arc<dyn ToolExecutor>,
+    ) -> Option<Arc<dyn ToolExecutor>> {
+        self.session_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        self.session_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_string(), new_tools)
+    }
+
+    /// 全セッションの MCP ハブを切断し、承認記憶もクリアする。
+    async fn shutdown_all_tools(&self) {
+        let hubs: Vec<Arc<dyn ToolExecutor>> = {
+            let mut guard = self
+                .session_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().map(|(_, hub)| hub).collect()
+        };
+        self.session_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let _ = futures::future::join_all(hubs.iter().map(|hub| hub.shutdown())).await;
+    }
+
+    fn get_session_tools(&self, session_id: &str) -> Arc<dyn ToolExecutor> {
+        self.session_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(EmptyToolExecutor))
+    }
+
+    fn get_permission_memory(
+        &self,
+        session_id: &str,
+        permission_key: &str,
+    ) -> Option<PermissionMemory> {
+        self.session_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .and_then(|map| map.get(permission_key).copied())
+    }
+
+    fn set_permission_memory(&self, session_id: &str, permission_key: &str, mem: PermissionMemory) {
+        self.session_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default()
+            .insert(permission_key.to_string(), mem);
     }
 
     /// `persist_lock` を保持したまま最新インメモリ状態をスナップショット保存し、
@@ -1105,28 +1424,81 @@ impl BokkaAcpState {
         (base_url, models)
     }
 
-    fn begin_prompt(&self, session_id: &str) -> Result<CancellationToken, Error> {
+    fn begin_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<(CancellationToken, SessionBusyGuard), Error> {
         let mut active = self
-            .active_prompts
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(session_id) {
-            return Err(Error::invalid_request()
-                .data("prompt already in progress for this session".to_string()));
+        if let Some(existing) = active.get(session_id) {
+            let msg = match existing {
+                SessionActivity::Prompt(_) => "prompt already in progress for this session",
+                SessionActivity::Loading => "session load already in progress for this session",
+            };
+            return Err(Error::invalid_request().data(msg.to_string()));
         }
         let token = CancellationToken::new();
-        active.insert(session_id.to_string(), token.clone());
-        Ok(token)
+        active.insert(
+            session_id.to_string(),
+            SessionActivity::Prompt(token.clone()),
+        );
+        Ok((
+            token,
+            SessionBusyGuard {
+                state: Arc::clone(self),
+                session_id: session_id.to_string(),
+            },
+        ))
+    }
+
+    fn begin_load(self: &Arc<Self>, session_id: &str) -> Result<SessionBusyGuard, Error> {
+        let mut active = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = active.get(session_id) {
+            let msg = match existing {
+                SessionActivity::Prompt(_) => "prompt already in progress for this session",
+                SessionActivity::Loading => "session load already in progress for this session",
+            };
+            return Err(Error::invalid_request().data(msg.to_string()));
+        }
+        active.insert(session_id.to_string(), SessionActivity::Loading);
+        Ok(SessionBusyGuard {
+            state: Arc::clone(self),
+            session_id: session_id.to_string(),
+        })
     }
 
     fn cancel_prompt(&self, session_id: &str) {
         let token = self
-            .active_prompts
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
-            .cloned();
+            .and_then(|activity| match activity {
+                SessionActivity::Prompt(token) => Some(token.clone()),
+                SessionActivity::Loading => None,
+            });
         if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn cancel_all_prompts(&self) {
+        let tokens: Vec<CancellationToken> = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|activity| match activity {
+                SessionActivity::Prompt(token) => Some(token.clone()),
+                SessionActivity::Loading => None,
+            })
+            .collect();
+        for token in tokens {
             token.cancel();
         }
     }
@@ -1180,10 +1552,188 @@ fn replay_messages(cx: &ConnectionTo<Client>, session: &SessionFile) -> Result<(
     Ok(())
 }
 
-enum PromptOutcome {
+fn send_tool_call_pending(
+    cx: &ConnectionTo<Client>,
+    session_id: &str,
+    tool_call_id: &ToolCallId,
+    title: &str,
+    name: &str,
+    kind: ToolKind,
+    raw_input: serde_json::Value,
+) -> Result<(), Error> {
+    let call = ToolCall::new(tool_call_id.clone(), title.to_string())
+        .name(name.to_string())
+        .kind(kind)
+        .status(ToolCallStatus::Pending)
+        .raw_input(raw_input);
+    cx.send_notification(SessionNotification::new(
+        SessionId::new(session_id.to_string()),
+        SessionUpdate::ToolCall(call),
+    ))
+}
+
+fn send_tool_call_update(
+    cx: &ConnectionTo<Client>,
+    session_id: &str,
+    tool_call_id: &ToolCallId,
+    status: ToolCallStatus,
+    content_text: Option<&str>,
+    raw_output: Option<serde_json::Value>,
+) -> Result<(), Error> {
+    let mut fields = ToolCallUpdateFields::new().status(status);
+    if let Some(text) = content_text {
+        fields = fields.content(vec![ToolCallContent::Content(Content::new(
+            ContentBlock::Text(TextContent::new(text.to_string())),
+        ))]);
+    }
+    if let Some(raw) = raw_output {
+        fields = fields.raw_output(raw);
+    }
+    let update = ToolCallUpdate::new(tool_call_id.clone(), fields);
+    cx.send_notification(SessionNotification::new(
+        SessionId::new(session_id.to_string()),
+        SessionUpdate::ToolCallUpdate(update),
+    ))
+}
+
+fn permission_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new(
+            PERM_ALLOW_ONCE,
+            "今回のみ許可",
+            PermissionOptionKind::AllowOnce,
+        ),
+        PermissionOption::new(
+            PERM_ALLOW_ALWAYS,
+            "このセッションでは常に許可",
+            PermissionOptionKind::AllowAlways,
+        ),
+        PermissionOption::new(
+            PERM_REJECT_ONCE,
+            "今回のみ拒否",
+            PermissionOptionKind::RejectOnce,
+        ),
+        PermissionOption::new(
+            PERM_REJECT_ALWAYS,
+            "このセッションでは常に拒否",
+            PermissionOptionKind::RejectAlways,
+        ),
+    ]
+}
+
+enum PermissionCheckResult {
+    Allowed,
+    Rejected(String),
+    Cancelled,
+}
+
+async fn check_tool_permission(
+    state: &BokkaAcpState,
+    cx: &ConnectionTo<Client>,
+    session_id: &str,
+    tool_call_id: &ToolCallId,
+    route: &ToolRoute,
+    raw_input: &serde_json::Value,
+    cancel: &CancellationToken,
+) -> PermissionCheckResult {
+    if route.read_only {
+        return PermissionCheckResult::Allowed;
+    }
+    match state.get_permission_memory(session_id, &route.permission_key) {
+        Some(PermissionMemory::AllowAlways) => return PermissionCheckResult::Allowed,
+        Some(PermissionMemory::RejectAlways) => {
+            return PermissionCheckResult::Rejected(
+                "このセッションではこのツールの実行が拒否されています。".to_string(),
+            );
+        }
+        None => {}
+    }
+
+    let update = ToolCallUpdate::new(
+        tool_call_id.clone(),
+        ToolCallUpdateFields::new()
+            .title(route.display_title())
+            .name(route.function_name.clone())
+            .kind(route.kind)
+            .status(ToolCallStatus::Pending)
+            .raw_input(raw_input.clone()),
+    );
+    let req = RequestPermissionRequest::new(
+        SessionId::new(session_id.to_string()),
+        update,
+        permission_options(),
+    );
+
+    let resp: Result<RequestPermissionResponse, Error> = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return PermissionCheckResult::Cancelled,
+        res = cx.send_request(req).block_task() => res,
+    };
+
+    match resp {
+        Ok(perm) => match perm.outcome {
+            RequestPermissionOutcome::Cancelled => PermissionCheckResult::Cancelled,
+            RequestPermissionOutcome::Selected(sel) => {
+                let chosen: &str = sel.option_id.0.as_ref();
+                match chosen {
+                    PERM_ALLOW_ONCE => PermissionCheckResult::Allowed,
+                    PERM_ALLOW_ALWAYS => {
+                        state.set_permission_memory(
+                            session_id,
+                            &route.permission_key,
+                            PermissionMemory::AllowAlways,
+                        );
+                        PermissionCheckResult::Allowed
+                    }
+                    PERM_REJECT_ONCE => PermissionCheckResult::Rejected(
+                        "ユーザーによりツール実行が拒否されました。".to_string(),
+                    ),
+                    PERM_REJECT_ALWAYS => {
+                        state.set_permission_memory(
+                            session_id,
+                            &route.permission_key,
+                            PermissionMemory::RejectAlways,
+                        );
+                        PermissionCheckResult::Rejected(
+                            "ユーザーによりツール実行が拒否されました（このセッションでは常に拒否）。"
+                                .to_string(),
+                        )
+                    }
+                    other => {
+                        tracing::warn!(
+                            option_id = %other,
+                            "未知の permission option_id のため安全側で拒否します"
+                        );
+                        PermissionCheckResult::Rejected(
+                            "承認応答が不明な選択肢のため実行を拒否しました。".to_string(),
+                        )
+                    }
+                }
+            }
+            _ => PermissionCheckResult::Rejected(
+                "未対応の承認応答のため実行を拒否しました。".to_string(),
+            ),
+        },
+        Err(e) => {
+            tracing::warn!(
+                tool = %route.function_name,
+                "request_permission 失敗のため安全側で拒否します: {e}"
+            );
+            PermissionCheckResult::Rejected(format!(
+                "承認リクエストに失敗したため実行しませんでした: {e}"
+            ))
+        }
+    }
+}
+
+enum RoundOutcome {
     EndTurn {
         assistant_text: String,
         truncated: bool,
+    },
+    ToolCalls {
+        assistant_text: String,
+        tool_calls: Vec<AssembledToolCall>,
     },
     Cancelled {
         assistant_text: String,
@@ -1194,13 +1744,421 @@ enum PromptOutcome {
     },
 }
 
+enum PromptTurnOutcome {
+    EndTurn {
+        assistant_text: String,
+        truncated: bool,
+    },
+    MaxTurnRequests {
+        assistant_text: String,
+    },
+    Cancelled {
+        assistant_text: String,
+    },
+    Failed {
+        assistant_text: String,
+        error: String,
+    },
+}
+
+fn parse_tool_arguments(raw_args: &str) -> (serde_json::Value, Result<serde_json::Value, String>) {
+    let trimmed = raw_args.trim();
+    if trimmed.is_empty() {
+        let obj = serde_json::json!({});
+        return (obj.clone(), Ok(obj));
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(val @ serde_json::Value::Object(_)) => (val.clone(), Ok(val)),
+        Ok(other) => (
+            other.clone(),
+            Err(format!(
+                "ツール引数は JSON オブジェクトである必要があります: {other}"
+            )),
+        ),
+        Err(e) => (
+            serde_json::json!({ "_raw": raw_args }),
+            Err(format!("ツール引数 JSON の解析に失敗しました: {e}")),
+        ),
+    }
+}
+
+struct PromptTurnParams<'a> {
+    session_id: &'a str,
+    url: &'a str,
+    model: &'a str,
+    profile: &'a BokkaProfile,
+    history_snapshot: &'a [StoredMessage],
+    tools: Arc<dyn ToolExecutor>,
+}
+
+async fn run_prompt_with_tools(
+    state: &BokkaAcpState,
+    cx: &ConnectionTo<Client>,
+    params: PromptTurnParams<'_>,
+    cancel: &CancellationToken,
+) -> PromptTurnOutcome {
+    let PromptTurnParams {
+        session_id,
+        url,
+        model,
+        profile,
+        history_snapshot,
+        tools,
+    } = params;
+    let prefill_think = model_uses_prefill_think(model);
+    let openai_tools: Vec<serde_json::Value> = tools
+        .list_tools()
+        .iter()
+        .map(ToolRoute::to_openai_tool)
+        .collect();
+    let mut extra_messages: Vec<serde_json::Value> = Vec::new();
+    let mut extra_messages_bytes: usize = 0;
+    let mut used_openai_ids: HashSet<String> = HashSet::new();
+    let mut accumulated_text = String::new();
+
+    let push_extra = |extra: &mut Vec<serde_json::Value>,
+                      bytes: &mut usize,
+                      msg: serde_json::Value|
+     -> Result<(), String> {
+        let len = serde_json::to_string(&msg).map_or(usize::MAX, |s| s.len());
+        if bytes.saturating_add(len) > MAX_EXTRA_MESSAGES_BYTES {
+            return Err(format!(
+                "ターン内のツール履歴が上限サイズ（{MAX_EXTRA_MESSAGES_BYTES} bytes）を超えました"
+            ));
+        }
+        *bytes = bytes.saturating_add(len);
+        extra.push(msg);
+        Ok(())
+    };
+
+    for round in 0..MAX_TOOL_ROUNDS {
+        if cancel.is_cancelled() {
+            return PromptTurnOutcome::Cancelled {
+                assistant_text: accumulated_text,
+            };
+        }
+        let body = build_chat_request_body_with_tools(
+            model,
+            profile,
+            history_snapshot,
+            &extra_messages,
+            &openai_tools,
+        );
+        let round_outcome = stream_chat_completion(url, &body, prefill_think, cancel, |segment| {
+            send_chunk(cx, session_id, segment)
+        })
+        .await;
+
+        match round_outcome {
+            RoundOutcome::EndTurn {
+                assistant_text,
+                truncated,
+            } => {
+                accumulated_text.push_str(&assistant_text);
+                return PromptTurnOutcome::EndTurn {
+                    assistant_text: accumulated_text,
+                    truncated,
+                };
+            }
+            RoundOutcome::Cancelled { assistant_text } => {
+                accumulated_text.push_str(&assistant_text);
+                return PromptTurnOutcome::Cancelled {
+                    assistant_text: accumulated_text,
+                };
+            }
+            RoundOutcome::Failed {
+                assistant_text,
+                error,
+            } => {
+                accumulated_text.push_str(&assistant_text);
+                return PromptTurnOutcome::Failed {
+                    assistant_text: accumulated_text,
+                    error,
+                };
+            }
+            RoundOutcome::ToolCalls {
+                assistant_text,
+                tool_calls,
+            } => {
+                accumulated_text.push_str(&assistant_text);
+                let assistant_content = if assistant_text.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(assistant_text)
+                };
+
+                // 全ツール呼び出しに対してセッション内一意な ACP ToolCallId と
+                // ターン内一意な OpenAI tool_call_id を先に確定し、空 arguments を "{}" へ正規化する。
+                let normalized: Vec<(AssembledToolCall, ToolCallId, String, String)> = tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, tc)| {
+                        let acp_seq = state.next_tool_call_seq();
+                        let acp_id = ToolCallId::new(format!("bokka_tc_{acp_seq}"));
+                        let raw_id = tc.id.trim();
+                        let openai_id =
+                            if !raw_id.is_empty() && used_openai_ids.insert(raw_id.to_string()) {
+                                raw_id.to_string()
+                            } else {
+                                let mut attempt = acp_seq;
+                                loop {
+                                    let candidate = format!("call_r{round}_{idx}_{attempt}");
+                                    if used_openai_ids.insert(candidate.clone()) {
+                                        break candidate;
+                                    }
+                                    attempt = attempt.saturating_add(1);
+                                }
+                            };
+                        let norm_args = if tc.arguments.trim().is_empty() {
+                            "{}".to_string()
+                        } else {
+                            tc.arguments.clone()
+                        };
+                        (tc, acp_id, openai_id, norm_args)
+                    })
+                    .collect();
+
+                let tool_calls_json: Vec<serde_json::Value> = normalized
+                    .iter()
+                    .map(|(tc, _, openai_id, norm_args)| {
+                        serde_json::json!({
+                            "id": openai_id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": norm_args,
+                            },
+                        })
+                    })
+                    .collect();
+                if let Err(err) = push_extra(
+                    &mut extra_messages,
+                    &mut extra_messages_bytes,
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": assistant_content,
+                        "tool_calls": tool_calls_json,
+                    }),
+                ) {
+                    return PromptTurnOutcome::Failed {
+                        assistant_text: accumulated_text,
+                        error: err,
+                    };
+                }
+
+                for (tc, acp_id, openai_id, norm_args) in normalized {
+                    if cancel.is_cancelled() {
+                        return PromptTurnOutcome::Cancelled {
+                            assistant_text: accumulated_text,
+                        };
+                    }
+                    let (raw_input, parsed_args) = parse_tool_arguments(&norm_args);
+
+                    let Some(route) = tools.get_route(&tc.name) else {
+                        let msg = format!("エラー: 未知のツール '{}' です。", tc.name);
+                        let _ = send_tool_call_pending(
+                            cx,
+                            session_id,
+                            &acp_id,
+                            &tc.name,
+                            &tc.name,
+                            ToolKind::Other,
+                            raw_input,
+                        );
+                        let _ = send_tool_call_update(
+                            cx,
+                            session_id,
+                            &acp_id,
+                            ToolCallStatus::Failed,
+                            Some(&msg),
+                            None,
+                        );
+                        if let Err(err) = push_extra(
+                            &mut extra_messages,
+                            &mut extra_messages_bytes,
+                            serde_json::json!({
+                                "role": "tool",
+                                "tool_call_id": openai_id,
+                                "content": msg,
+                            }),
+                        ) {
+                            return PromptTurnOutcome::Failed {
+                                assistant_text: accumulated_text,
+                                error: err,
+                            };
+                        }
+                        continue;
+                    };
+
+                    let title = route.display_title();
+                    if let Err(e) = send_tool_call_pending(
+                        cx,
+                        session_id,
+                        &acp_id,
+                        &title,
+                        &route.function_name,
+                        route.kind,
+                        raw_input.clone(),
+                    ) {
+                        return PromptTurnOutcome::Failed {
+                            assistant_text: accumulated_text,
+                            error: format!("ACP 通知送信失敗: {e}"),
+                        };
+                    }
+
+                    let args_value = match parsed_args {
+                        Ok(val) => val,
+                        Err(err_msg) => {
+                            let _ = send_tool_call_update(
+                                cx,
+                                session_id,
+                                &acp_id,
+                                ToolCallStatus::Failed,
+                                Some(&err_msg),
+                                None,
+                            );
+                            if let Err(err) = push_extra(
+                                &mut extra_messages,
+                                &mut extra_messages_bytes,
+                                serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": openai_id,
+                                    "content": err_msg,
+                                }),
+                            ) {
+                                return PromptTurnOutcome::Failed {
+                                    assistant_text: accumulated_text,
+                                    error: err,
+                                };
+                            }
+                            continue;
+                        }
+                    };
+
+                    match check_tool_permission(
+                        state, cx, session_id, &acp_id, &route, &raw_input, cancel,
+                    )
+                    .await
+                    {
+                        PermissionCheckResult::Allowed => {}
+                        PermissionCheckResult::Rejected(reason) => {
+                            let _ = send_tool_call_update(
+                                cx,
+                                session_id,
+                                &acp_id,
+                                ToolCallStatus::Failed,
+                                Some(&reason),
+                                None,
+                            );
+                            if let Err(err) = push_extra(
+                                &mut extra_messages,
+                                &mut extra_messages_bytes,
+                                serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": openai_id,
+                                    "content": reason,
+                                }),
+                            ) {
+                                return PromptTurnOutcome::Failed {
+                                    assistant_text: accumulated_text,
+                                    error: err,
+                                };
+                            }
+                            continue;
+                        }
+                        PermissionCheckResult::Cancelled => {
+                            let _ = send_tool_call_update(
+                                cx,
+                                session_id,
+                                &acp_id,
+                                ToolCallStatus::Failed,
+                                Some("キャンセルされました"),
+                                None,
+                            );
+                            return PromptTurnOutcome::Cancelled {
+                                assistant_text: accumulated_text,
+                            };
+                        }
+                    }
+
+                    if let Err(e) = send_tool_call_update(
+                        cx,
+                        session_id,
+                        &acp_id,
+                        ToolCallStatus::InProgress,
+                        None,
+                        None,
+                    ) {
+                        return PromptTurnOutcome::Failed {
+                            assistant_text: accumulated_text,
+                            error: format!("ACP 通知送信失敗: {e}"),
+                        };
+                    }
+
+                    let outcome = tools.call_tool(&route, args_value, cancel).await;
+                    if cancel.is_cancelled() {
+                        let _ = send_tool_call_update(
+                            cx,
+                            session_id,
+                            &acp_id,
+                            ToolCallStatus::Failed,
+                            Some("キャンセルされました"),
+                            None,
+                        );
+                        return PromptTurnOutcome::Cancelled {
+                            assistant_text: accumulated_text,
+                        };
+                    }
+
+                    let final_status = if outcome.is_error {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    };
+                    if let Err(e) = send_tool_call_update(
+                        cx,
+                        session_id,
+                        &acp_id,
+                        final_status,
+                        Some(&outcome.content),
+                        outcome.raw_output,
+                    ) {
+                        return PromptTurnOutcome::Failed {
+                            assistant_text: accumulated_text,
+                            error: format!("ACP 通知送信失敗: {e}"),
+                        };
+                    }
+                    if let Err(err) = push_extra(
+                        &mut extra_messages,
+                        &mut extra_messages_bytes,
+                        serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": openai_id,
+                            "content": outcome.content,
+                        }),
+                    ) {
+                        return PromptTurnOutcome::Failed {
+                            assistant_text: accumulated_text,
+                            error: err,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    PromptTurnOutcome::MaxTurnRequests {
+        assistant_text: accumulated_text,
+    }
+}
+
 async fn stream_chat_completion(
     url: &str,
     body: &serde_json::Value,
     prefill_think: bool,
     cancel: &CancellationToken,
     mut on_segment: impl FnMut(StreamSegment) -> Result<(), Error>,
-) -> PromptOutcome {
+) -> RoundOutcome {
     let client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -1209,7 +2167,7 @@ async fn stream_chat_completion(
     {
         Ok(c) => c,
         Err(e) => {
-            return PromptOutcome::Failed {
+            return RoundOutcome::Failed {
                 assistant_text: String::new(),
                 error: format!("HTTP クライアント初期化失敗: {e}"),
             };
@@ -1219,20 +2177,20 @@ async fn stream_chat_completion(
     let send_res = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            return PromptOutcome::Cancelled { assistant_text: String::new() };
+            return RoundOutcome::Cancelled { assistant_text: String::new() };
         }
         res = tokio::time::timeout(HEADER_TIMEOUT, client.post(url).json(body).send()) => res,
     };
     let mut resp = match send_res {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            return PromptOutcome::Failed {
+            return RoundOutcome::Failed {
                 assistant_text: String::new(),
                 error: format!("推論サーバーへの接続に失敗しました: {e}"),
             };
         }
         Err(_) => {
-            return PromptOutcome::Failed {
+            return RoundOutcome::Failed {
                 assistant_text: String::new(),
                 error: "推論サーバーの応答ヘッダがタイムアウトしました（60s）".to_string(),
             };
@@ -1244,7 +2202,7 @@ async fn stream_chat_completion(
         let detail = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return PromptOutcome::Cancelled { assistant_text: String::new() };
+                return RoundOutcome::Cancelled { assistant_text: String::new() };
             }
             text = read_error_body_capped(resp, MAX_ERROR_BODY_BYTES) => text,
         };
@@ -1254,7 +2212,7 @@ async fn stream_chat_completion(
         } else {
             format!("推論サーバーがエラーを返しました (HTTP {status}): {detail}")
         };
-        return PromptOutcome::Failed {
+        return RoundOutcome::Failed {
             assistant_text: String::new(),
             error: msg,
         };
@@ -1262,6 +2220,7 @@ async fn stream_chat_completion(
 
     let mut parser = SseParser::new();
     let mut splitter = ThinkSplitter::with_prefill_think(prefill_think);
+    let mut tool_acc = ToolCallAccumulator::new();
     let mut assistant_text = String::new();
     let mut total_bytes = 0usize;
     let mut truncated = false;
@@ -1269,12 +2228,12 @@ async fn stream_chat_completion(
 
     loop {
         if cancel.is_cancelled() {
-            return PromptOutcome::Cancelled { assistant_text };
+            return RoundOutcome::Cancelled { assistant_text };
         }
         let next_chunk = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return PromptOutcome::Cancelled { assistant_text };
+                return RoundOutcome::Cancelled { assistant_text };
             }
             res = tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()) => res,
         };
@@ -1282,13 +2241,13 @@ async fn stream_chat_completion(
             Ok(Ok(Some(c))) => c,
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                return PromptOutcome::Failed {
+                return RoundOutcome::Failed {
                     assistant_text,
                     error: format!("ストリーミング受信エラー: {e}"),
                 };
             }
             Err(_) => {
-                return PromptOutcome::Failed {
+                return RoundOutcome::Failed {
                     assistant_text,
                     error: "ストリーミング応答がタイムアウトしました".to_string(),
                 };
@@ -1310,14 +2269,14 @@ async fn stream_chat_completion(
                             assistant_text.push_str(m);
                         }
                         if let Err(e) = on_segment(seg) {
-                            return PromptOutcome::Failed {
+                            return RoundOutcome::Failed {
                                 assistant_text,
                                 error: format!("ACP 通知送信失敗: {e}"),
                             };
                         }
                     }
                     if let Err(e) = on_segment(StreamSegment::Thought(text)) {
-                        return PromptOutcome::Failed {
+                        return RoundOutcome::Failed {
                             assistant_text,
                             error: format!("ACP 通知送信失敗: {e}"),
                         };
@@ -1335,15 +2294,19 @@ async fn stream_chat_completion(
                             assistant_text.push_str(m);
                         }
                         if let Err(e) = on_segment(seg) {
-                            return PromptOutcome::Failed {
+                            return RoundOutcome::Failed {
                                 assistant_text,
                                 error: format!("ACP 通知送信失敗: {e}"),
                             };
                         }
                     }
                 }
+                SseEvent::ToolCallDelta(tc) => {
+                    tool_acc.push(tc);
+                }
+                SseEvent::FinishReason(_) => {}
                 SseEvent::Error(msg) => {
-                    return PromptOutcome::Failed {
+                    return RoundOutcome::Failed {
                         assistant_text,
                         error: msg,
                     };
@@ -1368,14 +2331,14 @@ async fn stream_chat_completion(
                             assistant_text.push_str(m);
                         }
                         if let Err(e) = on_segment(seg) {
-                            return PromptOutcome::Failed {
+                            return RoundOutcome::Failed {
                                 assistant_text,
                                 error: format!("ACP 通知送信失敗: {e}"),
                             };
                         }
                     }
                     if let Err(e) = on_segment(StreamSegment::Thought(text)) {
-                        return PromptOutcome::Failed {
+                        return RoundOutcome::Failed {
                             assistant_text,
                             error: format!("ACP 通知送信失敗: {e}"),
                         };
@@ -1387,15 +2350,19 @@ async fn stream_chat_completion(
                             assistant_text.push_str(m);
                         }
                         if let Err(e) = on_segment(seg) {
-                            return PromptOutcome::Failed {
+                            return RoundOutcome::Failed {
                                 assistant_text,
                                 error: format!("ACP 通知送信失敗: {e}"),
                             };
                         }
                     }
                 }
+                SseEvent::ToolCallDelta(tc) => {
+                    tool_acc.push(tc);
+                }
+                SseEvent::FinishReason(_) => {}
                 SseEvent::Error(msg) => {
-                    return PromptOutcome::Failed {
+                    return RoundOutcome::Failed {
                         assistant_text,
                         error: msg,
                     };
@@ -1410,16 +2377,32 @@ async fn stream_chat_completion(
             assistant_text.push_str(m);
         }
         if let Err(e) = on_segment(seg) {
-            return PromptOutcome::Failed {
+            return RoundOutcome::Failed {
                 assistant_text,
                 error: format!("ACP 通知送信失敗: {e}"),
             };
         }
     }
 
-    PromptOutcome::EndTurn {
-        assistant_text,
-        truncated,
+    let tool_calls = match tool_acc.finish() {
+        Ok(calls) => calls,
+        Err(error) => {
+            return RoundOutcome::Failed {
+                assistant_text,
+                error,
+            };
+        }
+    };
+    if !tool_calls.is_empty() && !truncated {
+        RoundOutcome::ToolCalls {
+            assistant_text,
+            tool_calls,
+        }
+    } else {
+        RoundOutcome::EndTurn {
+            assistant_text,
+            truncated,
+        }
     }
 }
 
@@ -1457,7 +2440,7 @@ pub async fn run_with_transport(
     let prompt_state = Arc::clone(&state);
     let cancel_state = Arc::clone(&state);
 
-    Agent
+    let result = Agent
         .v1()
         .name("vp-bokka")
         .on_receive_request(
@@ -1474,10 +2457,15 @@ pub async fn run_with_transport(
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |_req: NewSessionRequest, responder, cx| {
+            async move |req: NewSessionRequest, responder, cx| {
                 let state = Arc::clone(&new_state);
+                let mcp_servers = req.mcp_servers;
+                let cwd = req.cwd;
                 cx.spawn(async move {
                     let (_, models) = state.resolve_endpoint_and_models().await;
+                    let tools = state
+                        .build_tools_for_servers(&mcp_servers, Some(&cwd))
+                        .await;
                     let profile_id = state.resolve_profile_id_with_warn(state.profile.as_deref());
                     let selected_model = state.select_initial_model(&profile_id, &models);
                     let id = uuid::Uuid::new_v4().to_string();
@@ -1491,6 +2479,10 @@ pub async fn run_with_transport(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(id.clone(), session);
+                    let old = state.replace_session_tools_take_old(&id, tools);
+                    if let Some(old_hub) = old {
+                        old_hub.shutdown().await;
+                    }
                     state.persist_session(&id, "初期");
                     let config_options = build_session_config_options(
                         &models,
@@ -1508,48 +2500,35 @@ pub async fn run_with_transport(
         .on_receive_request(
             async move |req: LoadSessionRequest, responder, cx| {
                 let state = Arc::clone(&load_state);
+                let id = req.session_id.to_string();
+                let mcp_servers = req.mcp_servers;
+                let cwd = req.cwd;
+                let load_guard = match state.begin_load(&id) {
+                    Ok(g) => g,
+                    Err(e) => return responder.respond_with_error(e),
+                };
                 let cx = cx.clone();
                 cx.clone().spawn(async move {
-                    let id = req.session_id.to_string();
-                    let busy = state
-                        .active_prompts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains_key(&id);
-                    if busy {
-                        let _ = responder.respond_with_error(
-                            Error::invalid_request()
-                                .data("prompt already in progress for this session".to_string()),
-                        );
-                        return Ok(());
-                    }
                     let mut session = match load_session_file(&state.sessions_dir, &id) {
                         Ok(s) => s,
                         Err(e) => {
+                            drop(load_guard);
                             let _ = responder
                                 .respond_with_error(Error::invalid_params().data(e.to_string()));
                             return Ok(());
                         }
                     };
                     let (_, models) = state.resolve_endpoint_and_models().await;
+                    let tools = state
+                        .build_tools_for_servers(&mcp_servers, Some(&cwd))
+                        .await;
                     let profile_id = state.resolve_profile_id_with_warn(session.profile.as_deref());
                     session.profile = Some(profile_id.clone());
                     let active_profile = state.profiles.resolve(Some(&profile_id));
                     let synced = sync_selected_model(&mut session, &models, active_profile);
-                    // probe 待ちの間に別 prompt が開始されていないか再確認
-                    let busy_now = state
-                        .active_prompts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains_key(&id);
-                    if busy_now {
-                        let _ = responder.respond_with_error(
-                            Error::invalid_request()
-                                .data("prompt already in progress for this session".to_string()),
-                        );
-                        return Ok(());
-                    }
                     if let Err(e) = replay_messages(&cx, &session) {
+                        drop(load_guard);
+                        tools.shutdown().await;
                         let _ = responder.respond_with_error(e);
                         return Ok(());
                     }
@@ -1563,7 +2542,13 @@ pub async fn run_with_transport(
                         .sessions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(id, session);
+                        .insert(id.clone(), session);
+                    let old_hub = state.replace_session_tools_take_old(&id, tools);
+                    // 排他ガード解放後に旧 MCP ハブを終了する（ロック保持中の await を避ける）
+                    drop(load_guard);
+                    if let Some(hub) = old_hub {
+                        hub.shutdown().await;
+                    }
                     let _ = responder
                         .respond(LoadSessionResponse::new().config_options(config_options));
                     Ok(())
@@ -1710,14 +2695,9 @@ pub async fn run_with_transport(
                         Error::invalid_params().data(format!("session が見つかりません: {sid}")),
                     );
                 }
-                let cancel = match state.begin_prompt(&sid) {
-                    Ok(token) => token,
+                let (cancel, guard) = match state.begin_prompt(&sid) {
+                    Ok(pair) => pair,
                     Err(e) => return responder.respond_with_error(e),
-                };
-                // spawn の外でガードを構築し、未 poll で drop されても active_prompts から必ず解放する。
-                let guard = ActivePromptGuard {
-                    state: Arc::clone(&state),
-                    session_id: sid.clone(),
                 };
 
                 let cx_task = cx.clone();
@@ -1780,23 +2760,28 @@ pub async fn run_with_transport(
                     };
 
                     let active_profile = state.profiles.resolve(Some(&profile_id));
-                    let body = build_chat_request_body_with_profile(
-                        &model,
-                        active_profile,
-                        &history_snapshot,
-                    );
-                    let prefill_think = model_uses_prefill_think(&model);
-                    let outcome =
-                        stream_chat_completion(&url, &body, prefill_think, &cancel, |segment| {
-                            send_chunk(&cx_task, &sid, segment)
-                        })
-                        .await;
+                    let tools = state.get_session_tools(&sid);
+                    let outcome = run_prompt_with_tools(
+                        &state,
+                        &cx_task,
+                        PromptTurnParams {
+                            session_id: &sid,
+                            url: &url,
+                            model: &model,
+                            profile: active_profile,
+                            history_snapshot: &history_snapshot,
+                            tools,
+                        },
+                        &cancel,
+                    )
+                    .await;
 
                     let (assistant_msg, response) = if cancel.is_cancelled() {
                         let assistant_text = match outcome {
-                            PromptOutcome::Cancelled { assistant_text }
-                            | PromptOutcome::EndTurn { assistant_text, .. }
-                            | PromptOutcome::Failed { assistant_text, .. } => assistant_text,
+                            PromptTurnOutcome::Cancelled { assistant_text }
+                            | PromptTurnOutcome::EndTurn { assistant_text, .. }
+                            | PromptTurnOutcome::MaxTurnRequests { assistant_text }
+                            | PromptTurnOutcome::Failed { assistant_text, .. } => assistant_text,
                         };
                         (
                             StoredMessage {
@@ -1809,7 +2794,7 @@ pub async fn run_with_transport(
                         )
                     } else {
                         match outcome {
-                            PromptOutcome::EndTurn {
+                            PromptTurnOutcome::EndTurn {
                                 assistant_text,
                                 truncated,
                             } => {
@@ -1851,7 +2836,31 @@ pub async fn run_with_transport(
                                     )
                                 }
                             }
-                            PromptOutcome::Cancelled { assistant_text } => (
+                            PromptTurnOutcome::MaxTurnRequests { assistant_text } => {
+                                let (content, err) = if assistant_text.trim().is_empty() {
+                                    let _ = send_chunk(
+                                        &cx_task,
+                                        &sid,
+                                        StreamSegment::Message(MAX_TOOL_ROUNDS_MSG.to_string()),
+                                    );
+                                    (
+                                        MAX_TOOL_ROUNDS_MSG.to_string(),
+                                        Some(MAX_TOOL_ROUNDS_MSG.to_string()),
+                                    )
+                                } else {
+                                    (assistant_text, None)
+                                };
+                                (
+                                    StoredMessage {
+                                        role: MessageRole::Assistant,
+                                        content,
+                                        created_at_ms: now_epoch_ms(),
+                                        error: err,
+                                    },
+                                    Ok(PromptResponse::new(StopReason::MaxTurnRequests)),
+                                )
+                            }
+                            PromptTurnOutcome::Cancelled { assistant_text } => (
                                 StoredMessage {
                                     role: MessageRole::Assistant,
                                     content: assistant_text,
@@ -1860,7 +2869,7 @@ pub async fn run_with_transport(
                                 },
                                 Ok(PromptResponse::new(StopReason::Cancelled)),
                             ),
-                            PromptOutcome::Failed {
+                            PromptTurnOutcome::Failed {
                                 assistant_text,
                                 error,
                             } => (
@@ -1915,7 +2924,10 @@ pub async fn run_with_transport(
             agent_client_protocol::on_receive_notification!(),
         )
         .connect_to(transport)
-        .await
+        .await;
+    state.cancel_all_prompts();
+    state.shutdown_all_tools().await;
+    result
 }
 
 /// stdio 上で `vp bokka acp` サーバーを起動する。
@@ -1937,7 +2949,9 @@ pub async fn run_stdio(profile: Option<String>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use agent_client_protocol::Channel;
-    use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigValueId};
+    use agent_client_protocol::v1::schema::{
+        PermissionOptionId, SessionConfigId, SessionConfigValueId,
+    };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
@@ -2015,15 +3029,19 @@ mod tests {
             ]
         );
 
-        // 64 KiB 超の異常行は破棄して次行を正常再開
+        // MAX_SSE_LINE_BYTES 超の異常行は fail-closed で Error を返し以降の行を処理しない
         let mut huge = vec![b'x'; MAX_SSE_LINE_BYTES + 128];
         huge.push(b'\n');
-        let mut events = parser.push_bytes(&huge);
-        events
-            .extend(parser.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n"));
-        assert_eq!(events, vec![SseEvent::Delta("ok".to_string())]);
+        let events = parser.push_bytes(&huge);
+        assert!(
+            matches!(events.as_slice(), [SseEvent::Error(_)]),
+            "oversized SSE line must fail closed: {events:?}"
+        );
+        let after = parser.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n");
+        assert!(after.is_empty(), "parser should stay done after error");
 
-        // error JSON 検知
+        // error JSON 検知（新パーサで検証）
+        let mut parser = SseParser::new();
         let events = parser.push_bytes(b"data: {\"error\":{\"message\":\"context overflow\"}}\n");
         assert_eq!(
             events,
@@ -3073,5 +4091,1203 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
         assert_eq!(loaded.profile.as_deref(), Some("namer"));
         assert_eq!(loaded.model.as_deref(), Some("qwen3-8b"));
         assert!(loaded.model_explicit);
+    }
+
+    // ── Stage 3: Tool Calling / MCP 連携テスト ──────────────────────────────────────────────
+
+    use crate::bokka_acp_mcp::{ToolCallOutcome, ToolExecutor, ToolRoute};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type MockToolResponseFn =
+        Arc<dyn Fn(&ToolRoute, &serde_json::Value) -> ToolCallOutcome + Send + Sync>;
+
+    struct MockToolExecutor {
+        routes: Vec<ToolRoute>,
+        calls: Mutex<Vec<(String, serde_json::Value)>>,
+        delay: Option<Duration>,
+        started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        shutdown_called: AtomicBool,
+        response_fn: MockToolResponseFn,
+    }
+
+    impl MockToolExecutor {
+        fn new(routes: Vec<ToolRoute>) -> Self {
+            Self {
+                routes,
+                calls: Mutex::new(Vec::new()),
+                delay: None,
+                started_tx: Mutex::new(None),
+                shutdown_called: AtomicBool::new(false),
+                response_fn: Arc::new(|route, args| {
+                    ToolCallOutcome::ok(format!("result:{}:{args}", route.tool_name))
+                }),
+            }
+        }
+
+        fn with_delay(
+            mut self,
+            delay: Duration,
+            started: tokio::sync::oneshot::Sender<()>,
+        ) -> Self {
+            self.delay = Some(delay);
+            self.started_tx = Mutex::new(Some(started));
+            self
+        }
+
+        fn recorded_calls(&self) -> Vec<(String, serde_json::Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ToolExecutor for MockToolExecutor {
+        fn list_tools(&self) -> Vec<ToolRoute> {
+            self.routes.clone()
+        }
+
+        fn get_route(&self, function_name: &str) -> Option<ToolRoute> {
+            self.routes
+                .iter()
+                .find(|r| r.function_name == function_name)
+                .cloned()
+        }
+
+        async fn call_tool(
+            &self,
+            route: &ToolRoute,
+            arguments: serde_json::Value,
+            cancel: &CancellationToken,
+        ) -> ToolCallOutcome {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((route.function_name.clone(), arguments.clone()));
+            if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(delay) = self.delay {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return ToolCallOutcome::error("ツール実行がキャンセルされました");
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            (self.response_fn)(route, &arguments)
+        }
+
+        async fn shutdown(&self) {
+            self.shutdown_called.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn mock_route(server: &str, tool: &str, read_only: bool, kind: ToolKind) -> ToolRoute {
+        let fn_name = format!("mcp__{server}__{tool}");
+        ToolRoute {
+            permission_key: fn_name.clone(),
+            function_name: fn_name,
+            server_name: server.to_string(),
+            tool_name: tool.to_string(),
+            description: Some(format!("{tool} description")),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "q": { "type": "string" } },
+            }),
+            read_only,
+            kind,
+        }
+    }
+
+    async fn read_http_json_body(sock: &mut tokio::net::TcpStream) -> Option<serde_json::Value> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end;
+        loop {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = sock.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = &buf[header_end..(header_end + content_len).min(buf.len())];
+        serde_json::from_slice(body).ok()
+    }
+
+    async fn write_sse_response(sock: &mut tokio::net::TcpStream, chunks: &[String]) {
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await;
+        for c in chunks {
+            let _ = sock.write_all(c.as_bytes()).await;
+            let _ = sock.flush().await;
+        }
+    }
+
+    fn sse_tool_call_chunks(calls: &[(&str, &str, &str)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (idx, (id, name, args)) in calls.iter().enumerate() {
+            let first = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": "" }
+                        }]
+                    }
+                }]
+            });
+            let mid = args.len() / 2;
+            let (a1, a2) = args.split_at(mid);
+            let p1 = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "function": { "arguments": a1 }
+                        }]
+                    }
+                }]
+            });
+            let p2 = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": idx,
+                            "function": { "arguments": a2 }
+                        }]
+                    }
+                }]
+            });
+            out.push(format!("data: {first}\n\n"));
+            out.push(format!("data: {p1}\n\n"));
+            out.push(format!("data: {p2}\n\n"));
+        }
+        out.push(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n".to_string(),
+        );
+        out.push("data: [DONE]\n\n".to_string());
+        out
+    }
+
+    #[test]
+    fn sse_parser_parses_chunked_tool_calls_and_finish_reason() {
+        let mut parser = SseParser::new();
+        let mut acc = ToolCallAccumulator::new();
+        let mut finish_reason = None;
+
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__vp__list_lanes\",\"arguments\":\"{\\\"repo\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"mcp__creo__search\",\"arguments\":\"{\\\"q\\\":\\\"hi\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"vp\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        for ev in parser.push_bytes(stream.as_bytes()) {
+            match ev {
+                SseEvent::ToolCallDelta(d) => acc.push(d),
+                SseEvent::FinishReason(r) => finish_reason = Some(r),
+                _ => {}
+            }
+        }
+        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            acc.finish().unwrap(),
+            vec![
+                AssembledToolCall {
+                    id: "call_1".to_string(),
+                    name: "mcp__vp__list_lanes".to_string(),
+                    arguments: "{\"repo\":\"vp\"}".to_string(),
+                },
+                AssembledToolCall {
+                    id: "call_2".to_string(),
+                    name: "mcp__creo__search".to_string(),
+                    arguments: "{\"q\":\"hi\"}".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sse_parser_ignores_invalid_tool_call_index_and_accumulator_detects_overflow() {
+        let mut parser = SseParser::new();
+        let bad_index = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":\"bad\",\"id\":\"x\",\"function\":{\"name\":\"foo\",\"arguments\":\"{}\"}},{\"index\":-1,\"id\":\"y\",\"function\":{\"name\":\"bar\",\"arguments\":\"{}\"}},{\"index\":null,\"id\":\"ok_null\",\"function\":{\"name\":\"baz\",\"arguments\":\"{}\"}}]}}]}\n\n";
+        let events = parser.push_bytes(bad_index.as_bytes());
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            SseEvent::ToolCallDelta(d) => {
+                assert_eq!(d.id.as_deref(), Some("ok_null"));
+                assert_eq!(d.index, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // スロット数上限超過
+        let mut acc_slots = ToolCallAccumulator::new();
+        for i in 0..=MAX_TOOL_CALLS_PER_ROUND {
+            acc_slots.push(SseToolCallDelta {
+                index: i,
+                id: Some(format!("c{i}")),
+                name: Some("t".to_string()),
+                arguments: Some("{}".to_string()),
+            });
+        }
+        assert!(acc_slots.finish().is_err());
+
+        // name 長上限超過
+        let mut acc_name = ToolCallAccumulator::new();
+        acc_name.push(SseToolCallDelta {
+            index: 0,
+            id: Some("c0".to_string()),
+            name: Some("a".repeat(MAX_TOOL_NAME_BYTES + 1)),
+            arguments: Some("{}".to_string()),
+        });
+        assert!(acc_name.finish().is_err());
+
+        // arguments 長上限超過
+        let mut acc_args = ToolCallAccumulator::new();
+        acc_args.push(SseToolCallDelta {
+            index: 0,
+            id: Some("c0".to_string()),
+            name: Some("t".to_string()),
+            arguments: Some("a".repeat(MAX_TOOL_ARGS_BYTES + 1)),
+        });
+        assert!(acc_args.finish().is_err());
+    }
+
+    #[test]
+    fn build_chat_request_body_with_tools_omits_key_when_empty() {
+        let registry = BokkaProfileRegistry::builtin();
+        let profile = registry.resolve(None);
+        let history = vec![StoredMessage {
+            role: MessageRole::User,
+            content: "hi".to_string(),
+            created_at_ms: 0,
+            error: None,
+        }];
+
+        let without_tools =
+            build_chat_request_body_with_tools("plamo-3", profile, &history, &[], &[]);
+        assert!(without_tools.get("tools").is_none());
+
+        let tool = mock_route("vp", "list_lanes", true, ToolKind::Read).to_openai_tool();
+        let extra = vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "mcp__vp__list_lanes", "arguments": "{}" } }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": "ok"
+            }),
+        ];
+        let with_tools =
+            build_chat_request_body_with_tools("plamo-3", profile, &history, &extra, &[tool]);
+        assert_eq!(with_tools["tools"].as_array().unwrap().len(), 1);
+        let msgs = with_tools["messages"].as_array().unwrap();
+        assert_eq!(msgs[msgs.len() - 2]["role"], "assistant");
+        assert_eq!(msgs[msgs.len() - 1]["role"], "tool");
+        assert_eq!(msgs[msgs.len() - 1]["tool_call_id"], "c1");
+    }
+
+    #[tokio::test]
+    async fn acp_read_only_tool_auto_executes_without_permission_prompt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            // Round 1: request read-only tool
+            let (mut s1, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s1).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s1,
+                &sse_tool_call_chunks(&[(
+                    "call_ro_1",
+                    "mcp__creo__search_notes",
+                    "{\"q\":\"vp\"}",
+                )]),
+            )
+            .await;
+
+            // Round 2: return final answer
+            let (mut s2, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s2).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s2,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"検索完了です\"}}]}\n\n"
+                        .to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+        });
+
+        let executor = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "creo",
+            "search_notes",
+            true,
+            ToolKind::Search,
+        )]));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor.clone()),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let perm_count = Arc::new(AtomicUsize::new(0));
+        let perm_count_rx = Arc::clone(&perm_count);
+        let updates = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let updates_rx = Arc::clone(&updates);
+
+        let result = Client
+            .v1()
+            .on_receive_request(
+                async move |req: RequestPermissionRequest, responder, _cx| {
+                    perm_count_rx.fetch_add(1, Ordering::SeqCst);
+                    let opt = req.options[0].option_id.clone();
+                    responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(
+                            agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(opt),
+                        ),
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |notif: SessionNotification, _cx| {
+                    updates_rx
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(notif.update).unwrap());
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        created.session_id,
+                        vec![ContentBlock::Text(TextContent::new("調べて"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+
+        assert_eq!(perm_count.load(Ordering::SeqCst), 0);
+        assert_eq!(executor.recorded_calls().len(), 1);
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["tools"].as_array().unwrap().len(), 1);
+        let round2_msgs = reqs[1]["messages"].as_array().unwrap();
+        let tool_msg = round2_msgs.last().unwrap();
+        assert_eq!(tool_msg["role"], "tool");
+        assert_eq!(tool_msg["tool_call_id"], "call_ro_1");
+        assert!(
+            tool_msg["content"]
+                .as_str()
+                .unwrap()
+                .contains("search_notes")
+        );
+
+        let notifs = updates.lock().unwrap();
+        // ToolCallStatus::Pending は #[default] のため skip_serializing_if で JSON から省略される
+        assert!(
+            notifs.iter().any(|u| u["sessionUpdate"] == "tool_call"
+                && (u.get("status").is_none() || u["status"] == "pending")
+                && u["name"] == "mcp__creo__search_notes"
+                && u["kind"] == "search"),
+            "missing pending tool_call notification: {notifs:?}"
+        );
+        assert!(
+            notifs
+                .iter()
+                .any(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "in_progress"),
+            "missing in_progress tool_call_update notification: {notifs:?}"
+        );
+        assert!(
+            notifs
+                .iter()
+                .any(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed"),
+            "missing completed tool_call_update notification: {notifs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_write_tool_permission_allow_once_and_allow_always() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: call write tool (allow_once) -> final
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("c1", "mcp__creo__patch_memory", "{\"q\":\"1\"}")]),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done1\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+
+            // Turn 2: call write tool (allow_always) -> final
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("c2", "mcp__creo__patch_memory", "{\"q\":\"2\"}")]),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done2\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+
+            // Turn 3: call write tool (should skip permission prompt!) -> final
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("c3", "mcp__creo__patch_memory", "{\"q\":\"3\"}")]),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done3\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+        });
+
+        let executor = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "creo",
+            "patch_memory",
+            false,
+            ToolKind::Edit,
+        )]));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor.clone()),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let perm_count = Arc::new(AtomicUsize::new(0));
+        let perm_count_rx = Arc::clone(&perm_count);
+
+        let result = Client
+            .v1()
+            .on_receive_request(
+                async move |req: RequestPermissionRequest, responder, _cx| {
+                    let n = perm_count_rx.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req.options.len(), 4);
+                    let chosen = if n == 0 {
+                        PermissionOptionId::new("allow_once")
+                    } else {
+                        PermissionOptionId::new("allow_always")
+                    };
+                    responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(
+                            agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(
+                                chosen,
+                            ),
+                        ),
+                    ))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let sid = created.session_id;
+                for text in ["t1", "t2", "t3"] {
+                    let resp: PromptResponse = cx
+                        .send_request(PromptRequest::new(
+                            sid.clone(),
+                            vec![ContentBlock::Text(TextContent::new(text))],
+                        ))
+                        .block_task()
+                        .await?;
+                    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                }
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+
+        assert_eq!(perm_count.load(Ordering::SeqCst), 2);
+        assert_eq!(executor.recorded_calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn acp_write_tool_reject_once_reject_always_and_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            // Turn 1: reject_once -> LLM receives rejection and replies
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("r1", "mcp__creo__delete_todo", "{}")]),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"拒否を了解\"}}]}\n\n"
+                        .to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+
+            // Turn 2: reject_always -> LLM receives rejection
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("r2", "mcp__creo__delete_todo", "{}")]),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"常に拒否\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+
+            // Turn 3: auto-rejected without asking -> LLM replies
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("r3", "mcp__creo__delete_todo", "{}")]),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"スキップ\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+
+            // Turn 4: permission Cancelled -> StopReason::Cancelled immediately
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("c4", "mcp__creo__write_file", "{}")]),
+            )
+            .await;
+        });
+
+        let executor = Arc::new(MockToolExecutor::new(vec![
+            mock_route("creo", "delete_todo", false, ToolKind::Delete),
+            mock_route("creo", "write_file", false, ToolKind::Edit),
+        ]));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor.clone()),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let perm_count = Arc::new(AtomicUsize::new(0));
+        let perm_count_rx = Arc::clone(&perm_count);
+
+        let result = Client
+            .v1()
+            .on_receive_request(
+                async move |_req: RequestPermissionRequest, responder, _cx| {
+                    let n = perm_count_rx.fetch_add(1, Ordering::SeqCst);
+                    let outcome = match n {
+                        0 => RequestPermissionOutcome::Selected(
+                            agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(
+                                PermissionOptionId::new("reject_once"),
+                            ),
+                        ),
+                        1 => RequestPermissionOutcome::Selected(
+                            agent_client_protocol::v1::schema::SelectedPermissionOutcome::new(
+                                PermissionOptionId::new("reject_always"),
+                            ),
+                        ),
+                        _ => RequestPermissionOutcome::Cancelled,
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let sid = created.session_id;
+                for _ in 0..3 {
+                    let resp: PromptResponse = cx
+                        .send_request(PromptRequest::new(
+                            sid.clone(),
+                            vec![ContentBlock::Text(TextContent::new("消して"))],
+                        ))
+                        .block_task()
+                        .await?;
+                    assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                }
+                let cancel_resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new("書いて"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(cancel_resp.stop_reason, StopReason::Cancelled);
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+
+        assert_eq!(perm_count.load(Ordering::SeqCst), 3);
+        assert!(executor.recorded_calls().is_empty());
+        let reqs = captured.lock().unwrap();
+        let tool_msg = reqs[0]["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(tool_msg["role"], "tool");
+        assert!(tool_msg["content"].as_str().unwrap().contains("拒否"));
+    }
+
+    #[tokio::test]
+    async fn acp_max_tool_rounds_stops_with_max_turn_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for round in 0..MAX_TOOL_ROUNDS {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_json_body(&mut s).await;
+                let id = format!("loop_{round}");
+                write_sse_response(
+                    &mut s,
+                    &sse_tool_call_chunks(&[(id.as_str(), "mcp__vp__get_status", "{}")]),
+                )
+                .await;
+            }
+        });
+
+        let executor = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "vp",
+            "get_status",
+            true,
+            ToolKind::Read,
+        )]));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor.clone()),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let updates = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let updates_rx = Arc::clone(&updates);
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |notif: SessionNotification, _cx| {
+                    updates_rx
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(notif.update).unwrap());
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        created.session_id,
+                        vec![ContentBlock::Text(TextContent::new("無限ループ"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::MaxTurnRequests);
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+        assert_eq!(executor.recorded_calls().len(), MAX_TOOL_ROUNDS);
+        let notifs = updates.lock().unwrap();
+        assert!(
+            notifs
+                .iter()
+                .any(|u| u["sessionUpdate"] == "agent_message_chunk"
+                    && u["content"]["text"] == MAX_TOOL_ROUNDS_MSG),
+            "MaxTurnRequests live message missing: {notifs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_cancel_aborts_running_tool_execution_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("slow_1", "mcp__vp__read_slow", "{}")]),
+            )
+            .await;
+        });
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let executor = Arc::new(
+            MockToolExecutor::new(vec![mock_route("vp", "read_slow", true, ToolKind::Read)])
+                .with_delay(Duration::from_secs(30), started_tx),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let result = Client
+            .v1()
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let sid = created.session_id.clone();
+
+                let cx_cancel = cx.clone();
+                let sid_cancel = sid.clone();
+                tokio::spawn(async move {
+                    let _ = started_rx.await;
+                    let _ = cx_cancel.send_notification(CancelNotification::new(sid_cancel));
+                });
+
+                let start = tokio::time::Instant::now();
+                let resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        sid,
+                        vec![ContentBlock::Text(TextContent::new("遅いツール"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::Cancelled);
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "tool cancel should return immediately, took {:?}",
+                    start.elapsed()
+                );
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn acp_load_session_replaces_existing_session_tools() {
+        let first = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "s1",
+            "read_one",
+            true,
+            ToolKind::Read,
+        )]));
+        let second = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "s2",
+            "read_two",
+            true,
+            ToolKind::Read,
+        )]));
+        let first_clone = Arc::clone(&first);
+        let second_clone = Arc::clone(&second);
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let call_num_factory = Arc::clone(&call_num);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                "http://127.0.0.1:9".to_string(),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor_factory(Arc::new(move |_| {
+                if call_num_factory.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Arc::clone(&first_clone) as Arc<dyn ToolExecutor>
+                } else {
+                    Arc::clone(&second_clone) as Arc<dyn ToolExecutor>
+                }
+            })),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let state_check = Arc::clone(&state);
+        let result = Client
+            .v1()
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let sid = created.session_id.clone();
+                assert_eq!(
+                    state_check.get_session_tools(&sid.to_string()).list_tools()[0].tool_name,
+                    "read_one"
+                );
+                state_check.set_permission_memory(
+                    &sid.to_string(),
+                    "mcp__s1__read_one",
+                    PermissionMemory::AllowAlways,
+                );
+                let _loaded: LoadSessionResponse = cx
+                    .send_request(LoadSessionRequest::new(sid.clone(), tmp.path()))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    state_check.get_session_tools(&sid.to_string()).list_tools()[0].tool_name,
+                    "read_two"
+                );
+                assert!(
+                    state_check
+                        .get_permission_memory(&sid.to_string(), "mcp__s1__read_one")
+                        .is_none(),
+                    "load_session must clear session_permissions"
+                );
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        assert!(first.shutdown_called.load(Ordering::SeqCst));
+        assert!(
+            second.shutdown_called.load(Ordering::SeqCst),
+            "shutdown_all_tools must shut down active hubs on transport exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_duplicate_tool_call_ids_and_empty_args_are_normalized() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = tokio::spawn(async move {
+            // Round 1: duplicate "call_0" twice with empty arguments
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_body(&mut s).await;
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[
+                    ("call_0", "mcp__vp__get_status", ""),
+                    ("call_0", "mcp__vp__get_status", "   "),
+                ]),
+            )
+            .await;
+
+            // Round 2: another duplicate "call_0"
+            let (mut s, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s,
+                &sse_tool_call_chunks(&[("call_0", "mcp__vp__get_status", "")]),
+            )
+            .await;
+
+            // Round 3: final response
+            let (mut s, _) = listener.accept().await.unwrap();
+            if let Some(body) = read_http_json_body(&mut s).await {
+                captured_srv.lock().unwrap().push(body);
+            }
+            write_sse_response(
+                &mut s,
+                &[
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n".to_string(),
+                    "data: [DONE]\n\n".to_string(),
+                ],
+            )
+            .await;
+        });
+
+        let executor = Arc::new(MockToolExecutor::new(vec![mock_route(
+            "vp",
+            "get_status",
+            true,
+            ToolKind::Read,
+        )]));
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BokkaAcpState::with_override(
+                tmp.path().to_path_buf(),
+                format!("http://{addr}"),
+                Some(vec!["plamo-3-chat".to_string()]),
+            )
+            .with_tool_executor(executor),
+        );
+        let (client_ch, agent_ch) = Channel::duplex();
+        let agent_task = tokio::spawn(run_with_transport(Arc::clone(&state), agent_ch));
+
+        let acp_tc_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let acp_tc_ids_rx = Arc::clone(&acp_tc_ids);
+
+        let result = Client
+            .v1()
+            .on_receive_notification(
+                async move |notif: SessionNotification, _cx| {
+                    let val = serde_json::to_value(notif.update).unwrap();
+                    if val["sessionUpdate"] == "tool_call"
+                        && let Some(id) = val["toolCallId"].as_str()
+                    {
+                        acp_tc_ids_rx.lock().unwrap().push(id.to_string());
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_ch, async move |cx| {
+                let _init: InitializeResponse = cx
+                    .send_request(InitializeRequest::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    ))
+                    .block_task()
+                    .await?;
+                let created: NewSessionResponse = cx
+                    .send_request(NewSessionRequest::new(tmp.path()))
+                    .block_task()
+                    .await?;
+                let resp: PromptResponse = cx
+                    .send_request(PromptRequest::new(
+                        created.session_id,
+                        vec![ContentBlock::Text(TextContent::new("重複ID"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                Ok(())
+            })
+            .await;
+
+        result.unwrap();
+        let _ = agent_task.await;
+        let _ = server.await;
+
+        let ids = acp_tc_ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3);
+        let unique_acp: HashSet<&String> = ids.iter().collect();
+        assert_eq!(
+            unique_acp.len(),
+            3,
+            "ACP ToolCallIds must be unique: {ids:?}"
+        );
+
+        let reqs = captured.lock().unwrap();
+        let final_msgs = reqs[1]["messages"].as_array().unwrap();
+        let mut assistant_ids = Vec::new();
+        let mut tool_ids = Vec::new();
+        for msg in final_msgs {
+            if msg["role"] == "assistant"
+                && let Some(tcs) = msg["tool_calls"].as_array()
+            {
+                for tc in tcs {
+                    assistant_ids.push(tc["id"].as_str().unwrap().to_string());
+                    assert_eq!(
+                        tc["function"]["arguments"], "{}",
+                        "empty arguments must be normalized to \"{{}}\""
+                    );
+                }
+            }
+            if msg["role"] == "tool" {
+                tool_ids.push(msg["tool_call_id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(assistant_ids.len(), 3);
+        assert_eq!(assistant_ids, tool_ids);
+        let unique_openai: HashSet<&String> = assistant_ids.iter().collect();
+        assert_eq!(
+            unique_openai.len(),
+            3,
+            "OpenAI tool_call_ids must be unique across rounds: {assistant_ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_permission_memory_is_bound_to_permission_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = BokkaAcpState::with_override(
+            tmp.path().to_path_buf(),
+            "http://127.0.0.1:9".to_string(),
+            Some(vec!["plamo-3-chat".to_string()]),
+        );
+        let mut r1 = mock_route("creo", "patch_memory", false, ToolKind::Edit);
+        r1.permission_key = "mcp:server_a_hash".to_string();
+        let mut r2 = mock_route("creo", "patch_memory", false, ToolKind::Edit);
+        r2.permission_key = "mcp:server_b_hash".to_string();
+
+        state.set_permission_memory("s1", &r1.permission_key, PermissionMemory::AllowAlways);
+        assert_eq!(
+            state.get_permission_memory("s1", &r1.permission_key),
+            Some(PermissionMemory::AllowAlways)
+        );
+        assert_eq!(state.get_permission_memory("s1", &r2.permission_key), None);
     }
 }
