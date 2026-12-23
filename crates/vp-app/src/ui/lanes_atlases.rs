@@ -9,10 +9,9 @@
 //! 残りの Atlas は `AtlasGroup::secondary_atlases` に保持し、行の副 Atlas バッジで補足する。
 //! `expanded_atlas_key` 等の複数枠向け補助関数は既存互換・テストのため残す。
 //!
-//! 並びは空間記憶のために熱対流させない: `#1`–`#8` Pin を持つ Atlas グループを最小 Pin 番号昇順で
-//! 先頭に並べ（同じ最小 Pin なら `atlas-order` → 登録順）、Pin を持たない Atlas グループはその下に
-//! `vp-app.kdl` の `atlas-order` → 登録順で並ぶ。手動の `↑` / `↓` 並び替えは非 Pin グループ間のみ有効。
-//! グループ内も Pin 済み Repo を Pin 番号順で先頭に並べ、残りは登録順。
+//! 並びは空間記憶のために熱対流させない: ピン済み lane は上段 `PINNED · #1–#8` へ分離され、`OTHERS` の
+//! Atlas グループは `vp-app.kdl` の `atlas-order` → 登録順で並び、全グループで手動の `↑` / `↓` 並び替えが有効。
+//! グループ内の Repo も生 `pins` に依存せず登録順で安定配置する。
 //! 複数 Repo を持つグループは主 Repo と Sub レポに分かれ、Sub レポは既定折りたたみ
 //! （`active` / `working` / `needs_you` がある場合は自動展開）。未分類枠 `"__unassigned__"` はフラット維持。
 

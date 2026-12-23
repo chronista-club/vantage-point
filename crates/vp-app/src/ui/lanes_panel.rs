@@ -119,8 +119,8 @@ pub(crate) struct LanesSpatialState {
     pub(crate) last_atlas_layout_sig: u64,
     /// 前コマの `PINNED · #1–#8` ブロック縦寸署名（変化したコマは `PROCs` の FLIP グライドを抑止する）。
     pub(crate) last_pinned_layout_sig: u64,
-    /// 前コマの `PROCs` 各 Repo の描画行数（`AllRows` 等で行数が変わったコマは FLIP グライドを抑止する）。
-    pub(crate) last_procs_row_counts: Vec<(String, usize)>,
+    /// 前コマの `PROCs` 各 Repo の実描画行数（順序非依存の path キー。`AllRows` 等で行数が変わったコマのみ FLIP を抑止する）。
+    pub(crate) last_procs_row_counts: std::collections::BTreeMap<String, usize>,
     /// 前コマの `ATLASES` 昇格 Repo path → 所属 `AtlasGroup` のスクロール子 index（視界外 reveal 用）。
     pub(crate) last_atlas_item_by_repo: HashMap<String, usize>,
     /// 走っている席替え（repo path → 動き始めのずれ）。
@@ -159,7 +159,7 @@ impl LanesSpatialState {
             processings_last_base_idx: 1,
             last_atlas_layout_sig: 0,
             last_pinned_layout_sig: 0,
-            last_procs_row_counts: Vec::new(),
+            last_procs_row_counts: std::collections::BTreeMap::new(),
             last_atlas_item_by_repo: HashMap::new(),
             flip_tracks: HashMap::new(),
             flip_anim_gen: 0,
@@ -856,17 +856,19 @@ fn unpinned_sub_lane_dot_tones(
     sub_lane_dot_tones(filtered, state, wire_unread_counts)
 }
 
-/// `PINNED · #1–#8` セクションの縦寸署名（`(slot, lane_key, has_line2)` が変われば FLIP を 1 コマ抑止）。
+/// `PINNED · #1–#8` セクションの縦寸署名（`(slot, lane_key, has_line2)` やインライン `+ Sub` フォーム開閉が変われば FLIP を 1 コマ抑止）。
 #[must_use]
 pub(crate) fn pinned_layout_signature(
     entries: &[PinnedLaneEntry],
     state: &SidebarState,
     atlas_memberships: &HashMap<String, super::lanes_atlases::RepoAtlasMembership>,
+    inline_add_sub_repo: Option<&str>,
 ) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
     entries.len().hash(&mut hasher);
+    inline_add_sub_repo.hash(&mut hasher);
     for e in entries {
         e.slot.hash(&mut hasher);
         e.repo_path.hash(&mut hasher);
@@ -880,6 +882,25 @@ pub(crate) fn pinned_layout_signature(
         (has_branch || has_atlas).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// `PROCs` の各 Repo の実描画行数（順序非依存の `BTreeMap`）。
+/// `AllRows` のときだけ `rows.len()`、それ以外は `1` 行として扱うため、並び替えだけでは変化しない。
+#[must_use]
+pub(crate) fn procs_rendered_row_counts(
+    groups: &[ProcessingRepoGroup],
+    selected_repo_path: Option<&str>,
+) -> std::collections::BTreeMap<String, usize> {
+    groups
+        .iter()
+        .map(|g| {
+            let count = match processings_group_view(g, selected_repo_path) {
+                ProcessingGroupView::AllRows => g.rows.len(),
+                ProcessingGroupView::Selected | ProcessingGroupView::RootOnly(_) => 1,
+            };
+            (g.repo.path.clone(), count)
+        })
+        .collect()
 }
 
 /// `OTHERS` の `PROCESSINGS` Repo とその中の lane を並べ替えた、最新の並び（calculation）。
@@ -8196,12 +8217,18 @@ pub(crate) fn render_lanes_panel(
             wire_unread_counts: &shell.ui.wire_unread_counts,
         },
     );
-    let pinned_layout_sig =
-        pinned_layout_signature(&pinned_entries, &shell.ui.sidebar_state, &atlas_memberships);
-    let procs_row_counts_map: HashMap<&str, usize> = latest_groups
-        .iter()
-        .map(|g| (g.repo.path.as_str(), g.rows.len()))
-        .collect();
+    let inline_add_sub_repo = shell
+        .lanes_panel
+        .add_sub_repo
+        .as_deref()
+        .filter(|path| selected_path.as_deref() != Some(*path));
+    let pinned_layout_sig = pinned_layout_signature(
+        &pinned_entries,
+        &shell.ui.sidebar_state,
+        &atlas_memberships,
+        inline_add_sub_repo,
+    );
+    let procs_row_counts = procs_rendered_row_counts(&latest_groups, selected_path.as_deref());
     let (
         display_order,
         start_flip,
@@ -8220,15 +8247,6 @@ pub(crate) fn render_lanes_panel(
             spatial.observe_processings_selected_and_arm_reveal(selected_path.as_deref());
         let reveal_next_frame = reveal_next_frame || spatial.processings_pending_reveal.is_some();
         let order = spatial.resolve_processings_order(&latest_order);
-        let procs_row_counts: Vec<(String, usize)> = order
-            .iter()
-            .map(|p| {
-                (
-                    p.clone(),
-                    procs_row_counts_map.get(p.as_str()).copied().unwrap_or(0),
-                )
-            })
-            .collect();
         let atlas_shifted = spatial.last_atlas_layout_sig != atlas_layout_sig
             || spatial.last_pinned_layout_sig != pinned_layout_sig
             || spatial.last_procs_row_counts != procs_row_counts
@@ -11617,7 +11635,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_layout_signature_tracks_slot_lane_and_line2_presence() {
+    fn pinned_layout_signature_tracks_slot_lane_line2_and_inline_add_sub() {
         let mut state = SidebarState::default();
         let mut lane_no_branch = test_lane("alpha", "lead");
         lane_no_branch.branch = None;
@@ -11630,7 +11648,7 @@ mod tests {
             lane_key: "alpha/lane/lead".into(),
         }];
         let empty_memberships = HashMap::new();
-        let base = pinned_layout_signature(&entries, &state, &empty_memberships);
+        let base = pinned_layout_signature(&entries, &state, &empty_memberships, None);
 
         // Slot change alters signature
         let moved = vec![PinnedLaneEntry {
@@ -11640,7 +11658,13 @@ mod tests {
         }];
         assert_ne!(
             base,
-            pinned_layout_signature(&moved, &state, &empty_memberships)
+            pinned_layout_signature(&moved, &state, &empty_memberships, None)
+        );
+
+        // Inline + Sub form opening under a pinned lead row alters signature
+        assert_ne!(
+            base,
+            pinned_layout_signature(&entries, &state, &empty_memberships, Some("/repos/alpha"))
         );
 
         // Branch appearing (line2 toggled on) alters signature
@@ -11651,8 +11675,28 @@ mod tests {
             .insert("/repos/alpha".into(), vec![lane_with_branch]);
         assert_ne!(
             base,
-            pinned_layout_signature(&entries, &state, &empty_memberships)
+            pinned_layout_signature(&entries, &state, &empty_memberships, None)
         );
+    }
+
+    #[test]
+    fn procs_rendered_row_counts_is_order_independent_and_tracks_all_rows_height() {
+        let a = processing_group("/repos/a", "a", &["lead", "sub-1"]);
+        let b = processing_group("/repos/b", "b", &["sub-1", "sub-2"]);
+        let order_ab = vec![a.clone(), b.clone()];
+        let order_ba = vec![b, a];
+        let counts_ab = procs_rendered_row_counts(&order_ab, None);
+        let counts_ba = procs_rendered_row_counts(&order_ba, None);
+        // Reordering alone must not invalidate FLIP
+        assert_eq!(counts_ab, counts_ba);
+        assert_eq!(counts_ab.get("/repos/a"), Some(&1));
+        assert_eq!(counts_ab.get("/repos/b"), Some(&2));
+
+        // Same repo gaining a third orphaned sub-lane changes rendered height
+        let b_grown = processing_group("/repos/b", "b", &["sub-1", "sub-2", "sub-3"]);
+        let counts_grown = procs_rendered_row_counts(&[order_ab[0].clone(), b_grown], None);
+        assert_ne!(counts_ab, counts_grown);
+        assert_eq!(counts_grown.get("/repos/b"), Some(&3));
     }
 
     #[test]
