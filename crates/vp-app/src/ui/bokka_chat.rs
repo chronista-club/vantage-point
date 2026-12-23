@@ -11,6 +11,7 @@
 //! - **永続化**: `<vp_state_dir>/bokka-chat/sessions.json` に世代直列化 + symlink 拒否 +
 //!   サイズ上限付きで atomic write し、破損 JSON は空状態へ安全に倒す。
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +38,9 @@ use vp_bokka::resident::{
 
 use super::VpShell;
 use super::bokka_bot;
+use super::bokka_recall::{
+    RecallItem, RecallSnapshot, build_system_prompt_with_block, capture_recall_snapshot,
+};
 use super::world_center::{WorldSelection, bokka_avatar_state, render_bokka_avatar_with_bubble};
 use super::world_panel::{
     BOKKA_NODE_LABEL, bokka_resident_presence, bokka_resident_summary, ensure_bokka_overview_fresh,
@@ -114,6 +118,10 @@ pub(crate) struct BokkaChatMessage {
     pub(crate) elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recall_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recall_items: Vec<RecallItem>,
 }
 
 /// 1 つの会話セッション。
@@ -426,10 +434,21 @@ pub(crate) fn build_chat_completions_url(base_url: &str) -> Result<String, Strin
 /// - 失敗・停止・空の `Assistant` と対になる直前の `User` もまとめて除外し、
 ///   `[system, user, user]` の連続 `user` ロール汚染（Gemma 等での HTTP 400/500）を防ぐ。
 /// - 末尾の最新 `User` を優先しつつ、過去往復を [`MAX_HISTORY_TURNS`] / [`MAX_HISTORY_CHARS`] に収める。
+#[cfg(test)]
 #[must_use]
 pub(crate) fn build_chat_request_body(
     model: &str,
     history: &[BokkaChatMessage],
+) -> serde_json::Value {
+    build_chat_request_body_with_recall(model, history, None)
+}
+
+/// Recall コンテキストブロック（任意）を system prompt に組み込んでリクエスト本体を構築する。
+#[must_use]
+pub(crate) fn build_chat_request_body_with_recall(
+    model: &str,
+    history: &[BokkaChatMessage],
+    recall_prompt_block: Option<&str>,
 ) -> serde_json::Value {
     // 1. 有効な (user, assistant) 完了ペアと、末尾の現在プロンプト (user) を抽出
     let mut pairs: Vec<(&BokkaChatMessage, &BokkaChatMessage)> = Vec::new();
@@ -479,11 +498,12 @@ pub(crate) fn build_chat_request_body(
     }
     kept_pairs.reverse();
 
+    let system_prompt = build_system_prompt_with_block(SYSTEM_PROMPT, recall_prompt_block);
     let mut messages =
         Vec::with_capacity(1 + kept_pairs.len() * 2 + usize::from(current_user.is_some()));
     messages.push(serde_json::json!({
         "role": "system",
-        "content": SYSTEM_PROMPT,
+        "content": system_prompt,
     }));
     for (u, a) in kept_pairs {
         messages.push(serde_json::json!({
@@ -616,8 +636,105 @@ pub(crate) fn load_store_from(path: &Path) -> BokkaChatStoreFile {
     file
 }
 
-/// `sessions.json` を symlink 拒否 + atomic write で保存する。
+/// `sessions.json` を symlink 拒否 + サイズ上限トリミング + atomic write で保存する。
 pub(crate) fn save_store_to(path: &Path, file: &BokkaChatStoreFile) -> Result<(), String> {
+    save_store_to_with_limit(path, file, MAX_SESSIONS_FILE_BYTES)
+}
+
+fn fit_store_within_limit(file: &BokkaChatStoreFile, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+    if bytes.len() as u64 <= max_bytes {
+        return Ok(bytes);
+    }
+
+    let mut trimmed = file.clone();
+    let active_id = trimmed.active_session_id.clone();
+
+    // 1. 古い非アクティブセッションの recall_items を削る
+    let mut non_active_indices: Vec<usize> = trimmed
+        .sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| active_id.as_deref() != Some(s.id.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    non_active_indices.sort_by_key(|&i| trimmed.sessions[i].updated_at_ms);
+
+    for idx in non_active_indices {
+        let mut changed = false;
+        for msg in &mut trimmed.sessions[idx].messages {
+            if !msg.recall_items.is_empty() {
+                msg.recall_items.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            let bytes =
+                serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+            if bytes.len() as u64 <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // 2. アクティブセッション内の古いメッセージの recall_items を削る
+    if let Some(active_idx) = active_id
+        .as_deref()
+        .and_then(|id| trimmed.sessions.iter().position(|s| s.id == id))
+    {
+        let mut changed = false;
+        for msg in &mut trimmed.sessions[active_idx].messages {
+            if !msg.recall_items.is_empty() {
+                msg.recall_items.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            let bytes =
+                serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+            if bytes.len() as u64 <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // 3. 古い非アクティブセッションから順に削る
+    loop {
+        let oldest_non_active = trimmed
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| active_id.as_deref() != Some(s.id.as_str()))
+            .min_by_key(|(_, s)| s.updated_at_ms)
+            .map(|(i, _)| i);
+        let Some(idx) = oldest_non_active else {
+            break;
+        };
+        trimmed.sessions.remove(idx);
+        let bytes =
+            serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+        if bytes.len() as u64 <= max_bytes {
+            return Ok(bytes);
+        }
+    }
+
+    let final_bytes =
+        serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+    if final_bytes.len() as u64 <= max_bytes {
+        Ok(final_bytes)
+    } else {
+        Err(format!(
+            "bokka-chat sessions.json が上限サイズ（{max_bytes} bytes）を超過しているため保存を中止しました（{} bytes）",
+            final_bytes.len()
+        ))
+    }
+}
+
+fn save_store_to_with_limit(
+    path: &Path,
+    file: &BokkaChatStoreFile,
+    max_bytes: u64,
+) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && let Ok(meta) = std::fs::symlink_metadata(parent)
         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -635,7 +752,7 @@ pub(crate) fn save_store_to(path: &Path, file: &BokkaChatStoreFile) -> Result<()
             path.display()
         ));
     }
-    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+    let bytes = fit_store_within_limit(file, max_bytes)?;
     vp_bokka::store::atomic_write_bytes(path, &bytes).map_err(|e| e.to_string())
 }
 
@@ -729,6 +846,7 @@ pub(crate) struct TurnTicket {
     pub(crate) session_id: String,
     pub(crate) history: Vec<BokkaChatMessage>,
     pub(crate) preferred_model: Option<String>,
+    pub(crate) recall_prompt_block: Option<String>,
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
@@ -849,6 +967,8 @@ impl BokkaChatStore {
             model: None,
             elapsed_ms: None,
             error: None,
+            recall_summary: None,
+            recall_items: Vec::new(),
         });
         session.messages.push(BokkaChatMessage {
             id: assistant_msg_id,
@@ -858,6 +978,8 @@ impl BokkaChatStore {
             model: cleaned_model,
             elapsed_ms,
             error: None,
+            recall_summary: None,
+            recall_items: Vec::new(),
         });
         session.updated_at_ms = now_ms;
         sort_sessions_desc(&mut self.file.sessions);
@@ -904,10 +1026,21 @@ impl BokkaChatStore {
         self.begin_turn_with_model(prompt, None, now_ms)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_turn_with_model(
         &mut self,
         prompt: &str,
         preferred_model: Option<String>,
+        now_ms: u64,
+    ) -> Option<TurnTicket> {
+        self.begin_turn_with_model_and_recall(prompt, preferred_model, None, now_ms)
+    }
+
+    pub(crate) fn begin_turn_with_model_and_recall(
+        &mut self,
+        prompt: &str,
+        preferred_model: Option<String>,
+        recall: Option<RecallSnapshot>,
         now_ms: u64,
     ) -> Option<TurnTicket> {
         let trimmed = prompt.trim();
@@ -918,6 +1051,14 @@ impl BokkaChatStore {
         let preferred_model = preferred_model
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let (recall_summary, recall_items, recall_prompt_block) = match recall {
+            Some(snap) => (
+                Some(snap.summary).filter(|s| !s.trim().is_empty()),
+                snap.items,
+                Some(snap.prompt_block).filter(|s| !s.trim().is_empty()),
+            ),
+            None => (None, Vec::new(), None),
+        };
 
         let session_id = match self.file.active_session_id.clone() {
             Some(id) if self.file.sessions.iter().any(|s| s.id == id) => id,
@@ -943,6 +1084,8 @@ impl BokkaChatStore {
                 model: None,
                 elapsed_ms: None,
                 error: None,
+                recall_summary: None,
+                recall_items: Vec::new(),
             });
             let history = session.messages.clone();
             session.messages.push(BokkaChatMessage {
@@ -953,6 +1096,8 @@ impl BokkaChatStore {
                 model: None,
                 elapsed_ms: None,
                 error: None,
+                recall_summary,
+                recall_items,
             });
             session.updated_at_ms = now_ms;
             history
@@ -978,6 +1123,7 @@ impl BokkaChatStore {
             session_id,
             history,
             preferred_model,
+            recall_prompt_block,
             cancel,
         })
     }
@@ -1236,7 +1382,11 @@ async fn stream_inner(
         })?;
 
     touch();
-    let body = build_chat_request_body(&model, &ticket.history);
+    let body = build_chat_request_body_with_recall(
+        &model,
+        &ticket.history,
+        ticket.recall_prompt_block.as_deref(),
+    );
     let send_res = tokio::time::timeout(
         HEADER_TIMEOUT,
         client.post(&completions_url).json(&body).send(),
@@ -1336,6 +1486,8 @@ pub(crate) struct BokkaChatState {
     pub(crate) input: Entity<CreoTextarea>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) preferred_model_override: Option<String>,
+    pub(crate) recall_enabled: bool,
+    pub(crate) expanded_recall_msgs: BTreeSet<(String, String)>,
     persist_path: PathBuf,
     persist_rev: u64,
     persist_lock: Arc<Mutex<u64>>,
@@ -1403,6 +1555,8 @@ impl BokkaChatState {
             input,
             scroll: ScrollHandle::new(),
             preferred_model_override: None,
+            recall_enabled: true,
+            expanded_recall_msgs: BTreeSet::new(),
             persist_path,
             persist_rev: 0,
             persist_lock: Arc::new(Mutex::new(0)),
@@ -1502,6 +1656,9 @@ impl VpShell {
     }
 
     pub(crate) fn delete_bokka_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.bokka_chat
+            .expanded_recall_msgs
+            .retain(|(sid, _)| sid != session_id);
         let (deleted, cancelled_stream) = self.bokka_chat.store.delete_session(session_id);
         if deleted {
             if cancelled_stream {
@@ -1526,15 +1683,29 @@ impl VpShell {
     }
 
     pub(crate) fn send_bokka_chat_message(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if prompt.trim().is_empty() {
+            return;
+        }
         if self.bokka_chat.is_generating() {
             return;
         }
         let preferred_model = self.bokka_chat.preferred_model_override.clone();
-        let Some(ticket) =
-            self.bokka_chat
-                .store
-                .begin_turn_with_model(&prompt, preferred_model, now_epoch_ms())
-        else {
+        let recall = if self.bokka_chat.recall_enabled {
+            let overview = ensure_bokka_overview_fresh(self, cx);
+            Some(capture_recall_snapshot(
+                self,
+                &overview,
+                preferred_model.as_deref(),
+            ))
+        } else {
+            None
+        };
+        let Some(ticket) = self.bokka_chat.store.begin_turn_with_model_and_recall(
+            &prompt,
+            preferred_model,
+            recall,
+            now_epoch_ms(),
+        ) else {
             return;
         };
         self.bokka_chat.abort_active_stream();
@@ -1754,6 +1925,60 @@ pub(crate) fn render_bokka_chat_page(
                 .size(CreoPillSize::S),
         );
     }
+    let recall_enabled = shell.bokka_chat.recall_enabled;
+    let recall_hover_bg = to_rgba(theme.surface_bg_emphasis);
+    header_pills = header_pills.child(
+        div()
+            .id("bokka-chat-recall-toggle")
+            .cursor_pointer()
+            .px(logical_px(8.0))
+            .py(logical_px(2.0))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(to_rgba(if recall_enabled {
+                theme.brand_primary
+            } else {
+                theme.surface_border_subtle
+            }))
+            .bg(to_rgba(if recall_enabled {
+                theme.brand_primary_subtle
+            } else {
+                theme.surface_surface
+            }))
+            .hover(move |s| s.bg(recall_hover_bg))
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0))
+            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+            .font_weight(if recall_enabled {
+                gpui::FontWeight::MEDIUM
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .text_color(to_rgba(if recall_enabled {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            }))
+            .on_click(cx.listener(|shell, _ev, _win, cx| {
+                shell.bokka_chat.recall_enabled = !shell.bokka_chat.recall_enabled;
+                cx.notify();
+            }))
+            .child(
+                CreoIcon::new(CreoIconName::Sparkles)
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(if recall_enabled {
+                        theme.brand_primary
+                    } else {
+                        theme.text_tertiary
+                    })),
+            )
+            .child(if recall_enabled {
+                "Recall ON"
+            } else {
+                "Recall OFF"
+            }),
+    );
 
     let mut header_right = div()
         .flex_shrink_0()
@@ -1873,7 +2098,9 @@ pub(crate) fn render_bokka_chat_page(
                         .bokka_chat
                         .store
                         .is_generating_message(&session.id, &msg.id);
-                    render_message_card(msg, is_streaming, &theme)
+                    let key = (session.id.clone(), msg.id.clone());
+                    let recall_expanded = shell.bokka_chat.expanded_recall_msgs.contains(&key);
+                    render_message_card(&session.id, msg, is_streaming, recall_expanded, &theme, cx)
                 })
                 .collect();
             CreoScrollList::new("bokka-chat-timeline")
@@ -2201,9 +2428,12 @@ fn render_empty_state(
 }
 
 fn render_message_card(
+    session_id: &str,
     msg: &BokkaChatMessage,
     is_streaming: bool,
+    recall_expanded: bool,
     theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let is_user = msg.role == BokkaChatRole::User;
     let role_label = if is_user { "あなた" } else { "歩荷くん" };
@@ -2263,6 +2493,7 @@ fn render_message_card(
         .map_div(|d| {
             let base = d
                 .w_full()
+                .min_w_0()
                 .max_w(logical_px(760.0))
                 .flex()
                 .flex_col()
@@ -2274,6 +2505,122 @@ fn render_message_card(
             }
         })
         .child(meta);
+
+    if !is_user
+        && let Some(recall_summary) = msg
+            .recall_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let has_items = !msg.recall_items.is_empty();
+        let toggle_key = (session_id.to_string(), msg.id.clone());
+        let hover_bg = to_rgba(theme.surface_bg_emphasis);
+        let mut header_row = div()
+            .id(SharedString::from(format!(
+                "bokka-chat-recall-{session_id}-{}",
+                msg.id
+            )))
+            .w_full()
+            .min_w_0()
+            .px(logical_px(tokens::SPACING_XS))
+            .py(logical_px(3.0))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0));
+        if has_items {
+            let chevron = if recall_expanded {
+                CreoIconName::ChevronDown
+            } else {
+                CreoIconName::ChevronRight
+            };
+            header_row = header_row
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    if !shell.bokka_chat.expanded_recall_msgs.remove(&toggle_key) {
+                        shell
+                            .bokka_chat
+                            .expanded_recall_msgs
+                            .insert(toggle_key.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    CreoIcon::new(chevron)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_tertiary)),
+                );
+        }
+        header_row = header_row
+            .child(
+                CreoIcon::new(CreoIconName::Sparkles)
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(theme.text_tertiary)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(format!("Recall · {recall_summary}"))),
+            );
+        let mut recall_box = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .bg(to_rgba(theme.surface_bg_subtle))
+            .flex()
+            .flex_col()
+            .child(header_row);
+        if recall_expanded && has_items {
+            let mut list = div()
+                .w_full()
+                .min_w_0()
+                .px(logical_px(tokens::SPACING_S))
+                .pb(logical_px(tokens::SPACING_XS))
+                .pt(logical_px(2.0))
+                .border_t_1()
+                .border_color(to_rgba(theme.surface_border_subtle))
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0));
+            for item in &msg.recall_items {
+                list = list.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap(logical_px(4.0))
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(to_rgba(theme.text_secondary))
+                                .child(SharedString::from(format!("{}:", item.label))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(item.value.clone())),
+                        ),
+                );
+            }
+            recall_box = recall_box.child(list);
+        }
+        card = card.child(recall_box);
+    }
 
     if !msg.content.is_empty() {
         card = card.child(
@@ -2428,6 +2775,8 @@ mod tests {
             model: None,
             elapsed_ms: Some(10),
             error: error.map(ToString::to_string),
+            recall_summary: None,
+            recall_items: Vec::new(),
         }
     }
 
@@ -2626,6 +2975,8 @@ mod tests {
             model: None,
             elapsed_ms: None,
             error: None,
+            recall_summary: None,
+            recall_items: Vec::new(),
         });
         save_store_to(&path, &raw_file).unwrap();
         let loaded = load_store_from(&path);
@@ -2896,5 +3247,159 @@ mod tests {
         assert_eq!(session.messages[1].content, "3 行の要約です。");
         assert_eq!(session.messages[1].model.as_deref(), Some("qwen3-8b"));
         assert_eq!(session.messages[1].elapsed_ms, Some(420));
+    }
+
+    #[test]
+    fn build_chat_request_body_with_recall_injects_context_into_system_prompt() {
+        let history = vec![msg("u1", BokkaChatRole::User, "今の状態は？", None)];
+        let without = build_chat_request_body("plamo-3-8b", &history);
+        assert_eq!(without["messages"][0]["content"], SYSTEM_PROMPT);
+
+        let block = "<vp_recall_context>\n- アクティブ: vantage-point / lead\n</vp_recall_context>";
+        let with = build_chat_request_body_with_recall("plamo-3-8b", &history, Some(block));
+        let sys = with["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.starts_with(SYSTEM_PROMPT));
+        assert!(sys.contains(block));
+        assert_eq!(with["messages"][1]["content"], "今の状態は？");
+    }
+
+    #[test]
+    fn sessions_json_deserializes_legacy_messages_without_recall_fields() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "active_session_id": "s-1",
+            "sessions": [{
+                "id": "s-1",
+                "title": "旧会話",
+                "created_at_ms": 100,
+                "updated_at_ms": 200,
+                "messages": [{
+                    "id": "m-1",
+                    "role": "assistant",
+                    "content": "こんにちは",
+                    "created_at_ms": 200
+                }]
+            }]
+        }"#;
+        let parsed: BokkaChatStoreFile = serde_json::from_str(legacy_json).unwrap();
+        let m = &parsed.sessions[0].messages[0];
+        assert!(m.recall_summary.is_none());
+        assert!(m.recall_items.is_empty());
+
+        let serialized = serde_json::to_value(m).unwrap();
+        assert!(serialized.get("recall_summary").is_none());
+        assert!(serialized.get("recall_items").is_none());
+    }
+
+    #[test]
+    fn begin_turn_with_recall_persists_summary_items_and_prompt_block() {
+        let mut store = BokkaChatStore::default();
+        let _s = store.create_session(100);
+        let snap = RecallSnapshot {
+            summary: "vantage-point · 2稼働 · モデル1件".to_string(),
+            items: vec![RecallItem {
+                label: "アクティブ".to_string(),
+                value: "vantage-point / lead".to_string(),
+            }],
+            prompt_block:
+                "<vp_recall_context>\n- アクティブ: vantage-point / lead\n</vp_recall_context>"
+                    .to_string(),
+        };
+        let ticket = store
+            .begin_turn_with_model_and_recall("確認して", None, Some(snap.clone()), 110)
+            .unwrap();
+        assert_eq!(
+            ticket.recall_prompt_block.as_deref(),
+            Some(snap.prompt_block.as_str())
+        );
+        let assistant = &store.active_session().unwrap().messages[1];
+        assert_eq!(
+            assistant.recall_summary.as_deref(),
+            Some("vantage-point · 2稼働 · モデル1件")
+        );
+        assert_eq!(assistant.recall_items, snap.items);
+    }
+
+    #[test]
+    fn save_store_to_trims_recall_items_and_old_sessions_and_preserves_existing_file_on_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = sessions_path(tmp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let make_msg = |id: &str, content: &str, recall_val: &str| BokkaChatMessage {
+            id: id.to_string(),
+            role: BokkaChatRole::Assistant,
+            content: content.to_string(),
+            created_at_ms: 100,
+            model: None,
+            elapsed_ms: Some(10),
+            error: None,
+            recall_summary: Some("sum".to_string()),
+            recall_items: vec![RecallItem {
+                label: "k".to_string(),
+                value: recall_val.to_string(),
+            }],
+        };
+
+        let file = BokkaChatStoreFile {
+            schema_version: SCHEMA_VERSION,
+            active_session_id: Some("s-active".to_string()),
+            sessions: vec![
+                BokkaChatSession {
+                    id: "s-old".to_string(),
+                    title: "old".to_string(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                    messages: vec![make_msg("m-old", "hi", &"x".repeat(400))],
+                },
+                BokkaChatSession {
+                    id: "s-active".to_string(),
+                    title: "active".to_string(),
+                    created_at_ms: 20,
+                    updated_at_ms: 20,
+                    messages: vec![make_msg("m-act", "keep", &"y".repeat(200))],
+                },
+            ],
+        };
+
+        // recall_items 削減で収まる場合は古いセッションを残したまま保存できる
+        save_store_to_with_limit(&path, &file, 1_100).expect("trim recall_items succeeds");
+        let loaded = load_store_from(&path);
+        assert_eq!(loaded.sessions.len(), 2);
+        let old = loaded.sessions.iter().find(|s| s.id == "s-old").unwrap();
+        assert!(old.messages[0].recall_items.is_empty());
+
+        // それでも収まらない場合は古い非アクティブセッションを削る
+        let huge_old = BokkaChatStoreFile {
+            schema_version: SCHEMA_VERSION,
+            active_session_id: Some("s-active".to_string()),
+            sessions: vec![
+                BokkaChatSession {
+                    id: "s-old".to_string(),
+                    title: "old".to_string(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                    messages: vec![make_msg("m-old", &"o".repeat(800), "r")],
+                },
+                BokkaChatSession {
+                    id: "s-active".to_string(),
+                    title: "active".to_string(),
+                    created_at_ms: 20,
+                    updated_at_ms: 20,
+                    messages: vec![make_msg("m-act", "keep", "r")],
+                },
+            ],
+        };
+        save_store_to_with_limit(&path, &huge_old, 600).expect("drop old session succeeds");
+        let loaded2 = load_store_from(&path);
+        assert_eq!(loaded2.sessions.len(), 1);
+        assert_eq!(loaded2.sessions[0].id, "s-active");
+
+        // アクティブ単体でも超過なら Err を返し、既存ファイルを壊さない
+        let before = std::fs::read(&path).unwrap();
+        let err = save_store_to_with_limit(&path, &huge_old, 100);
+        assert!(err.is_err());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after);
     }
 }

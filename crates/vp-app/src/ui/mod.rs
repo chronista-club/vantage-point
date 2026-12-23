@@ -9,6 +9,7 @@ pub mod bokka_bot;
 pub mod bokka_chat;
 pub mod bokka_lab;
 pub mod bokka_models;
+pub mod bokka_recall;
 pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
