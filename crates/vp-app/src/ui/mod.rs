@@ -119,7 +119,7 @@ const SHELL_KEY_CONTEXT: &str = "VpShell";
 const NOT_TERMINAL_PANE_CONTEXT: &str = "!TerminalPane";
 const NOT_LANE_SWITCHER_CONTEXT: &str = "!LaneSwitcher";
 
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn is_jis_keyboard_layout(layout_id: &str, layout_name: &str) -> bool {
     let matches_jis = |s: &str| {
         let lower = s.to_ascii_lowercase();
@@ -133,13 +133,13 @@ fn is_jis_keyboard_layout(layout_id: &str, layout_name: &str) -> bool {
     matches_jis(layout_id) || matches_jis(layout_name)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 const MAC_ALL_SHIFTED_DIGIT_KEYS: [&str; 11] = [
     "cmd-!", "cmd-@", "cmd-\"", "cmd-#", "cmd-$", "cmd-%", "cmd-^", "cmd-&", "cmd-'", "cmd-*",
     "cmd-(",
 ];
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn mac_shifted_assign_keys(layout_id: &str, layout_name: &str) -> [&'static str; 8] {
     if is_jis_keyboard_layout(layout_id, layout_name) {
         [
@@ -175,7 +175,7 @@ fn linux_shifted_assign_keys(layout_id: &str, layout_name: &str) -> [&'static st
 /// bindings: first disables all 11 candidate shifted symbols with `gpui::NoAction` (suppressing
 /// stale bindings from the previous layout under GPUI's descending-index resolution), then binds
 /// the 8 symbols for the active layout to `AssignPin1..8`.
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn shifted_pin_rebind_bindings(
     all_keys: &[&'static str; 11],
     active_keys: [&'static str; 8],
@@ -195,19 +195,6 @@ fn shifted_pin_rebind_bindings(
         KeyBinding::new(active_keys[7], AssignPin8, None),
     ]);
     bindings
-}
-
-#[cfg(target_os = "macos")]
-fn rebind_shifted_pin_keys(cx: &mut App, is_jis: bool) {
-    let active = if is_jis {
-        mac_shifted_assign_keys("jis", "")
-    } else {
-        mac_shifted_assign_keys("us", "")
-    };
-    cx.bind_keys(shifted_pin_rebind_bindings(
-        &MAC_ALL_SHIFTED_DIGIT_KEYS,
-        active,
-    ));
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -344,14 +331,13 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
 }
 
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
-/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Cmd+Shift+1..8`)
+/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
-        // Keep `cmd-shift-1..8` first so native macOS `NSMenu` displays `⇧⌘1..⇧⌘8`, and also bind
-        // the layout-specific shifted characters emitted by `gpui_platform_macos::events::parse_keystroke`
-        // (which clears `modifiers.shift` and reports the shifted symbol for digit keys).
+        // Use `ctrl-cmd-1..8` on macOS to avoid collisions with system/app `⇧⌘` shortcuts
+        // (and eliminate US/JIS shifted-digit character translation).
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-[", ToggleSidebar, None),
@@ -367,32 +353,15 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("cmd-6", SelectPin6, None),
             KeyBinding::new("cmd-7", SelectPin7, None),
             KeyBinding::new("cmd-8", SelectPin8, None),
-            KeyBinding::new("cmd-shift-1", AssignPin1, None),
-            KeyBinding::new("cmd-shift-2", AssignPin2, None),
-            KeyBinding::new("cmd-shift-3", AssignPin3, None),
-            KeyBinding::new("cmd-shift-4", AssignPin4, None),
-            KeyBinding::new("cmd-shift-5", AssignPin5, None),
-            KeyBinding::new("cmd-shift-6", AssignPin6, None),
-            KeyBinding::new("cmd-shift-7", AssignPin7, None),
-            KeyBinding::new("cmd-shift-8", AssignPin8, None),
+            KeyBinding::new("ctrl-cmd-1", AssignPin1, None),
+            KeyBinding::new("ctrl-cmd-2", AssignPin2, None),
+            KeyBinding::new("ctrl-cmd-3", AssignPin3, None),
+            KeyBinding::new("ctrl-cmd-4", AssignPin4, None),
+            KeyBinding::new("ctrl-cmd-5", AssignPin5, None),
+            KeyBinding::new("ctrl-cmd-6", AssignPin6, None),
+            KeyBinding::new("ctrl-cmd-7", AssignPin7, None),
+            KeyBinding::new("ctrl-cmd-8", AssignPin8, None),
         ]);
-        let initial_is_jis = {
-            let layout = cx.keyboard_layout();
-            is_jis_keyboard_layout(layout.id(), layout.name())
-        };
-        rebind_shifted_pin_keys(cx, initial_is_jis);
-        let last_is_jis = std::cell::Cell::new(initial_is_jis);
-        cx.on_keyboard_layout_change(move |cx| {
-            let next_is_jis = {
-                let layout = cx.keyboard_layout();
-                is_jis_keyboard_layout(layout.id(), layout.name())
-            };
-            if last_is_jis.get() != next_is_jis {
-                last_is_jis.set(next_is_jis);
-                rebind_shifted_pin_keys(cx, next_is_jis);
-            }
-        })
-        .detach();
     }
     // On Windows, `KeyBinding::load(..., cx)` runs `WindowsKeyboardMapper::map_key_equivalent`,
     // automatically mapping `ctrl-shift-1..8` to the active layout's shifted digit symbols while
@@ -3131,14 +3100,14 @@ mod tests {
                 KeyBinding::new("cmd-6", SelectPin6, None),
                 KeyBinding::new("cmd-7", SelectPin7, None),
                 KeyBinding::new("cmd-8", SelectPin8, None),
-                KeyBinding::new("cmd-shift-1", AssignPin1, None),
-                KeyBinding::new("cmd-shift-2", AssignPin2, None),
-                KeyBinding::new("cmd-shift-3", AssignPin3, None),
-                KeyBinding::new("cmd-shift-4", AssignPin4, None),
-                KeyBinding::new("cmd-shift-5", AssignPin5, None),
-                KeyBinding::new("cmd-shift-6", AssignPin6, None),
-                KeyBinding::new("cmd-shift-7", AssignPin7, None),
-                KeyBinding::new("cmd-shift-8", AssignPin8, None),
+                KeyBinding::new("ctrl-cmd-1", AssignPin1, None),
+                KeyBinding::new("ctrl-cmd-2", AssignPin2, None),
+                KeyBinding::new("ctrl-cmd-3", AssignPin3, None),
+                KeyBinding::new("ctrl-cmd-4", AssignPin4, None),
+                KeyBinding::new("ctrl-cmd-5", AssignPin5, None),
+                KeyBinding::new("ctrl-cmd-6", AssignPin6, None),
+                KeyBinding::new("ctrl-cmd-7", AssignPin7, None),
+                KeyBinding::new("ctrl-cmd-8", AssignPin8, None),
             ]
         } else {
             vec![
