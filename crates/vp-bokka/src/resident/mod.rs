@@ -88,30 +88,32 @@ pub fn is_embedding_model_id(id: &str) -> bool {
         || lower.contains("rerank")
 }
 
-fn is_translate_model(lower: &str) -> bool {
-    lower.contains("translate")
+/// 翻訳専用モデル（`plamo-2-translate` / `pfnet/plamo-3-translate-2b` 等）の id か。
+/// 翻訳専用テンプレートのため汎用チャット・自動命名では空応答になりやすい。
+#[must_use]
+pub fn is_translation_model_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("translate")
 }
 
-/// チャット（命名）に使うモデルの順位。小さいほど優先、`None` はチャットに使わない。
+/// チャット（命名・対話・比較）に使うモデルの順位。小さいほど優先、`None` は汎用チャットに使わない。
 ///
 /// 0. PLaMo-3 の chat / instruct / sft（第一選択）
 /// 1. その他の PLaMo（翻訳専用を除く）
 /// 2. Qwen / Gemma（次点のフォールバック）
 /// 3. その他のチャットモデル
-/// 4. 翻訳専用の PLaMo（命名の指示に従いにくいので最後）
 ///
-/// Embedding / rerank 系と `mmproj`（視覚投影器）は除外（`None`）。
+/// Embedding / rerank 系・`mmproj`（視覚投影器）・翻訳専用モデル（`translate`）は除外（`None`）。
 #[must_use]
 pub fn chat_model_rank(id: &str) -> Option<u8> {
     let lower = id.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains("mmproj") || is_embedding_model_id(&lower) {
+    if lower.is_empty()
+        || lower.contains("mmproj")
+        || is_embedding_model_id(&lower)
+        || is_translation_model_id(&lower)
+    {
         return None;
     }
-    let plamo = lower.contains("plamo");
-    if plamo && is_translate_model(&lower) {
-        return Some(4);
-    }
-    if plamo {
+    if lower.contains("plamo") {
         let gen3 = lower.contains("plamo-3") || lower.contains("plamo3");
         let chatty = lower.contains("chat") || lower.contains("instruct") || lower.contains("sft");
         return Some(if gen3 && chatty { 0 } else { 1 });
@@ -1082,15 +1084,19 @@ mod tests {
             select_chat_model(&s(&["openai/gpt-oss-20b", "gemma-3-4b"])).as_deref(),
             Some("gemma-3-4b")
         );
-        // 翻訳専用 PLaMo しか無い時は他のチャットモデルを優先する。
+        // 翻訳専用モデルは汎用チャット選択から除外される。
         assert_eq!(
             select_chat_model(&s(&["plamo-2-translate", "llama-3.2-3b"])).as_deref(),
             Some("llama-3.2-3b")
         );
-        assert_eq!(
-            select_chat_model(&s(&["plamo-2-translate"])).as_deref(),
-            Some("plamo-2-translate")
-        );
+        assert_eq!(select_chat_model(&s(&["plamo-2-translate"])), None);
+        assert_eq!(chat_model_rank("plamo-2-translate"), None);
+        assert_eq!(chat_model_rank("pfnet/plamo-3-translate-2b"), None);
+        assert_eq!(chat_model_rank("plamo-3-translate-0.8b-GGUF"), None);
+        assert!(is_translation_model_id("plamo-2-translate"));
+        assert!(is_translation_model_id("pfnet/plamo-3-translate-2b"));
+        assert!(is_translation_model_id("PLaMo-3-TRANSLATE-0.8b-GGUF"));
+        assert!(!is_translation_model_id("pfnet/plamo-3-0.8b-fin-instruct"));
         assert_eq!(select_chat_model(&s(&["bge-m3", "text-embedding-3"])), None);
         assert_eq!(chat_model_rank("pfnet/plamo-3-0.8b-fin-instruct"), Some(0));
     }
@@ -1173,7 +1179,6 @@ mod tests {
             vec![
                 "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
                 "Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M",
-                "plamo-2-translate-gguf/plamo-2-translate-Q6_K",
             ]
         );
         assert_eq!(found[0].alias(), "Way-plamo3-Q4_K_M");

@@ -1340,14 +1340,58 @@ impl LabColumnState {
     }
 }
 
+/// Lab 比較対象チップの表示分類（純粋・テスト容易）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LabModelChoices {
+    /// 推論サーバーにロード済み（`Active`）かつ汎用チャット可能なモデルキー（選択・トグル可）。
+    pub(crate) selectable_active: Vec<String>,
+    /// 未ロード（山小屋 `.safetensors` のみ等）の汎用チャットモデルキー（非選択・案内用）。
+    pub(crate) unloaded_chat: Vec<String>,
+    /// 翻訳専用モデルキー（汎用チャット比較対象外・案内用）。
+    pub(crate) translation_only: Vec<String>,
+}
+
+/// `overview.models` を Lab 比較対象・未ロード・翻訳専用に分類する（単一正本）。
+#[must_use]
+pub(crate) fn classify_lab_model_choices(overview: &BokkaOverview) -> LabModelChoices {
+    let (chat_models, _embed_models) = split_models_by_kind(&overview.models);
+    let mut out = LabModelChoices::default();
+    for row in chat_models {
+        let key = model_lab_key(row);
+        if super::bokka_models::is_translation_model_row(row) {
+            if !out.translation_only.contains(&key) {
+                out.translation_only.push(key);
+            }
+        } else if super::bokka_models::is_lab_selectable_row(row) {
+            if !out.selectable_active.contains(&key) {
+                out.selectable_active.push(key);
+            }
+        } else if !out.unloaded_chat.contains(&key) {
+            out.unloaded_chat.push(key);
+        }
+    }
+    out.unloaded_chat
+        .retain(|k| !out.selectable_active.contains(k));
+    out.selectable_active
+        .sort_by_key(|k| chat_model_rank(k).unwrap_or(u8::MAX));
+    out.unloaded_chat
+        .sort_by_key(|k| chat_model_rank(k).unwrap_or(u8::MAX));
+    out
+}
+
 /// Models タブの `lab_selected_models` を Lab 表示順（`Active` 優先 → `chat_model_rank` 順）で
-/// ソートし、最大 `MAX_LAB_MODELS` 件を切り出す。
+/// ソートし、汎用チャット非対応モデル（翻訳専用・embedding・`mmproj`）を除外して
+/// 最大 `MAX_LAB_MODELS` 件を切り出す。
 #[must_use]
 pub(crate) fn cap_selected_models(
     selected: &BTreeSet<String>,
     active_keys: &BTreeSet<String>,
 ) -> (Vec<String>, usize) {
-    let mut ordered: Vec<String> = selected.iter().cloned().collect();
+    let mut ordered: Vec<String> = selected
+        .iter()
+        .filter(|k| chat_model_rank(k).is_some())
+        .cloned()
+        .collect();
     ordered.sort_by_key(|k| {
         (
             !active_keys.contains(k),
@@ -2695,31 +2739,8 @@ fn render_controls_card(
         mode_toggle = mode_toggle.child(chip);
     }
 
-    // 比較対象モデルチップ（Models タブの選択状態と双方向同期・最大 4 モデル）
-    let (chat_models, _embed_models) = split_models_by_kind(&overview.models);
-    let mut active_model_keys: BTreeSet<String> = BTreeSet::new();
-    let mut all_model_keys: Vec<String> = Vec::new();
-    for row in &chat_models {
-        let key = model_lab_key(row);
-        if row.pill == vp_bokka::overview::ModelPill::Active {
-            active_model_keys.insert(key.clone());
-        }
-        if chat_model_rank(&key).is_some() && !all_model_keys.contains(&key) {
-            all_model_keys.push(key);
-        }
-    }
-    for key in selected_set {
-        if !all_model_keys.contains(key) {
-            all_model_keys.push(key.clone());
-        }
-    }
-    // Active（ロード中）を先頭、同じ状態内は chat_model_rank 順で安定ソート
-    all_model_keys.sort_by_key(|k| {
-        (
-            !active_model_keys.contains(k),
-            chat_model_rank(k).unwrap_or(u8::MAX),
-        )
-    });
+    // 比較対象モデルチップ（Active な汎用チャットモデルのみ選択可能・最大 4 モデル）
+    let choices = classify_lab_model_choices(overview);
 
     let mut model_chips = div()
         .w_full()
@@ -2728,19 +2749,18 @@ fn render_controls_card(
         .flex_wrap()
         .gap(logical_px(tokens::SPACING_XS));
 
-    if all_model_keys.is_empty() {
+    if choices.selectable_active.is_empty() {
         model_chips = model_chips.child(
             div()
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_tertiary))
                 .child(
-                    "選択可能なチャットモデルがありません。Models タブでモデルを確認してください。",
+                    "推論サーバーにロード済みの汎用チャットモデルがありません。LM Studio 等にモデルをロードするとここに表示されます。",
                 ),
         );
     } else {
-        for (idx, model_key) in all_model_keys.iter().enumerate() {
+        for (idx, model_key) in choices.selectable_active.iter().enumerate() {
             let is_selected = selected_set.contains(model_key);
-            let is_loaded = active_model_keys.contains(model_key);
             let toggle_key = model_key.clone();
             let mut chip = div()
                 .id(SharedString::from(format!("bokka-lab-model-chip-{idx}")))
@@ -2780,15 +2800,7 @@ fn render_controls_card(
                         theme.text_tertiary
                     })),
                 )
-                .child(SharedString::from(model_key.clone()))
-                .when(!is_loaded, |d| {
-                    d.child(
-                        div()
-                            .text_size(logical_px(10.0))
-                            .text_color(to_rgba(theme.text_tertiary))
-                            .child("（未ロード）"),
-                    )
-                });
+                .child(SharedString::from(model_key.clone()));
 
             if !running {
                 chip = chip
@@ -2800,6 +2812,67 @@ fn render_controls_card(
             }
             model_chips = model_chips.child(chip);
         }
+    }
+
+    let mut model_notes = div().w_full().flex().flex_col().gap(logical_px(2.0));
+    let mut has_model_notes = false;
+    if !choices.unloaded_chat.is_empty() {
+        has_model_notes = true;
+        model_notes = model_notes.child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(logical_px(4.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(
+                    div().flex_shrink_0().pt(logical_px(1.0)).child(
+                        CreoIcon::new(CreoIconName::Info)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_tertiary)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(SharedString::from(format!(
+                            "未ロード（比較対象外）: {} — .safetensors 等の保存のみモデルは、LM Studio 等に GGUF / MLX 版をロードすると比較対象に追加されます。",
+                            choices.unloaded_chat.join(", ")
+                        ))),
+                ),
+        );
+    }
+    if !choices.translation_only.is_empty() {
+        has_model_notes = true;
+        model_notes = model_notes.child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(logical_px(4.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(
+                    div().flex_shrink_0().pt(logical_px(1.0)).child(
+                        CreoIcon::new(CreoIconName::Info)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_tertiary)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .child(SharedString::from(format!(
+                            "翻訳専用（汎用チャット比較対象外）: {} — 翻訳専用テンプレートのため空応答になりやすく、比較対象から除外しています。",
+                            choices.translation_only.join(", ")
+                        ))),
+                ),
+        );
     }
 
     // Profile 選択チップ
@@ -3019,7 +3092,8 @@ fn render_controls_card(
                             "比較対象モデル（最大 {MAX_LAB_MODELS}）"
                         ))),
                 )
-                .child(model_chips),
+                .child(model_chips)
+                .when(has_model_notes, |d| d.child(model_notes)),
         )
         .child(
             div()
@@ -3729,6 +3803,94 @@ mod tests {
     }
 
     #[test]
+    fn classify_lab_model_choices_separates_active_unloaded_and_translation() {
+        use vp_bokka::overview::{ModelPill, ModelRow};
+        let overview = BokkaOverview {
+            config_path: std::path::PathBuf::from("/tmp/bokka.kdl"),
+            config_error: None,
+            models_dir: std::path::PathBuf::from("/tmp/models"),
+            resident: None,
+            models: vec![
+                ModelRow {
+                    name: "pfnet/plamo-3-0.8b-fin-instruct".into(),
+                    repo_id: Some("pfnet/plamo-3-0.8b-fin-instruct".into()),
+                    pill: ModelPill::Synced,
+                    bytes: 1_000,
+                    source: "pin".into(),
+                },
+                ModelRow {
+                    name: "pfnet/Qwen3-1.7B-pfn-qfin".into(),
+                    repo_id: Some("pfnet/Qwen3-1.7B-pfn-qfin".into()),
+                    pill: ModelPill::Unmanaged,
+                    bytes: 2_000,
+                    source: "shelter".into(),
+                },
+                ModelRow {
+                    name: "qwen3.8-27b-mlx".into(),
+                    repo_id: None,
+                    pill: ModelPill::Active,
+                    bytes: 0,
+                    source: "server".into(),
+                },
+                ModelRow {
+                    name: "way-sft-plamo-3-8b-chat".into(),
+                    repo_id: None,
+                    pill: ModelPill::Active,
+                    bytes: 0,
+                    source: "server".into(),
+                },
+                ModelRow {
+                    name: "plamo-2-translate".into(),
+                    repo_id: None,
+                    pill: ModelPill::Active,
+                    bytes: 0,
+                    source: "server".into(),
+                },
+                ModelRow {
+                    name: "pfnet/plamo-3-translate-2b".into(),
+                    repo_id: Some("pfnet/plamo-3-translate-2b".into()),
+                    pill: ModelPill::Synced,
+                    bytes: 3_000,
+                    source: "pin".into(),
+                },
+                ModelRow {
+                    name: "text-embedding-nomic-embed-text-v1.5".into(),
+                    repo_id: None,
+                    pill: ModelPill::Active,
+                    bytes: 0,
+                    source: "server".into(),
+                },
+                ModelRow {
+                    name: "mmproj-Qwen3-VL-4B.gguf".into(),
+                    repo_id: None,
+                    pill: ModelPill::Active,
+                    bytes: 0,
+                    source: "server".into(),
+                },
+            ],
+            pins_synced: true,
+            roles: Vec::new(),
+        };
+
+        let choices = classify_lab_model_choices(&overview);
+        assert_eq!(
+            choices.selectable_active,
+            vec!["way-sft-plamo-3-8b-chat", "qwen3.8-27b-mlx"]
+        );
+        assert_eq!(
+            choices.unloaded_chat,
+            vec![
+                "pfnet/plamo-3-0.8b-fin-instruct",
+                "pfnet/Qwen3-1.7B-pfn-qfin"
+            ]
+        );
+        assert_eq!(
+            choices.translation_only,
+            vec!["plamo-2-translate", "pfnet/plamo-3-translate-2b"]
+        );
+    }
+
+    #[test]
     fn core_state_transitions_generation_guard_stop_and_stale_recovery() {
         let mut core = BokkaLabCore::default();
         assert_eq!(core.exec_mode, LabExecMode::Sequential);
@@ -3744,18 +3906,21 @@ mod tests {
                 .is_err()
         );
 
-        // 5 モデル指定時は Active 優先 + chat_model_rank 順で先頭 4 件にキャップされ info バナーが出る
+        // 5 汎用チャットモデル指定時は Active 優先 + chat_model_rank 順で先頭 4 件にキャップされ info バナーが出る
+        // 翻訳専用モデル（plamo-2-translate）は選択に含まれていても除外される
         let five = model_set(&[
             "aaa-unloaded",
             "openai/gpt-oss-20b",
             "qwen3.8-27b-mlx",
             "way-sft-plamo-3-8b-chat",
+            "llama-3.2-3b-instruct",
             "plamo-2-translate",
         ]);
         let active = model_set(&[
             "openai/gpt-oss-20b",
             "qwen3.8-27b-mlx",
             "way-sft-plamo-3-8b-chat",
+            "llama-3.2-3b-instruct",
             "plamo-2-translate",
         ]);
         let t1 = core.begin_run("比較お題", &five, &active).unwrap();
@@ -3767,10 +3932,11 @@ mod tests {
             vec![
                 "way-sft-plamo-3-8b-chat",
                 "qwen3.8-27b-mlx",
+                "llama-3.2-3b-instruct",
                 "openai/gpt-oss-20b",
-                "plamo-2-translate",
             ]
         );
+        assert!(!t1.models.iter().any(|m| m.contains("translate")));
         assert_eq!(t1.mode, LabExecMode::Sequential);
         assert!(core.banner.is_some());
         assert!(core.running);

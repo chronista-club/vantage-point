@@ -2100,7 +2100,15 @@ pub(crate) fn render_bokka_chat_page(
                         .is_generating_message(&session.id, &msg.id);
                     let key = (session.id.clone(), msg.id.clone());
                     let recall_expanded = shell.bokka_chat.expanded_recall_msgs.contains(&key);
-                    render_message_card(&session.id, msg, is_streaming, recall_expanded, &theme, cx)
+                    let card = render_message_card(
+                        &session.id,
+                        msg,
+                        is_streaming,
+                        recall_expanded,
+                        &theme,
+                        cx,
+                    );
+                    super::bokka_models::bokka_scroll_child_wrapper(card).into_any_element()
                 })
                 .collect();
             CreoScrollList::new("bokka-chat-timeline")
@@ -2124,21 +2132,13 @@ pub(crate) fn render_bokka_chat_page(
     // 入力エリア
     let composer = render_composer(shell, generating, generating_in_other_session, &theme, cx);
 
-    let mut page = div().size_full().flex().flex_col().min_h_0().child(header);
+    let mut page = super::world_center::world_center_page_shell().child(header);
     if let Some(bar) = session_bar {
         page = page.child(bar);
     }
-    page.child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(timeline),
-    )
-    .child(composer)
-    .into_any_element()
+    page.child(super::world_center::world_center_scroll_body_host().child(timeline))
+        .child(composer)
+        .into_any_element()
 }
 
 fn render_session_bar(
@@ -2418,12 +2418,25 @@ fn render_empty_state(
     }
 
     div()
-        .size_full()
+        .id("bokka-chat-empty-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .overflow_y_scroll()
         .flex()
-        .items_center()
-        .justify_center()
-        .p(logical_px(tokens::SPACING_XL))
-        .child(card)
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .min_h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(logical_px(tokens::SPACING_XL))
+                .child(card),
+        )
         .into_any_element()
 }
 
