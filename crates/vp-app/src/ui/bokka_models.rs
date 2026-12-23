@@ -511,6 +511,7 @@ pub(crate) struct BokkaModelsCore {
     pub(crate) lab_selected_models: BTreeSet<String>,
     lab_defaults_initialized: bool,
     pub(crate) lab_selection_user_touched: bool,
+    lab_needs_reseed_when_active: bool,
     pub(crate) confirm_rm_target: Option<String>,
     pub(crate) check_results: HashMap<String, CheckEntry>,
     pub(crate) check_in_flight: bool,
@@ -549,14 +550,20 @@ impl BokkaModelsCore {
             .retain(|k| valid_active.iter().any(|a| a == k));
         let pruned_any = self.lab_selected_models.len() < before_len;
 
+        // 一時的な空区間（瞬断・入れ替え中）で全件 prune された場合でも復帰時に再シードできるよう記録する。
+        if pruned_any && self.lab_selected_models.is_empty() {
+            self.lab_needs_reseed_when_active = true;
+        }
+
         if valid_active.is_empty() {
             return;
         }
         let should_seed = !self.lab_defaults_initialized
             || !self.lab_selection_user_touched
-            || (pruned_any && self.lab_selected_models.is_empty());
+            || (self.lab_needs_reseed_when_active && self.lab_selected_models.is_empty());
         if should_seed {
             self.lab_defaults_initialized = true;
+            self.lab_needs_reseed_when_active = false;
             let target: BTreeSet<String> = valid_active
                 .iter()
                 .take(DEFAULT_LAB_SELECTION_LIMIT)
@@ -565,6 +572,8 @@ impl BokkaModelsCore {
             if self.lab_selected_models != target {
                 self.lab_selected_models = target;
             }
+        } else if !self.lab_selected_models.is_empty() {
+            self.lab_needs_reseed_when_active = false;
         }
     }
 
@@ -577,6 +586,7 @@ impl BokkaModelsCore {
     pub(crate) fn toggle_lab_model(&mut self, model_key: &str) -> bool {
         self.lab_defaults_initialized = true;
         self.lab_selection_user_touched = true;
+        self.lab_needs_reseed_when_active = false;
         if self.lab_selected_models.remove(model_key) {
             false
         } else {
@@ -2470,6 +2480,27 @@ mod tests {
         let mut fresh = BokkaModelsCore::default();
         fresh.sync_lab_selection_to_active(&[]);
         assert!(fresh.lab_selected_models.is_empty());
+
+        // 手動トグル後 → 一時的な Active 空区間（瞬断・入れ替え中） → Active 復帰で再シードされる
+        let mut transient = BokkaModelsCore::default();
+        transient.sync_lab_selection_to_active(&active);
+        assert!(!transient.toggle_lab_model("google/gemma-4-e4b"));
+        assert!(transient.lab_selection_user_touched);
+        assert!(transient.is_lab_selected("qwen3.8-27b-mlx"));
+        // 1 フレームだけ Active が空になる（全件 prune される）
+        transient.sync_lab_selection_to_active(&[]);
+        assert!(transient.lab_selected_models.is_empty());
+        // Active 復帰時は空のまま固着せず既定補充される
+        transient.sync_lab_selection_to_active(&active);
+        assert_eq!(transient.lab_selected_models.len(), 2);
+        assert!(transient.is_lab_selected("qwen3.8-27b-mlx"));
+        assert!(transient.is_lab_selected("google/gemma-4-e4b"));
+        // その後ユーザーが意図的に全解除したときは勝手に再シードしない
+        transient.toggle_lab_model("qwen3.8-27b-mlx");
+        transient.toggle_lab_model("google/gemma-4-e4b");
+        assert!(transient.lab_selected_models.is_empty());
+        transient.sync_lab_selection_to_active(&active);
+        assert!(transient.lab_selected_models.is_empty());
     }
 
     #[test]

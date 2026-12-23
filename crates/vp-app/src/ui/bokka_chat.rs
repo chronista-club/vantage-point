@@ -803,6 +803,11 @@ pub(crate) fn resolve_chat_model_with_hint(
 
     let trimmed_override = preferred_override.map(str::trim).filter(|s| !s.is_empty());
     if let Some(ov) = trimmed_override {
+        if vp_bokka::resident::is_translation_model_id(ov) {
+            return Err(format!(
+                "指定モデル「{ov}」は翻訳専用モデルのため汎用チャットには使用できません。{unloaded_hint}"
+            ));
+        }
         if let Some(matched) = vp_bokka::resident::resolve_chat_model_id(available_models, ov) {
             return Ok(matched);
         }
@@ -3152,6 +3157,11 @@ mod tests {
         assert!(resolve_chat_model(&available, Some("pfnet/plamo-embedding-1b")).is_err());
         assert!(resolve_chat_model(&available, Some("mmproj-model-f16")).is_err());
         assert!(resolve_chat_model(&available, Some("bge-reranker-base")).is_err());
+        // 翻訳専用モデルは「未ロード」ではなく翻訳専用であることを明示して拒否
+        let err_translate =
+            resolve_chat_model(&available, Some("plamo-2-translate")).expect_err("must reject");
+        assert!(err_translate.contains("翻訳専用モデル"));
+        assert!(err_translate.contains("汎用チャットには使用できません"));
         // 空白のみは無効扱い（通常解決へフォールバック）
         assert_eq!(
             resolve_chat_model(&available, Some("   ")).as_deref(),

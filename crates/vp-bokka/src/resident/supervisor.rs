@@ -291,16 +291,38 @@ impl Supervisor {
         model_path: Option<String>,
         pid: Option<u32>,
     ) -> ResidentStatus {
-        let mut st = ResidentStatus::new(ResidentState::Ready, backend, "推論先が応答しています");
+        let chat_model = select_chat_model(&probe.models);
+        let message = if chat_model.is_some() {
+            "推論先が応答しています"
+        } else {
+            "推論先が応答しています（汎用チャットモデルは未ロード）"
+        };
+        let mut st = ResidentStatus::new(ResidentState::Ready, backend, message);
         st.source = source;
         st.endpoint = Some(probe.endpoint.clone());
-        st.chat_model = select_chat_model(&probe.models);
+        st.chat_model = chat_model;
         st.embed_model = select_embed_model(&probe.models);
         st.available_models = probe.models.clone();
         st.latency_ms = probe.latency_ms;
         st.model_path = model_path;
         st.pid = pid;
         st
+    }
+
+    /// `StartLms` / `Unavailable` でも、実際には `PROBE_PORTS` が `ok && !models.is_empty()` で
+    /// 応答していた（翻訳 / Embedding のみロード中）場合は虚偽の「応答しません」を防ぎ
+    /// `Ready`（`chat_model: None`、`available_models` 保持）で記録する。
+    fn fallback_loaded_non_chat_probe<'a>(
+        plan: &BackendPlan,
+        probed: Option<&'a ProbeResult>,
+    ) -> Option<&'a ProbeResult> {
+        if !matches!(
+            plan,
+            BackendPlan::StartLms { .. } | BackendPlan::Unavailable { .. }
+        ) {
+            return None;
+        }
+        probed.filter(|p| p.ok && !p.models.is_empty())
     }
 
     async fn tick(&mut self) {
@@ -336,13 +358,30 @@ impl Supervisor {
         }
 
         let inputs = self.observe().await;
-        match plan_backend(&inputs.0) {
+        let plan = plan_backend(&inputs.0);
+        if let Some(probe) = Self::fallback_loaded_non_chat_probe(&plan, inputs.1.as_ref()) {
+            publish_endpoint(None);
+            self.failures = 0;
+            self.write(Self::ready_status(
+                "existing",
+                Some(ExistingSource::Probed),
+                probe,
+                None,
+                None,
+            ));
+            return;
+        }
+        match plan {
             BackendPlan::Existing { base_url, source } => {
                 let probe = match &inputs.1 {
                     Some(p) if p.endpoint == base_url => p.clone(),
                     _ => probe_models(&base_url, PROBE_TIMEOUT).await,
                 };
-                publish_endpoint(Some(base_url));
+                if select_chat_model(&probe.models).is_some() {
+                    publish_endpoint(Some(base_url));
+                } else {
+                    publish_endpoint(None);
+                }
                 self.failures = 0;
                 self.write(Self::ready_status(
                     "existing",
@@ -444,11 +483,15 @@ impl Supervisor {
                 continue;
             }
             let p = probe_models(&candidate_base, PROBE_TIMEOUT).await;
-            // チャットモデルが載っていないサーバーは「使える既存」と見なさない。
+            // 汎用チャットモデルが載っているサーバーを最優先で採用する。
             if p.ok && select_chat_model(&p.models).is_some() {
                 inputs.probed_url = Some(p.endpoint.clone());
                 reuse = Some(p);
                 break;
+            }
+            // 翻訳専用 / Embedding モデルのみロード中でも応答自体は保持する。
+            if p.ok && !p.models.is_empty() && reuse.is_none() {
+                reuse = Some(p);
             }
         }
         // 孤児 Resident 稼働中でも、自己ポート以外の PROBE_PORTS にチャット対応サーバーがあれば優先する。
@@ -855,5 +898,50 @@ mod tests {
         assert_eq!(st.backend, "existing");
         assert_eq!(st.source, Some(ExistingSource::Probed));
         assert_eq!(st.available_models, vec!["qwen3.8-27b-mlx".to_string()]);
+    }
+
+    #[test]
+    fn fallback_loaded_non_chat_probe_prevents_false_unavailable_and_preserves_models() {
+        let non_chat_probe = ProbeResult {
+            endpoint: "http://127.0.0.1:1234".into(),
+            ok: true,
+            latency_ms: Some(3),
+            models: vec![
+                "plamo-2-translate".into(),
+                "text-embedding-nomic-embed-text-v1.5".into(),
+            ],
+            error: None,
+        };
+        let start_lms = BackendPlan::StartLms {
+            bin: PathBuf::from("/usr/local/bin/lms"),
+        };
+        let unavailable = BackendPlan::Unavailable {
+            reason: "none".into(),
+            next_step: "install".into(),
+        };
+        assert_eq!(
+            Supervisor::fallback_loaded_non_chat_probe(&start_lms, Some(&non_chat_probe)),
+            Some(&non_chat_probe)
+        );
+        assert_eq!(
+            Supervisor::fallback_loaded_non_chat_probe(&unavailable, Some(&non_chat_probe)),
+            Some(&non_chat_probe)
+        );
+
+        let st = Supervisor::ready_status(
+            "existing",
+            Some(ExistingSource::Probed),
+            &non_chat_probe,
+            None,
+            None,
+        );
+        assert_eq!(st.state, ResidentState::Ready);
+        assert!(st.chat_model.is_none());
+        assert_eq!(
+            st.embed_model.as_deref(),
+            Some("text-embedding-nomic-embed-text-v1.5")
+        );
+        assert_eq!(st.available_models, non_chat_probe.models);
+        assert!(st.message.contains("汎用チャットモデルは未ロード"));
     }
 }
