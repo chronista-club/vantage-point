@@ -180,6 +180,20 @@ impl WorldPanelState {
         self.overview_cache.borrow_mut().fetched_at = None;
     }
 
+    #[must_use]
+    pub(crate) fn active_chat_model_keys(&self) -> std::collections::BTreeSet<String> {
+        let cache = self.overview_cache.borrow();
+        let Some(ov) = cache.snapshot.as_ref() else {
+            return std::collections::BTreeSet::new();
+        };
+        ov.models
+            .iter()
+            .filter(|row| row.pill == vp_bokka::overview::ModelPill::Active)
+            .map(super::bokka_models::model_lab_key)
+            .filter(|key| vp_bokka::resident::chat_model_rank(key).is_some())
+            .collect()
+    }
+
     pub(crate) fn title_outcome(&self, run_id: &str) -> Option<TitleOutcome> {
         self.title_outcomes.borrow().get(run_id).cloned()
     }

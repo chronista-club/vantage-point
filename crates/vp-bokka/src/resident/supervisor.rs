@@ -8,6 +8,7 @@
 //! - `VP_BOKKA_IDLE_TTL_SECS` > 0 の時だけ、最後の推論からその秒数で降ろす（次の推論で起き直す）。
 //! - 自分で起こした子は `kill_on_drop`。daemon が落ちて孤児になった常駐は、次の起動で `Resident` として拾う。
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// 状態に変化が無くても書き直す間隔（`updated_at` の鮮度）。
 const HEARTBEAT: Duration = Duration::from_secs(120);
+/// 自前 `llama-server` 稼働中に外部サーバー（LM Studio 等）を再プローブする最小間隔。
+const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(12);
 
 /// supervisor の設定。
 #[derive(Debug, Clone)]
@@ -69,25 +72,48 @@ struct Managed {
     ready: bool,
 }
 
+/// 自前 `llama-server` 実行中に見つかった外部サーバー（LM Studio 等）へ切り替えるべきか判定する（純関数）。
+fn should_switch_to_external(
+    override_url: Option<&str>,
+    managed_base: &str,
+    candidate: &ProbeResult,
+) -> bool {
+    let has_override = override_url.map(str::trim).is_some_and(|s| !s.is_empty());
+    if has_override {
+        return false;
+    }
+    candidate.ok
+        && candidate.endpoint != managed_base
+        && select_chat_model(&candidate.models).is_some()
+}
+
 /// 状態のうち「変わったら書く」部分。
-fn significant(
-    s: &ResidentStatus,
-) -> (
-    ResidentState,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<u32>,
-    String,
-) {
-    (
-        s.state,
-        s.backend.clone(),
-        s.endpoint.clone(),
-        s.chat_model.clone(),
-        s.pid,
-        s.message.clone(),
-    )
+#[derive(Debug, PartialEq, Eq)]
+struct SignificantStatus<'a> {
+    state: ResidentState,
+    backend: &'a str,
+    endpoint: Option<&'a str>,
+    chat_model: Option<&'a str>,
+    available_models: BTreeSet<&'a str>,
+    pid: Option<u32>,
+    message: &'a str,
+}
+
+fn significant(s: &ResidentStatus) -> SignificantStatus<'_> {
+    SignificantStatus {
+        state: s.state,
+        backend: &s.backend,
+        endpoint: s.endpoint.as_deref(),
+        chat_model: s.chat_model.as_deref(),
+        available_models: s
+            .available_models
+            .iter()
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+            .collect(),
+        pid: s.pid,
+        message: &s.message,
+    }
 }
 
 struct Supervisor {
@@ -98,6 +124,7 @@ struct Supervisor {
     lms_attempted: bool,
     idle_at_secs: Option<u64>,
     last_written: Option<(ResidentStatus, Instant)>,
+    last_external_probe_at: Option<Instant>,
 }
 
 /// supervisor 単一所有ロックファイルの置き場（daemon と `vp bokka serve` の二重稼働防止）。
@@ -175,6 +202,7 @@ pub async fn run_with_lock(
         lms_attempted: false,
         idle_at_secs: None,
         last_written: None,
+        last_external_probe_at: None,
     };
     loop {
         if *shutdown.borrow() {
@@ -268,6 +296,7 @@ impl Supervisor {
         st.endpoint = Some(probe.endpoint.clone());
         st.chat_model = select_chat_model(&probe.models);
         st.embed_model = select_embed_model(&probe.models);
+        st.available_models = probe.models.clone();
         st.latency_ms = probe.latency_ms;
         st.model_path = model_path;
         st.pid = pid;
@@ -407,19 +436,25 @@ impl Supervisor {
             }
             return (inputs, reuse);
         }
-        let resident = probe_models(&loopback_base_for_port(s.port), PROBE_TIMEOUT).await;
-        inputs.resident_alive = resident.ok;
-        if resident.ok {
-            return (inputs, Some(resident));
-        }
+        let resident_base = loopback_base_for_port(s.port);
+        let resident = probe_models(&resident_base, PROBE_TIMEOUT).await;
         for port in PROBE_PORTS {
-            let p = probe_models(&loopback_base_for_port(*port), PROBE_TIMEOUT).await;
+            let candidate_base = loopback_base_for_port(*port);
+            if candidate_base == resident_base {
+                continue;
+            }
+            let p = probe_models(&candidate_base, PROBE_TIMEOUT).await;
             // チャットモデルが載っていないサーバーは「使える既存」と見なさない。
             if p.ok && select_chat_model(&p.models).is_some() {
                 inputs.probed_url = Some(p.endpoint.clone());
                 reuse = Some(p);
                 break;
             }
+        }
+        // 孤児 Resident 稼働中でも、自己ポート以外の PROBE_PORTS にチャット対応サーバーがあれば優先する。
+        if inputs.probed_url.is_none() && resident.ok {
+            inputs.resident_alive = true;
+            return (inputs, Some(resident));
         }
         let exists = |p: &std::path::Path| p.is_file();
         inputs.llama_server = detect_llama_server(|k| std::env::var(k).ok(), exists);
@@ -527,6 +562,49 @@ impl Supervisor {
             return;
         }
         let base = m.base.clone();
+        // override 未設定時は後から起動した LM Studio 等（:1234）を検出し、見つかったら切り替える。
+        let no_override = self
+            .cfg
+            .settings
+            .override_url
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if no_override
+            && self
+                .last_external_probe_at
+                .is_none_or(|at| at.elapsed() >= EXTERNAL_PROBE_INTERVAL)
+        {
+            self.last_external_probe_at = Some(Instant::now());
+            for port in PROBE_PORTS {
+                let candidate_base = loopback_base_for_port(*port);
+                if candidate_base == base {
+                    continue;
+                }
+                let ext = probe_models(&candidate_base, PROBE_TIMEOUT).await;
+                if should_switch_to_external(self.cfg.settings.override_url.as_deref(), &base, &ext)
+                {
+                    tracing::info!(
+                        "bokka-resident: 外部推論サーバー {} を検出したため自前 llama-server を停止して切り替えます",
+                        ext.endpoint
+                    );
+                    publish_endpoint(Some(ext.endpoint.clone()));
+                    self.failures = 0;
+                    self.idle_at_secs = None;
+                    self.next_spawn_at = None;
+                    let st = Self::ready_status(
+                        "existing",
+                        Some(ExistingSource::Probed),
+                        &ext,
+                        None,
+                        None,
+                    );
+                    self.write(st);
+                    self.stop_child().await;
+                    return;
+                }
+            }
+        }
         let probe = probe_models(&base, PROBE_TIMEOUT).await;
         let Some(m) = self.child.as_mut() else {
             return;
@@ -622,6 +700,7 @@ mod tests {
             lms_attempted: false,
             idle_at_secs: None,
             last_written: None,
+            last_external_probe_at: None,
         };
         let (inputs, _) = sup.observe().await;
         assert!(
@@ -704,5 +783,77 @@ mod tests {
             read_status(&state_dir).unwrap().state,
             ResidentState::Stopped
         );
+    }
+
+    #[test]
+    fn should_switch_to_external_respects_override_endpoint_and_chat_models() {
+        let managed = "http://127.0.0.1:39281";
+        let lmstudio = ProbeResult {
+            endpoint: "http://127.0.0.1:1234".into(),
+            ok: true,
+            latency_ms: Some(5),
+            models: vec!["qwen3.8-27b-mlx".into()],
+            error: None,
+        };
+        assert!(should_switch_to_external(None, managed, &lmstudio));
+        assert!(should_switch_to_external(Some("  "), managed, &lmstudio));
+        // override 指定中は切り替えない
+        assert!(!should_switch_to_external(
+            Some("http://127.0.0.1:9999"),
+            managed,
+            &lmstudio
+        ));
+        // 同一エンドポイントは切り替えない
+        assert!(!should_switch_to_external(
+            None,
+            "http://127.0.0.1:1234",
+            &lmstudio
+        ));
+        // embedding のみ / 未応答は切り替えない
+        let embed_only = ProbeResult {
+            models: vec!["text-embedding-nomic-embed-text-v1.5".into()],
+            ..lmstudio.clone()
+        };
+        assert!(!should_switch_to_external(None, managed, &embed_only));
+        let down = ProbeResult {
+            ok: false,
+            ..lmstudio
+        };
+        assert!(!should_switch_to_external(None, managed, &down));
+    }
+
+    #[test]
+    fn significant_detects_available_models_changes() {
+        let mut a = ResidentStatus::new(ResidentState::Ready, "existing", "ok");
+        a.available_models = vec!["qwen3.8-27b-mlx".into(), "google/gemma-4-e4b".into()];
+        let mut reordered = a.clone();
+        reordered.available_models = vec![
+            " google/gemma-4-e4b ".into(),
+            "".into(),
+            "qwen3.8-27b-mlx".into(),
+        ];
+        // 応答順序違い・前後空白・空文字では書き直さない
+        assert_eq!(significant(&a), significant(&reordered));
+
+        let mut added = a.clone();
+        added.available_models.push("openai/gpt-oss-20b".into());
+        assert_ne!(significant(&a), significant(&added));
+
+        let st = Supervisor::ready_status(
+            "existing",
+            Some(ExistingSource::Probed),
+            &ProbeResult {
+                endpoint: "http://127.0.0.1:1234".into(),
+                ok: true,
+                latency_ms: Some(4),
+                models: vec!["qwen3.8-27b-mlx".into()],
+                error: None,
+            },
+            None,
+            None,
+        );
+        assert_eq!(st.backend, "existing");
+        assert_eq!(st.source, Some(ExistingSource::Probed));
+        assert_eq!(st.available_models, vec!["qwen3.8-27b-mlx".to_string()]);
     }
 }

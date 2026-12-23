@@ -667,61 +667,17 @@ pub(crate) struct BokkaChatStore {
     next_seq: u64,
 }
 
-fn normalize_model_tail(tail_lower: &str) -> &str {
-    tail_lower
-        .strip_suffix(".gguf")
-        .or_else(|| tail_lower.strip_suffix("-gguf"))
-        .or_else(|| tail_lower.strip_suffix("_gguf"))
-        .unwrap_or(tail_lower)
-}
+pub(crate) const CHAT_UNLOADED_MODEL_HINT: &str =
+    "対象モデルを読み込むか、ヘッダーの「×」で指定を解除してください。";
+pub(crate) const LAB_UNLOADED_MODEL_HINT: &str =
+    "対象モデルを LM Studio 等にロードするか、上の比較対象チップから外してください。";
 
-fn gguf_parent_candidate(ov_lower: &str) -> Option<&str> {
-    let (head, _tail) = ov_lower.split_once('/')?;
-    let stripped = head
-        .strip_suffix("-gguf")
-        .or_else(|| head.strip_suffix("_gguf"))
-        .or_else(|| head.strip_suffix(".gguf"))?;
-    (!stripped.is_empty()).then_some(stripped)
-}
-
-fn strip_quant_suffix(name_norm: &str) -> &str {
-    const SUFFIXES: &[&str] = &[
-        "-q4_k_m", "-q4_k_s", "-q4_0", "-q4_1", "-q5_k_m", "-q5_k_s", "-q5_0", "-q5_1", "-q6_k",
-        "-q8_0", "-iq4_xs", "-iq4_nl", "-iq3_xxs", "-iq3_xs", "-iq3_m", "-iq2_xxs", "-iq2_xs",
-        "-f16", "-f32", "-bf16", "-fp16", "-mlx", "-4bit", "-8bit",
-    ];
-    let mut cur = name_norm;
-    for _ in 0..2 {
-        let Some(next) = SUFFIXES.iter().find_map(|sfx| cur.strip_suffix(sfx)) else {
-            break;
-        };
-        if next.is_empty() {
-            break;
-        }
-        cur = next;
-    }
-    cur
-}
-
-fn starts_with_segment_boundary(haystack: &str, prefix: &str) -> bool {
-    haystack
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with(['-', '_', '.']))
-}
-
-/// 推論モデル名を解決する。
-///
-/// まず `chat_model_rank(m).is_some()` なチャット可能モデルのみに絞り込み（`mmproj` / `embedding` /
-/// `rerank` への誤マッチ防止）、`preferred_override` 指定時は以下の優先順位で照合する:
-/// 1. 完全一致
-/// 2. ASCII 小文字完全一致
-/// 3. 末尾セグメント完全一致（`-gguf` / `_gguf` / `.gguf` 正規化および GGUF 親ディレクトリ名込み）
-/// 4. 境界付き前方一致（`'-'` / `'_'` / `'.'` 直後のみ）および量子化サフィックス除去後の完全一致
-///
-/// 明示指定が `/v1/models` のどのチャットモデルとも一致しない場合は生値を送らず案内エラーを返す。
-pub(crate) fn resolve_chat_model(
+/// 推論モデル名を解決する（単一正本: `vp_bokka::resident::resolve_chat_model_id`、
+/// 未ロード時の案内文を呼び出し元ごとに切り替え可能）。
+pub(crate) fn resolve_chat_model_with_hint(
     available_models: &[String],
     preferred_override: Option<&str>,
+    unloaded_hint: &str,
 ) -> Result<String, String> {
     let chat_models: Vec<&String> = available_models
         .iter()
@@ -730,59 +686,8 @@ pub(crate) fn resolve_chat_model(
 
     let trimmed_override = preferred_override.map(str::trim).filter(|s| !s.is_empty());
     if let Some(ov) = trimmed_override {
-        // 1. 完全一致
-        if let Some(exact) = chat_models.iter().find(|m| m.as_str() == ov) {
-            return Ok((*exact).clone());
-        }
-        // 2. ASCII 小文字完全一致
-        let ov_lower = ov.to_ascii_lowercase();
-        if let Some(ci) = chat_models
-            .iter()
-            .find(|m| m.to_ascii_lowercase() == ov_lower)
-        {
-            return Ok((*ci).clone());
-        }
-        // 3. 末尾セグメント完全一致（-gguf / _gguf / .gguf 正規化 + GGUF 親ディレクトリ候補）
-        let ov_tail = ov_lower.rsplit('/').next().unwrap_or(&ov_lower);
-        let ov_norm = normalize_model_tail(ov_tail);
-        let parent_norm = gguf_parent_candidate(&ov_lower);
-        if !ov_norm.is_empty() {
-            if let Some(tail_match) = chat_models.iter().find(|m| {
-                let ml = m.to_ascii_lowercase();
-                let mt = ml.rsplit('/').next().unwrap_or(&ml);
-                normalize_model_tail(mt) == ov_norm
-            }) {
-                return Ok((*tail_match).clone());
-            }
-            if let Some(parent) = parent_norm
-                && let Some(parent_match) = chat_models.iter().find(|m| {
-                    let ml = m.to_ascii_lowercase();
-                    let mt = ml.rsplit('/').next().unwrap_or(&ml);
-                    normalize_model_tail(mt) == parent
-                })
-            {
-                return Ok((*parent_match).clone());
-            }
-            // 4. 境界付き前方一致（例: "plamo-3-0.8b-fin-instruct" → "...-Q4_K_M"、"qwen3-1" → "qwen3-14b" は拒否）
-            if let Some(prefix_match) = chat_models.iter().find(|m| {
-                let ml = m.to_ascii_lowercase();
-                let mt = ml.rsplit('/').next().unwrap_or(&ml);
-                starts_with_segment_boundary(normalize_model_tail(mt), ov_norm)
-            }) {
-                return Ok((*prefix_match).clone());
-            }
-            // 4b. 逆向き: 量子化サフィックスを剥がしたベース名の完全一致
-            let ov_base = strip_quant_suffix(ov_norm);
-            if ov_base != ov_norm
-                && !ov_base.is_empty()
-                && let Some(base_match) = chat_models.iter().find(|m| {
-                    let ml = m.to_ascii_lowercase();
-                    let mt = ml.rsplit('/').next().unwrap_or(&ml);
-                    normalize_model_tail(mt) == ov_base
-                })
-            {
-                return Ok((*base_match).clone());
-            }
+        if let Some(matched) = vp_bokka::resident::resolve_chat_model_id(available_models, ov) {
+            return Ok(matched);
         }
         let loaded = if chat_models.is_empty() {
             "なし".to_string()
@@ -794,7 +699,7 @@ pub(crate) fn resolve_chat_model(
                 .join(", ")
         };
         return Err(format!(
-            "指定モデル「{ov}」は推論サーバー上にロードされていません（ロード中のチャットモデル: {loaded}）。対象モデルを読み込むか、ヘッダーの「×」で指定を解除してください。"
+            "指定モデル「{ov}」は推論サーバー上にロードされていません（ロード中のチャットモデル: {loaded}）。{unloaded_hint}"
         ));
     }
 
@@ -803,6 +708,18 @@ pub(crate) fn resolve_chat_model(
         "利用可能なチャットモデルが見つかりません。Bokka Base でモデル状態を確認してください。"
             .to_string()
     })
+}
+
+/// Bokka Chat 用の推論モデル解決（ヘッダーの「×」解除案内付き）。
+pub(crate) fn resolve_chat_model(
+    available_models: &[String],
+    preferred_override: Option<&str>,
+) -> Result<String, String> {
+    resolve_chat_model_with_hint(
+        available_models,
+        preferred_override,
+        CHAT_UNLOADED_MODEL_HINT,
+    )
 }
 
 /// `begin_turn` が返したストリーミング実行に必要なスナップショット。

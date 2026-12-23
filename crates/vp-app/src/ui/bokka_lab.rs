@@ -36,7 +36,10 @@ use vp_bokka::resident::{
 };
 
 use super::VpShell;
-use super::bokka_chat::{build_chat_completions_url, format_elapsed_ms, resolve_chat_model};
+use super::bokka_chat::{
+    LAB_UNLOADED_MODEL_HINT, build_chat_completions_url, format_elapsed_ms,
+    resolve_chat_model_with_hint,
+};
 use super::bokka_models::{BokkaBaseTab, model_lab_key};
 use super::world_center::split_models_by_kind;
 
@@ -1318,14 +1321,44 @@ impl LabColumnState {
     pub(crate) fn display_name(&self) -> &str {
         self.resolved_model.as_deref().unwrap_or(&self.model_key)
     }
+
+    /// 表示用の `Total` メトリクス文字列。
+    /// 未開始・解決エラー、または本文・思考とも空で `0ms` のときは `—` を返す。
+    #[must_use]
+    pub(crate) fn format_total_metric(&self) -> String {
+        let unstarted_or_resolve_error = self.status == LabColumnStatus::Error
+            && self.metrics.ttft_ms.is_none()
+            && (self.resolved_model.is_none() || self.metrics.elapsed_ms.is_none());
+        let zero_ms_empty = self.metrics.elapsed_ms == Some(0)
+            && self.content.is_empty()
+            && self.thought.is_empty();
+        if unstarted_or_resolve_error || zero_ms_empty {
+            "—".to_string()
+        } else {
+            self.metrics.format_total()
+        }
+    }
 }
 
-/// Models タブの `lab_selected_models`（`BTreeSet`）から最大 `MAX_LAB_MODELS` 件を切り出す。
+/// Models タブの `lab_selected_models` を Lab 表示順（`Active` 優先 → `chat_model_rank` 順）で
+/// ソートし、最大 `MAX_LAB_MODELS` 件を切り出す。
 #[must_use]
-pub(crate) fn cap_selected_models(selected: &BTreeSet<String>) -> (Vec<String>, usize) {
-    let capped: Vec<String> = selected.iter().take(MAX_LAB_MODELS).cloned().collect();
-    let overflow = selected.len().saturating_sub(capped.len());
-    (capped, overflow)
+pub(crate) fn cap_selected_models(
+    selected: &BTreeSet<String>,
+    active_keys: &BTreeSet<String>,
+) -> (Vec<String>, usize) {
+    let mut ordered: Vec<String> = selected.iter().cloned().collect();
+    ordered.sort_by_key(|k| {
+        (
+            !active_keys.contains(k),
+            chat_model_rank(k).unwrap_or(u8::MAX),
+            k.clone(),
+        )
+    });
+    let total = ordered.len();
+    ordered.truncate(MAX_LAB_MODELS);
+    let overflow = total.saturating_sub(ordered.len());
+    (ordered, overflow)
 }
 
 /// GPUI 非依存のモデル比較ラボ状態機械（ユニットテスト対象）。
@@ -1402,12 +1435,13 @@ impl BokkaLabCore {
         &mut self,
         prompt: &str,
         selected_models: &BTreeSet<String>,
+        active_models: &BTreeSet<String>,
     ) -> Result<LabRunTicket, String> {
         let trimmed_prompt = prompt.trim();
         if trimmed_prompt.is_empty() {
             return Err("比較するプロンプトを入力してください".to_string());
         }
-        let (models, overflow) = cap_selected_models(selected_models);
+        let (models, overflow) = cap_selected_models(selected_models, active_models);
         if models.is_empty() {
             return Err(
                 "比較対象モデルが選択されていません。モデルチップまたは Models タブで選んでください。"
@@ -1914,14 +1948,18 @@ async fn run_single_column(
     let started = Instant::now();
     let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let resolved_model = match resolve_chat_model(&available_models, Some(&model_key)) {
+    let resolved_model = match resolve_chat_model_with_hint(
+        &available_models,
+        Some(&model_key),
+        LAB_UNLOADED_MODEL_HINT,
+    ) {
         Ok(m) => m,
         Err(err) => {
             let _ = tx
                 .send(LabStreamEvent::ColumnFinished {
                     idx,
                     status: LabColumnStatus::Error,
-                    elapsed_ms: elapsed_ms(),
+                    elapsed_ms: 0,
                     error: Some(err),
                 })
                 .await;
@@ -2305,7 +2343,8 @@ impl VpShell {
         }
         let prompt = self.bokka_lab.prompt_input.read(cx).text().to_string();
         let selected = self.bokka_models.core.lab_selected_models.clone();
-        let ticket = match self.bokka_lab.core.begin_run(&prompt, &selected) {
+        let active = self.world_panel.active_chat_model_keys();
+        let ticket = match self.bokka_lab.core.begin_run(&prompt, &selected, &active) {
             Ok(started) => started,
             Err(msg) => {
                 self.bokka_lab.core.banner = Some(LabBanner::error(msg));
@@ -2658,9 +2697,13 @@ fn render_controls_card(
 
     // 比較対象モデルチップ（Models タブの選択状態と双方向同期・最大 4 モデル）
     let (chat_models, _embed_models) = split_models_by_kind(&overview.models);
+    let mut active_model_keys: BTreeSet<String> = BTreeSet::new();
     let mut all_model_keys: Vec<String> = Vec::new();
-    for row in chat_models {
+    for row in &chat_models {
         let key = model_lab_key(row);
+        if row.pill == vp_bokka::overview::ModelPill::Active {
+            active_model_keys.insert(key.clone());
+        }
         if chat_model_rank(&key).is_some() && !all_model_keys.contains(&key) {
             all_model_keys.push(key);
         }
@@ -2670,6 +2713,13 @@ fn render_controls_card(
             all_model_keys.push(key.clone());
         }
     }
+    // Active（ロード中）を先頭、同じ状態内は chat_model_rank 順で安定ソート
+    all_model_keys.sort_by_key(|k| {
+        (
+            !active_model_keys.contains(k),
+            chat_model_rank(k).unwrap_or(u8::MAX),
+        )
+    });
 
     let mut model_chips = div()
         .w_full()
@@ -2690,6 +2740,7 @@ fn render_controls_card(
     } else {
         for (idx, model_key) in all_model_keys.iter().enumerate() {
             let is_selected = selected_set.contains(model_key);
+            let is_loaded = active_model_keys.contains(model_key);
             let toggle_key = model_key.clone();
             let mut chip = div()
                 .id(SharedString::from(format!("bokka-lab-model-chip-{idx}")))
@@ -2729,7 +2780,15 @@ fn render_controls_card(
                         theme.text_tertiary
                     })),
                 )
-                .child(SharedString::from(model_key.clone()));
+                .child(SharedString::from(model_key.clone()))
+                .when(!is_loaded, |d| {
+                    d.child(
+                        div()
+                            .text_size(logical_px(10.0))
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .child("（未ロード）"),
+                    )
+                });
 
             if !running {
                 chip = chip
@@ -3221,7 +3280,7 @@ fn render_comparison_grid(
             ))
             .child(render_metric_item(
                 "Total",
-                col.metrics.format_total(),
+                col.format_total_metric(),
                 theme,
             ));
 
@@ -3363,12 +3422,14 @@ fn render_comparison_grid(
                     .border_color(to_rgba(theme.surface_border_subtle))
                     .bg(to_rgba(theme.surface_bg_subtle))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(logical_px(6.0))
                     .child(
-                        CreoIcon::new(CreoIconName::Warning)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(accent)),
+                        div().flex_shrink_0().mt(logical_px(2.0)).child(
+                            CreoIcon::new(CreoIconName::Warning)
+                                .size(CreoIconSize::Xs)
+                                .color(to_hsla(accent)),
+                        ),
                     )
                     .child(
                         div()
@@ -3624,20 +3685,92 @@ mod tests {
     }
 
     #[test]
+    fn lab_total_metric_shows_dash_for_unstarted_and_zero_ms_empty_errors() {
+        let mut unstarted = LabColumnState::new("m1".into());
+        unstarted.status = LabColumnStatus::Error;
+        assert_eq!(unstarted.format_total_metric(), "—");
+
+        let mut zero_ms_empty = LabColumnState::new("m2".into());
+        zero_ms_empty.status = LabColumnStatus::Error;
+        zero_ms_empty.metrics.elapsed_ms = Some(0);
+        assert_eq!(zero_ms_empty.format_total_metric(), "—");
+
+        let mut zero_ms_with_output = LabColumnState::new("m3".into());
+        zero_ms_with_output.status = LabColumnStatus::Done;
+        zero_ms_with_output.metrics.elapsed_ms = Some(0);
+        zero_ms_with_output.content = "ok".into();
+        assert_eq!(zero_ms_with_output.format_total_metric(), "0ms");
+
+        let mut timed_err = LabColumnState::new("m4".into());
+        timed_err.status = LabColumnStatus::Error;
+        timed_err.resolved_model = Some("m4".into());
+        timed_err.metrics.elapsed_ms = Some(420);
+        assert_eq!(timed_err.format_total_metric(), "420ms");
+
+        // 1ms 以上かかったモデル解決エラー（resolved_model == None / ttft_ms == None）も Total — にする
+        let mut resolve_err = LabColumnState::new("m5".into());
+        resolve_err.status = LabColumnStatus::Error;
+        resolve_err.metrics.elapsed_ms = Some(15);
+        assert_eq!(resolve_err.format_total_metric(), "—");
+    }
+
+    #[test]
+    fn lab_unloaded_model_error_uses_lab_specific_guidance() {
+        let available = vec!["qwen3.8-27b-mlx".to_string()];
+        let err = resolve_chat_model_with_hint(
+            &available,
+            Some("pfnet/plamo-3-0.8b-fin-instruct"),
+            LAB_UNLOADED_MODEL_HINT,
+        )
+        .expect_err("unloaded model must error");
+        assert!(err.contains("LM Studio"));
+        assert!(err.contains("上の比較対象チップから外してください"));
+        assert!(!err.contains("ヘッダーの「×」"));
+    }
+
+    #[test]
     fn core_state_transitions_generation_guard_stop_and_stale_recovery() {
         let mut core = BokkaLabCore::default();
         assert_eq!(core.exec_mode, LabExecMode::Sequential);
 
         // 空プロンプト / モデル未選択は拒否
-        assert!(core.begin_run("   ", &model_set(&["a"])).is_err());
-        assert!(core.begin_run("hi", &BTreeSet::new()).is_err());
+        let empty_active = BTreeSet::new();
+        assert!(
+            core.begin_run("   ", &model_set(&["a"]), &empty_active)
+                .is_err()
+        );
+        assert!(
+            core.begin_run("hi", &BTreeSet::new(), &empty_active)
+                .is_err()
+        );
 
-        // 5 モデル指定時は先頭 4 件にキャップされ info バナーが出る
-        let five = model_set(&["m1", "m2", "m3", "m4", "m5"]);
-        let t1 = core.begin_run("比較お題", &five).unwrap();
+        // 5 モデル指定時は Active 優先 + chat_model_rank 順で先頭 4 件にキャップされ info バナーが出る
+        let five = model_set(&[
+            "aaa-unloaded",
+            "openai/gpt-oss-20b",
+            "qwen3.8-27b-mlx",
+            "way-sft-plamo-3-8b-chat",
+            "plamo-2-translate",
+        ]);
+        let active = model_set(&[
+            "openai/gpt-oss-20b",
+            "qwen3.8-27b-mlx",
+            "way-sft-plamo-3-8b-chat",
+            "plamo-2-translate",
+        ]);
+        let t1 = core.begin_run("比較お題", &five, &active).unwrap();
         let gen1 = t1.generation;
         let cancel1 = t1.cancel;
         assert_eq!(t1.models.len(), MAX_LAB_MODELS);
+        assert_eq!(
+            t1.models,
+            vec![
+                "way-sft-plamo-3-8b-chat",
+                "qwen3.8-27b-mlx",
+                "openai/gpt-oss-20b",
+                "plamo-2-translate",
+            ]
+        );
         assert_eq!(t1.mode, LabExecMode::Sequential);
         assert!(core.banner.is_some());
         assert!(core.running);
@@ -3672,7 +3805,7 @@ mod tests {
         // 並列モード切替 + 停止でキャンセルフラグが立ち Running が Stopped になる
         core.exec_mode = LabExecMode::Parallel;
         let t2 = core
-            .begin_run("並列お題", &model_set(&["m1", "m2"]))
+            .begin_run("並列お題", &model_set(&["m1", "m2"]), &empty_active)
             .unwrap();
         let gen2 = t2.generation;
         let cancel2 = t2.cancel;
@@ -3698,7 +3831,7 @@ mod tests {
     fn core_enforces_max_response_bytes_and_handles_empty_done() {
         let mut core = BokkaLabCore::default();
         let generation = core
-            .begin_run("limit test", &model_set(&["m1"]))
+            .begin_run("limit test", &model_set(&["m1"]), &BTreeSet::new())
             .unwrap()
             .generation;
         assert!(core.mark_column_started(generation, 0));
@@ -3714,7 +3847,7 @@ mod tests {
         );
 
         let gen2 = core
-            .begin_run("empty test", &model_set(&["m1"]))
+            .begin_run("empty test", &model_set(&["m1"]), &BTreeSet::new())
             .unwrap()
             .generation;
         assert!(core.mark_column_started(gen2, 0));

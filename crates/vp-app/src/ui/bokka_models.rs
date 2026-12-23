@@ -19,10 +19,13 @@ use creo_ui_gpui::{
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder,
 };
 use vp_bokka::overview::{BokkaOverview, ModelPill, ModelRow};
 use vp_bokka::resident::is_embedding_model_id;
-use vp_bokka::{CheckEntry, CheckReport, CheckStatus, DEFAULT_PINS, PullProgress, format_bytes};
+use vp_bokka::{
+    CheckEntry, CheckReport, CheckStatus, PullProgress, RECOMMENDED_JP_CATALOG, format_bytes,
+};
 
 use super::VpShell;
 use super::world_center::WorldSelection;
@@ -357,10 +360,24 @@ pub(crate) fn validate_repo_id(raw: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// おすすめカタログチップ一覧（`vp-bokka` の既定 4 モデル）。
+/// おすすめカタログチップ一覧（`vp-bokka` の日本語圏 PLaMo-3 GGUF / Embedding 候補）。
 #[must_use]
 pub(crate) const fn recommended_catalog_ids() -> &'static [&'static str] {
-    DEFAULT_PINS
+    RECOMMENDED_JP_CATALOG
+}
+
+/// `pin` / `shelter` に置かれているが推論サーバー上に未ロードの行（safetensors 等・保存のみ）。
+#[must_use]
+pub(crate) fn is_stored_only_row(row: &ModelRow) -> bool {
+    matches!(row.source.as_str(), "pin" | "shelter")
+        && matches!(row.pill, ModelPill::Synced | ModelPill::Unmanaged)
+}
+
+/// `Chat で試す` を無効化すべきか（未ロードまたはチャット非対応モデルは即実行不可）。
+#[must_use]
+pub(crate) fn is_try_chat_disabled(row: &ModelRow) -> bool {
+    row.pill != ModelPill::Active
+        || vp_bokka::resident::chat_model_rank(&model_lab_key(row)).is_none()
 }
 
 /// モデル行が Embedding 系かどうか（`vp-bokka` の判定を共用）。
@@ -466,6 +483,7 @@ pub(crate) struct BokkaModelsCore {
     pub(crate) active_tab: BokkaBaseTab,
     pub(crate) lab_selected_models: BTreeSet<String>,
     lab_defaults_initialized: bool,
+    pub(crate) lab_selection_user_touched: bool,
     pub(crate) confirm_rm_target: Option<String>,
     pub(crate) check_results: HashMap<String, CheckEntry>,
     pub(crate) check_in_flight: bool,
@@ -484,22 +502,52 @@ impl BokkaModelsCore {
         }
     }
 
-    /// 初回のみ利用可能なチャットモデル上位 2 件を Lab 比較の既定選択にする。
+    /// `Active`（`/v1/models` 上で即実行可能）なチャットモデルを優先して Lab 比較の既定選択にする。
+    /// ユーザーがまだ手動トグルしていない間に `Active` モデルが見つかったときは、非 `Active` を除外しつつ
+    /// 重複なく `DEFAULT_LAB_SELECTION_LIMIT`（2 件）に達するまで `Active` 先頭から補充・更新する。
     /// `mmproj` や embedding / rerank 系は安全側で除外する。
-    pub(crate) fn seed_lab_defaults_if_needed(&mut self, chat_model_keys: &[String]) {
-        if self.lab_defaults_initialized || chat_model_keys.is_empty() {
+    pub(crate) fn seed_lab_defaults_if_needed(
+        &mut self,
+        active_chat_keys: &[String],
+        fallback_chat_keys: &[String],
+    ) {
+        let dedup_valid = |keys: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for key in keys {
+                if vp_bokka::resident::chat_model_rank(key).is_some() && !out.contains(key) {
+                    out.push(key.clone());
+                }
+            }
+            out
+        };
+        let valid_active = dedup_valid(active_chat_keys);
+        let valid_fallback = dedup_valid(fallback_chat_keys);
+
+        if !self.lab_defaults_initialized {
+            let source = if !valid_active.is_empty() {
+                &valid_active
+            } else {
+                &valid_fallback
+            };
+            if source.is_empty() {
+                return;
+            }
+            self.lab_defaults_initialized = true;
+            for key in source.iter().take(DEFAULT_LAB_SELECTION_LIMIT) {
+                self.lab_selected_models.insert(key.clone());
+            }
             return;
         }
-        let valid: Vec<&String> = chat_model_keys
-            .iter()
-            .filter(|key| vp_bokka::resident::chat_model_rank(key).is_some())
-            .collect();
-        if valid.is_empty() {
-            return;
-        }
-        self.lab_defaults_initialized = true;
-        for key in valid.into_iter().take(DEFAULT_LAB_SELECTION_LIMIT) {
-            self.lab_selected_models.insert(key.clone());
+
+        if !self.lab_selection_user_touched && !valid_active.is_empty() {
+            let target: BTreeSet<String> = valid_active
+                .iter()
+                .take(DEFAULT_LAB_SELECTION_LIMIT)
+                .cloned()
+                .collect();
+            if self.lab_selected_models != target {
+                self.lab_selected_models = target;
+            }
         }
     }
 
@@ -511,6 +559,7 @@ impl BokkaModelsCore {
     /// 比較対象モデルをトグルし、トグル後の選択状態を返す。
     pub(crate) fn toggle_lab_model(&mut self, model_key: &str) -> bool {
         self.lab_defaults_initialized = true;
+        self.lab_selection_user_touched = true;
         if self.lab_selected_models.remove(model_key) {
             false
         } else {
@@ -787,6 +836,16 @@ impl VpShell {
     }
 
     pub(crate) fn toggle_bokka_lab_model(&mut self, model_key: &str, cx: &mut Context<Self>) {
+        if !self.bokka_models.core.is_lab_selected(model_key)
+            && self.bokka_models.core.lab_selected_models.len() >= super::bokka_lab::MAX_LAB_MODELS
+        {
+            self.bokka_models.core.banner = Some(BokkaModelsBanner::info(format!(
+                "比較対象は最大 {} モデルまで選択できます（既存のモデルを解除してから追加してください）",
+                super::bokka_lab::MAX_LAB_MODELS
+            )));
+            cx.notify();
+            return;
+        }
         let _ = self.bokka_models.core.toggle_lab_model(model_key);
         cx.notify();
     }
@@ -1752,7 +1811,13 @@ pub(crate) fn render_bokka_models_tab(
                         })),
                 ),
         )
-        .child(catalog_chips);
+        .child(catalog_chips)
+        .child(
+            div()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child("*-GGUF は複数ファイルを含むため、LM Studio 等で Q4_K_M 等を 1 本入れると軽量です"),
+        );
     sections.push(form_card.into_any_element());
 
     // モデル一覧（チャット / Embedding — 単一正本: world_center::split_models_by_kind）
@@ -1984,7 +2049,7 @@ fn render_interactive_model_row(
         );
 
         let try_model_id = lab_key.clone();
-        let try_disabled = row.pill == ModelPill::NotInstalled;
+        let try_disabled = is_try_chat_disabled(row);
         actions = actions.child(
             CreoButton::new(SharedString::from(format!("{id}-try-chat")), "Chat で試す")
                 .variant(CreoButtonVariant::Secondary)
@@ -2123,7 +2188,14 @@ fn render_interactive_model_row(
                             CreoPill::new(badge_label)
                                 .variant(badge_variant)
                                 .size(CreoPillSize::S),
-                        ),
+                        )
+                        .when(is_stored_only_row(row), |d| {
+                            d.child(
+                                CreoPill::new("保存のみ")
+                                    .variant(CreoPillVariant::Neutral)
+                                    .size(CreoPillSize::S),
+                            )
+                        }),
                 )
                 .child(meta_line),
         )
@@ -2194,7 +2266,7 @@ mod tests {
             "pfnet/Qwen3-1.7B-pfn-qfin".to_string(),
             "pfnet/plamo-3-translate-2b".to_string(),
         ];
-        core.seed_lab_defaults_if_needed(&candidates);
+        core.seed_lab_defaults_if_needed(&[], &candidates);
         assert_eq!(core.lab_selected_models.len(), 2);
         assert!(core.is_lab_selected("pfnet/plamo-3-0.8b-fin-instruct"));
         assert!(core.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));
@@ -2203,9 +2275,120 @@ mod tests {
         // 解除後に再シードしてもユーザー操作を上書きしない
         assert!(!core.toggle_lab_model("pfnet/Qwen3-1.7B-pfn-qfin"));
         assert!(core.toggle_lab_model("pfnet/plamo-3-translate-2b"));
-        core.seed_lab_defaults_if_needed(&candidates);
+        core.seed_lab_defaults_if_needed(&[], &candidates);
         assert!(!core.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));
         assert!(core.is_lab_selected("pfnet/plamo-3-translate-2b"));
+    }
+
+    #[test]
+    fn lab_selection_prefers_active_and_auto_replaces_only_before_user_touch() {
+        let mut core = BokkaModelsCore::default();
+        let unloaded = vec![
+            "pfnet/plamo-3-0.8b-fin-instruct".to_string(),
+            "pfnet/Qwen3-1.7B-pfn-qfin".to_string(),
+        ];
+        let active = vec![
+            "qwen3.8-27b-mlx".to_string(),
+            "google/gemma-4-e4b".to_string(),
+            "openai/gpt-oss-20b".to_string(),
+        ];
+        // 初回は未ロードのみだったため fallback でシード
+        core.seed_lab_defaults_if_needed(&[], &unloaded);
+        assert!(core.is_lab_selected("pfnet/plamo-3-0.8b-fin-instruct"));
+        assert!(core.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));
+
+        // ユーザー未操作の間に Active が見つかれば自動差し替え
+        core.seed_lab_defaults_if_needed(&active, &unloaded);
+        assert_eq!(core.lab_selected_models.len(), 2);
+        assert!(core.is_lab_selected("qwen3.8-27b-mlx"));
+        assert!(core.is_lab_selected("google/gemma-4-e4b"));
+        assert!(!core.is_lab_selected("pfnet/plamo-3-0.8b-fin-instruct"));
+
+        // ユーザーが手動で未ロードモデルを操作した後は Active があっても上書きしない
+        let mut core2 = BokkaModelsCore::default();
+        core2.seed_lab_defaults_if_needed(&[], &unloaded);
+        assert!(!core2.toggle_lab_model("pfnet/plamo-3-0.8b-fin-instruct"));
+        assert!(core2.lab_selection_user_touched);
+        core2.seed_lab_defaults_if_needed(&active, &unloaded);
+        assert!(core2.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));
+        assert!(!core2.is_lab_selected("qwen3.8-27b-mlx"));
+
+        // Active 1 件 → 6 件増加・重複キー・片方アンロードに追従する
+        let mut core3 = BokkaModelsCore::default();
+        core3.seed_lab_defaults_if_needed(&["qwen3.8-27b-mlx".to_string()], &unloaded);
+        assert_eq!(core3.lab_selected_models.len(), 1);
+        assert!(core3.is_lab_selected("qwen3.8-27b-mlx"));
+        core3.seed_lab_defaults_if_needed(
+            &[
+                "qwen3.8-27b-mlx".to_string(),
+                "qwen3.8-27b-mlx".to_string(),
+                "google/gemma-4-e4b".to_string(),
+                "openai/gpt-oss-20b".to_string(),
+                "qwen/qwen2.5-coder-14b".to_string(),
+                "llama-3.2-3b".to_string(),
+            ],
+            &unloaded,
+        );
+        assert_eq!(core3.lab_selected_models.len(), 2);
+        assert!(core3.is_lab_selected("qwen3.8-27b-mlx"));
+        assert!(core3.is_lab_selected("google/gemma-4-e4b"));
+        // 片方アンロードされたら残った Active + 次の Active へ自動更新
+        core3.seed_lab_defaults_if_needed(
+            &[
+                "qwen3.8-27b-mlx".to_string(),
+                "openai/gpt-oss-20b".to_string(),
+            ],
+            &unloaded,
+        );
+        assert_eq!(core3.lab_selected_models.len(), 2);
+        assert!(core3.is_lab_selected("qwen3.8-27b-mlx"));
+        assert!(core3.is_lab_selected("openai/gpt-oss-20b"));
+        assert!(!core3.is_lab_selected("google/gemma-4-e4b"));
+    }
+
+    #[test]
+    fn stored_only_and_try_chat_disabled_distinguish_loaded_rows() {
+        let pin_synced = row(
+            "pfnet/plamo-3-0.8b-fin-instruct",
+            Some("pfnet/plamo-3-0.8b-fin-instruct"),
+            ModelPill::Synced,
+            "pin",
+        );
+        assert!(is_stored_only_row(&pin_synced));
+        assert!(is_try_chat_disabled(&pin_synced));
+
+        let shelter_unmanaged = row("local-sf", None, ModelPill::Unmanaged, "shelter");
+        assert!(is_stored_only_row(&shelter_unmanaged));
+        assert!(is_try_chat_disabled(&shelter_unmanaged));
+
+        let gguf_unloaded = row("local/qwen3-4b.gguf", None, ModelPill::Unmanaged, "gguf");
+        assert!(!is_stored_only_row(&gguf_unloaded));
+        assert!(is_try_chat_disabled(&gguf_unloaded));
+
+        let mmproj_active = row("mmproj-qwen3-4b.gguf", None, ModelPill::Active, "server");
+        assert!(is_try_chat_disabled(&mmproj_active));
+
+        let pin_active = row(
+            "pfnet/plamo-3-0.8b-fin-instruct",
+            Some("pfnet/plamo-3-0.8b-fin-instruct"),
+            ModelPill::Active,
+            "pin",
+        );
+        assert!(!is_stored_only_row(&pin_active));
+        assert!(!is_try_chat_disabled(&pin_active));
+
+        let server_active = row("qwen3.8-27b-mlx", None, ModelPill::Active, "server");
+        assert!(!is_stored_only_row(&server_active));
+        assert!(!is_try_chat_disabled(&server_active));
+
+        let pin_not_installed = row(
+            "pfnet/plamo-3-0.8b-fin-instruct",
+            Some("pfnet/plamo-3-0.8b-fin-instruct"),
+            ModelPill::NotInstalled,
+            "pin",
+        );
+        assert!(!is_stored_only_row(&pin_not_installed));
+        assert!(is_try_chat_disabled(&pin_not_installed));
     }
 
     #[test]
@@ -2400,7 +2583,7 @@ mod tests {
             "pfnet/Qwen3-1.7B-pfn-qfin".to_string(),
             "pfnet/plamo-3-translate-2b".to_string(),
         ];
-        core.seed_lab_defaults_if_needed(&mixed);
+        core.seed_lab_defaults_if_needed(&[], &mixed);
         assert_eq!(core.lab_selected_models.len(), 2);
         assert!(core.is_lab_selected("pfnet/plamo-3-0.8b-fin-instruct"));
         assert!(core.is_lab_selected("pfnet/Qwen3-1.7B-pfn-qfin"));

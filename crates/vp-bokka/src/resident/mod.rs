@@ -149,6 +149,130 @@ pub fn select_embed_model(models: &[String]) -> Option<String> {
         .map(|id| (*id).clone())
 }
 
+fn strip_gguf_suffix(name_lower: &str) -> &str {
+    name_lower
+        .strip_suffix(".gguf")
+        .or_else(|| name_lower.strip_suffix("-gguf"))
+        .or_else(|| name_lower.strip_suffix("_gguf"))
+        .unwrap_or(name_lower)
+}
+
+fn gguf_parent_candidate(id_lower: &str) -> Option<&str> {
+    let (head, _tail) = id_lower.rsplit_once('/')?;
+    let parent = head.rsplit('/').next().unwrap_or(head);
+    let stripped = parent
+        .strip_suffix("-gguf")
+        .or_else(|| parent.strip_suffix("_gguf"))
+        .or_else(|| parent.strip_suffix(".gguf"))?;
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+fn strip_quant_suffix(name_norm: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "q4_k_m", "q4_k_s", "q4_0", "q4_1", "q5_k_m", "q5_k_s", "q5_0", "q5_1", "q6_k", "q8_0",
+        "iq4_xs", "iq4_nl", "iq3_xxs", "iq3_xs", "iq3_m", "iq2_xxs", "iq2_xs", "f16", "f32",
+        "bf16", "fp16", "mlx", "4bit", "8bit",
+    ];
+    let mut cur = name_norm;
+    for _ in 0..2 {
+        let mut stripped = None;
+        for sfx in SUFFIXES {
+            if let Some(rest) = cur.strip_suffix(sfx)
+                && let Some(base) = rest.strip_suffix(['-', '.', '_'])
+                && !base.is_empty()
+            {
+                stripped = Some(base);
+                break;
+            }
+        }
+        let Some(next) = stripped else {
+            break;
+        };
+        cur = next;
+    }
+    cur
+}
+
+/// サーバー上のモデル ID とローカル/UI 側のヒントの安全な照合ランクを返す（単一正本）。
+/// 小さいほど一致度が高い:
+/// - `0`: 完全一致
+/// - `1`: ASCII 小文字完全一致
+/// - `2`: 末尾セグメント正規化（`.gguf` / `-gguf` / `_gguf` 除去）または GGUF 親ディレクトリ正規化名の完全一致
+/// - `3`: 区切り文字付き量子化/フォーマットサフィックス（最大 2 段・非空ガード）除去後の正規化名完全一致
+///
+/// 境界なし部分一致・非 GGUF 親ディレクトリ照合は行わず、`embedding` / `rerank` / `mmproj` の
+/// クロス誤マッチおよび空正規化名（例: `foo/.gguf`）を拒否する。
+#[must_use]
+pub fn match_server_model_rank(server_id: &str, hint: &str) -> Option<u8> {
+    let server = server_id.trim();
+    let hint = hint.trim();
+    if server.is_empty() || hint.is_empty() {
+        return None;
+    }
+    let server_lower = server.to_ascii_lowercase();
+    let hint_lower = hint.to_ascii_lowercase();
+
+    // embedding / rerank / mmproj のクロス誤マッチを禁止
+    if is_embedding_model_id(&server_lower) != is_embedding_model_id(&hint_lower)
+        || server_lower.contains("rerank") != hint_lower.contains("rerank")
+        || server_lower.contains("mmproj") != hint_lower.contains("mmproj")
+    {
+        return None;
+    }
+
+    // 1. 完全一致
+    if server == hint {
+        return Some(0);
+    }
+    // 2. ASCII 小文字完全一致
+    if server_lower == hint_lower {
+        return Some(1);
+    }
+
+    let server_tail_norm = strip_gguf_suffix(server_lower.rsplit('/').next().unwrap_or(""));
+    let hint_tail_norm = strip_gguf_suffix(hint_lower.rsplit('/').next().unwrap_or(""));
+    if server_tail_norm.is_empty() || hint_tail_norm.is_empty() {
+        return None;
+    }
+
+    let server_parent = gguf_parent_candidate(&server_lower);
+    let hint_parent = gguf_parent_candidate(&hint_lower);
+
+    // 3. 末尾セグメント正規化完全一致、または GGUF 親ディレクトリ正規化名の完全一致
+    if server_tail_norm == hint_tail_norm
+        || hint_parent == Some(server_tail_norm)
+        || server_parent == Some(hint_tail_norm)
+    {
+        return Some(2);
+    }
+
+    // 4. 量子化/フォーマットサフィックス除去後の完全一致（区切り必須・非空ガード）
+    let server_base = strip_quant_suffix(server_tail_norm);
+    let hint_base = strip_quant_suffix(hint_tail_norm);
+    if !server_base.is_empty()
+        && !hint_base.is_empty()
+        && (server_base == hint_base
+            || hint_parent.map(strip_quant_suffix) == Some(server_base)
+            || server_parent.map(strip_quant_suffix) == Some(hint_base))
+    {
+        return Some(3);
+    }
+
+    None
+}
+
+/// `/v1/models` の候補からヒントに最もよく一致するチャット可能モデル ID を解決する（単一正本）。
+/// `embedding` / `rerank` / `mmproj` は対象外。
+#[must_use]
+pub fn resolve_chat_model_id(available: &[String], hint: &str) -> Option<String> {
+    available
+        .iter()
+        .filter(|id| chat_model_rank(id).is_some())
+        .filter_map(|id| match_server_model_rank(id, hint).map(|rank| (rank, id)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, id)| id.clone())
+}
+
 // ── gguf の探索 ─────────────────────────────────────────────────────────────────────────────
 
 /// `llama-server` で直に起こせる `.gguf` の候補。
@@ -550,6 +674,8 @@ pub struct ResidentStatus {
     pub chat_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -583,6 +709,7 @@ impl ResidentStatus {
             endpoint: None,
             chat_model: None,
             embed_model: None,
+            available_models: Vec::new(),
             model_path: None,
             pid: None,
             latency_ms: None,
@@ -1256,6 +1383,132 @@ mod tests {
         let lines = diagnose(Some(&ready), RoleStates::default(), Some(&probe), false);
         assert!(lines.iter().any(|l| l.contains("vp bokka sync")));
         assert!(diagnose(None, RoleStates::default(), None, true)[0].contains("vp bokka serve"));
+    }
+
+    #[test]
+    fn resident_status_available_models_serde_backward_compatible() {
+        let mut st = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        st.available_models = s(&["way-sft-plamo-3-8b-chat", "qwen3.8-27b-mlx"]);
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(json.contains("\"available_models\""));
+        let decoded: ResidentStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.available_models, st.available_models);
+
+        // 空のときは省略され、旧形式 JSON（フィールド無し）からも復元できる
+        let mut empty = ResidentStatus::new(ResidentState::Ready, "external", "ok");
+        empty.available_models.clear();
+        let empty_json = serde_json::to_string(&empty).unwrap();
+        assert!(!empty_json.contains("available_models"));
+        let decoded_legacy: ResidentStatus = serde_json::from_str(&empty_json).unwrap();
+        assert!(decoded_legacy.available_models.is_empty());
+    }
+
+    #[test]
+    fn match_server_model_rank_handles_safe_forms_and_rejects_false_matches() {
+        // 0: 完全一致 / 1: 小文字完全一致
+        assert_eq!(
+            match_server_model_rank("Qwen3-1.7B-pfn-qfin", "Qwen3-1.7B-pfn-qfin"),
+            Some(0)
+        );
+        assert_eq!(
+            match_server_model_rank("Qwen3-1.7B-pfn-qfin", "qwen3-1.7b-pfn-qfin"),
+            Some(1)
+        );
+        // 2: 末尾セグメント正規化 / GGUF 親ディレクトリ正規化
+        assert_eq!(
+            match_server_model_rank("Qwen3-1.7B-pfn-qfin", "pfnet/Qwen3-1.7B-pfn-qfin-gguf"),
+            Some(2)
+        );
+        assert_eq!(
+            match_server_model_rank(
+                "way-sft-plamo-3-8b-chat",
+                "Unigohan/Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M.gguf"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            match_server_model_rank(
+                "Way-plamo3-Q4_K_M",
+                "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M"
+            ),
+            Some(2)
+        );
+        // 3: 量子化/フォーマットサフィックス除去（'-' / '.' / '_' 区切り）
+        assert_eq!(
+            match_server_model_rank("Qwen3-1.7B-pfn-qfin-Q4_K_M", "pfnet/Qwen3-1.7B-pfn-qfin"),
+            Some(3)
+        );
+        assert_eq!(
+            match_server_model_rank(
+                "lmstudio-community/qwen2.5-7b-instruct",
+                "Qwen2.5-7B-Instruct.Q4_K_M"
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            match_server_model_rank(
+                "lmstudio-community/qwen2.5-7b-instruct",
+                "Qwen2.5-7B-Instruct_Q4_K_M"
+            ),
+            Some(3)
+        );
+
+        // 誤マッチ拒否ケース
+        assert_eq!(
+            match_server_model_rank("qwen/qwen3-4b-thinking-2507", "Qwen/Qwen3-4B"),
+            None
+        );
+        assert_eq!(match_server_model_rank("qwen3-14b", "org/qwen3-1"), None);
+        assert_eq!(
+            match_server_model_rank("plamo-3", "pfnet/plamo-3-0.8b-fin-instruct"),
+            None
+        );
+        assert_eq!(
+            match_server_model_rank("way-sft-plamo-3-8b-chat", "pfnet/plamo-3-8b-chat"),
+            None
+        );
+        assert_eq!(
+            match_server_model_rank("qwen3-8b-q4_k_m", "models/Q4_K_M.gguf"),
+            None
+        );
+        assert_eq!(match_server_model_rank("foo", "foo/.gguf"), None);
+        assert_eq!(match_server_model_rank("foo", "org/my-foo-model"), None);
+        assert_eq!(
+            match_server_model_rank("text-embedding-plamo-3-0.8b", "plamo-3-0.8b"),
+            None
+        );
+        assert_eq!(
+            match_server_model_rank("bge-reranker-base", "bge-base"),
+            None
+        );
+        assert_eq!(
+            match_server_model_rank(
+                "mmproj-plamo-3-8b-chat",
+                "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M"
+            ),
+            None
+        );
+        // 空 GGUF 親（"-gguf/x"）も親照合に使わない
+        assert_eq!(match_server_model_rank("other", "-gguf/x"), None);
+
+        // resolve_chat_model_id は完全一致を quant 一致より優先し、embedding / mmproj / rerank を除外
+        let avail = s(&[
+            "pfnet/plamo-embedding-1b",
+            "mmproj-qwen3-4b.gguf",
+            "bge-reranker-base",
+            "Qwen3-4B-Q4_K_M",
+            "Qwen3-4B",
+        ]);
+        assert_eq!(
+            resolve_chat_model_id(&avail, "Qwen3-4B").as_deref(),
+            Some("Qwen3-4B")
+        );
+        assert_eq!(resolve_chat_model_id(&avail, "mmproj-qwen3-4b"), None);
+        assert_eq!(
+            resolve_chat_model_id(&avail, "pfnet/plamo-embedding-1b"),
+            None
+        );
+        assert_eq!(resolve_chat_model_id(&avail, "bge-reranker-base"), None);
     }
 
     #[test]
