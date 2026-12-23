@@ -636,8 +636,105 @@ pub(crate) fn load_store_from(path: &Path) -> BokkaChatStoreFile {
     file
 }
 
-/// `sessions.json` を symlink 拒否 + atomic write で保存する。
+/// `sessions.json` を symlink 拒否 + サイズ上限トリミング + atomic write で保存する。
 pub(crate) fn save_store_to(path: &Path, file: &BokkaChatStoreFile) -> Result<(), String> {
+    save_store_to_with_limit(path, file, MAX_SESSIONS_FILE_BYTES)
+}
+
+fn fit_store_within_limit(file: &BokkaChatStoreFile, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+    if bytes.len() as u64 <= max_bytes {
+        return Ok(bytes);
+    }
+
+    let mut trimmed = file.clone();
+    let active_id = trimmed.active_session_id.clone();
+
+    // 1. 古い非アクティブセッションの recall_items を削る
+    let mut non_active_indices: Vec<usize> = trimmed
+        .sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| active_id.as_deref() != Some(s.id.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    non_active_indices.sort_by_key(|&i| trimmed.sessions[i].updated_at_ms);
+
+    for idx in non_active_indices {
+        let mut changed = false;
+        for msg in &mut trimmed.sessions[idx].messages {
+            if !msg.recall_items.is_empty() {
+                msg.recall_items.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            let bytes =
+                serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+            if bytes.len() as u64 <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // 2. アクティブセッション内の古いメッセージの recall_items を削る
+    if let Some(active_idx) = active_id
+        .as_deref()
+        .and_then(|id| trimmed.sessions.iter().position(|s| s.id == id))
+    {
+        let mut changed = false;
+        for msg in &mut trimmed.sessions[active_idx].messages {
+            if !msg.recall_items.is_empty() {
+                msg.recall_items.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            let bytes =
+                serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+            if bytes.len() as u64 <= max_bytes {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // 3. 古い非アクティブセッションから順に削る
+    loop {
+        let oldest_non_active = trimmed
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| active_id.as_deref() != Some(s.id.as_str()))
+            .min_by_key(|(_, s)| s.updated_at_ms)
+            .map(|(i, _)| i);
+        let Some(idx) = oldest_non_active else {
+            break;
+        };
+        trimmed.sessions.remove(idx);
+        let bytes =
+            serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+        if bytes.len() as u64 <= max_bytes {
+            return Ok(bytes);
+        }
+    }
+
+    let final_bytes =
+        serde_json::to_vec_pretty(&trimmed).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+    if final_bytes.len() as u64 <= max_bytes {
+        Ok(final_bytes)
+    } else {
+        Err(format!(
+            "bokka-chat sessions.json が上限サイズ（{max_bytes} bytes）を超過しているため保存を中止しました（{} bytes）",
+            final_bytes.len()
+        ))
+    }
+}
+
+fn save_store_to_with_limit(
+    path: &Path,
+    file: &BokkaChatStoreFile,
+    max_bytes: u64,
+) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && let Ok(meta) = std::fs::symlink_metadata(parent)
         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -655,7 +752,7 @@ pub(crate) fn save_store_to(path: &Path, file: &BokkaChatStoreFile) -> Result<()
             path.display()
         ));
     }
-    let bytes = serde_json::to_vec_pretty(file).map_err(|e| format!("JSON 生成失敗: {e}"))?;
+    let bytes = fit_store_within_limit(file, max_bytes)?;
     vp_bokka::store::atomic_write_bytes(path, &bytes).map_err(|e| e.to_string())
 }
 
@@ -1390,7 +1487,7 @@ pub(crate) struct BokkaChatState {
     pub(crate) scroll: ScrollHandle,
     pub(crate) preferred_model_override: Option<String>,
     pub(crate) recall_enabled: bool,
-    pub(crate) expanded_recall_msgs: BTreeSet<String>,
+    pub(crate) expanded_recall_msgs: BTreeSet<(String, String)>,
     persist_path: PathBuf,
     persist_rev: u64,
     persist_lock: Arc<Mutex<u64>>,
@@ -1559,17 +1656,9 @@ impl VpShell {
     }
 
     pub(crate) fn delete_bokka_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(session) = self
-            .bokka_chat
-            .store
-            .sessions()
-            .iter()
-            .find(|s| s.id == session_id)
-        {
-            for msg in &session.messages {
-                self.bokka_chat.expanded_recall_msgs.remove(&msg.id);
-            }
-        }
+        self.bokka_chat
+            .expanded_recall_msgs
+            .retain(|(sid, _)| sid != session_id);
         let (deleted, cancelled_stream) = self.bokka_chat.store.delete_session(session_id);
         if deleted {
             if cancelled_stream {
@@ -1594,14 +1683,20 @@ impl VpShell {
     }
 
     pub(crate) fn send_bokka_chat_message(&mut self, prompt: String, cx: &mut Context<Self>) {
+        if prompt.trim().is_empty() {
+            return;
+        }
         if self.bokka_chat.is_generating() {
             return;
         }
         let preferred_model = self.bokka_chat.preferred_model_override.clone();
         let recall = if self.bokka_chat.recall_enabled {
             let overview = ensure_bokka_overview_fresh(self, cx);
-            let snap = capture_recall_snapshot(self, &overview);
-            (!snap.items.is_empty()).then_some(snap)
+            Some(capture_recall_snapshot(
+                self,
+                &overview,
+                preferred_model.as_deref(),
+            ))
         } else {
             None
         };
@@ -2003,8 +2098,9 @@ pub(crate) fn render_bokka_chat_page(
                         .bokka_chat
                         .store
                         .is_generating_message(&session.id, &msg.id);
-                    let recall_expanded = shell.bokka_chat.expanded_recall_msgs.contains(&msg.id);
-                    render_message_card(msg, is_streaming, recall_expanded, &theme, cx)
+                    let key = (session.id.clone(), msg.id.clone());
+                    let recall_expanded = shell.bokka_chat.expanded_recall_msgs.contains(&key);
+                    render_message_card(&session.id, msg, is_streaming, recall_expanded, &theme, cx)
                 })
                 .collect();
             CreoScrollList::new("bokka-chat-timeline")
@@ -2332,6 +2428,7 @@ fn render_empty_state(
 }
 
 fn render_message_card(
+    session_id: &str,
     msg: &BokkaChatMessage,
     is_streaming: bool,
     recall_expanded: bool,
@@ -2396,6 +2493,7 @@ fn render_message_card(
         .map_div(|d| {
             let base = d
                 .w_full()
+                .min_w_0()
                 .max_w(logical_px(760.0))
                 .flex()
                 .flex_col()
@@ -2415,64 +2513,76 @@ fn render_message_card(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        let toggle_id = msg.id.clone();
+        let has_items = !msg.recall_items.is_empty();
+        let toggle_key = (session_id.to_string(), msg.id.clone());
         let hover_bg = to_rgba(theme.surface_bg_emphasis);
-        let chevron = if recall_expanded {
-            CreoIconName::ChevronDown
-        } else {
-            CreoIconName::ChevronRight
-        };
+        let mut header_row = div()
+            .id(SharedString::from(format!(
+                "bokka-chat-recall-{session_id}-{}",
+                msg.id
+            )))
+            .w_full()
+            .min_w_0()
+            .px(logical_px(tokens::SPACING_XS))
+            .py(logical_px(3.0))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .flex()
+            .items_center()
+            .gap(logical_px(4.0));
+        if has_items {
+            let chevron = if recall_expanded {
+                CreoIconName::ChevronDown
+            } else {
+                CreoIconName::ChevronRight
+            };
+            header_row = header_row
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    if !shell.bokka_chat.expanded_recall_msgs.remove(&toggle_key) {
+                        shell
+                            .bokka_chat
+                            .expanded_recall_msgs
+                            .insert(toggle_key.clone());
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    CreoIcon::new(chevron)
+                        .size(CreoIconSize::Xs)
+                        .color(to_hsla(theme.text_tertiary)),
+                );
+        }
+        header_row = header_row
+            .child(
+                CreoIcon::new(CreoIconName::Sparkles)
+                    .size(CreoIconSize::Xs)
+                    .color(to_hsla(theme.text_tertiary)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(format!("Recall · {recall_summary}"))),
+            );
         let mut recall_box = div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .rounded(logical_px(tokens::RADIUS_S))
             .border_1()
             .border_color(to_rgba(theme.surface_border_subtle))
             .bg(to_rgba(theme.surface_bg_subtle))
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id(SharedString::from(format!("bokka-chat-recall-{}", msg.id)))
-                    .w_full()
-                    .px(logical_px(tokens::SPACING_XS))
-                    .py(logical_px(3.0))
-                    .rounded(logical_px(tokens::RADIUS_S))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(4.0))
-                    .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                        if !shell.bokka_chat.expanded_recall_msgs.remove(&toggle_id) {
-                            shell
-                                .bokka_chat
-                                .expanded_recall_msgs
-                                .insert(toggle_id.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        CreoIcon::new(chevron)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_tertiary)),
-                    )
-                    .child(
-                        CreoIcon::new(CreoIconName::Sparkles)
-                            .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_tertiary)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(theme.text_secondary))
-                            .child(SharedString::from(format!("Recall · {recall_summary}"))),
-                    ),
-            );
-        if recall_expanded && !msg.recall_items.is_empty() {
+            .child(header_row);
+        if recall_expanded && has_items {
             let mut list = div()
                 .w_full()
+                .min_w_0()
                 .px(logical_px(tokens::SPACING_S))
                 .pb(logical_px(tokens::SPACING_XS))
                 .pt(logical_px(2.0))
@@ -2485,26 +2595,25 @@ fn render_message_card(
                 list = list.child(
                     div()
                         .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap(logical_px(4.0))
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                        .whitespace_normal()
                         .child(
                             div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(logical_px(4.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(to_rgba(theme.text_secondary))
-                                        .child(SharedString::from(format!("{}:", item.label))),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_color(to_rgba(theme.text_primary))
-                                        .child(SharedString::from(item.value.clone())),
-                                ),
+                                .flex_shrink_0()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(to_rgba(theme.text_secondary))
+                                .child(SharedString::from(format!("{}:", item.label))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(to_rgba(theme.text_primary))
+                                .child(SharedString::from(item.value.clone())),
                         ),
                 );
             }
@@ -3209,5 +3318,88 @@ mod tests {
             Some("vantage-point · 2稼働 · モデル1件")
         );
         assert_eq!(assistant.recall_items, snap.items);
+    }
+
+    #[test]
+    fn save_store_to_trims_recall_items_and_old_sessions_and_preserves_existing_file_on_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = sessions_path(tmp.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let make_msg = |id: &str, content: &str, recall_val: &str| BokkaChatMessage {
+            id: id.to_string(),
+            role: BokkaChatRole::Assistant,
+            content: content.to_string(),
+            created_at_ms: 100,
+            model: None,
+            elapsed_ms: Some(10),
+            error: None,
+            recall_summary: Some("sum".to_string()),
+            recall_items: vec![RecallItem {
+                label: "k".to_string(),
+                value: recall_val.to_string(),
+            }],
+        };
+
+        let file = BokkaChatStoreFile {
+            schema_version: SCHEMA_VERSION,
+            active_session_id: Some("s-active".to_string()),
+            sessions: vec![
+                BokkaChatSession {
+                    id: "s-old".to_string(),
+                    title: "old".to_string(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                    messages: vec![make_msg("m-old", "hi", &"x".repeat(400))],
+                },
+                BokkaChatSession {
+                    id: "s-active".to_string(),
+                    title: "active".to_string(),
+                    created_at_ms: 20,
+                    updated_at_ms: 20,
+                    messages: vec![make_msg("m-act", "keep", &"y".repeat(200))],
+                },
+            ],
+        };
+
+        // recall_items 削減で収まる場合は古いセッションを残したまま保存できる
+        save_store_to_with_limit(&path, &file, 1_100).expect("trim recall_items succeeds");
+        let loaded = load_store_from(&path);
+        assert_eq!(loaded.sessions.len(), 2);
+        let old = loaded.sessions.iter().find(|s| s.id == "s-old").unwrap();
+        assert!(old.messages[0].recall_items.is_empty());
+
+        // それでも収まらない場合は古い非アクティブセッションを削る
+        let huge_old = BokkaChatStoreFile {
+            schema_version: SCHEMA_VERSION,
+            active_session_id: Some("s-active".to_string()),
+            sessions: vec![
+                BokkaChatSession {
+                    id: "s-old".to_string(),
+                    title: "old".to_string(),
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                    messages: vec![make_msg("m-old", &"o".repeat(800), "r")],
+                },
+                BokkaChatSession {
+                    id: "s-active".to_string(),
+                    title: "active".to_string(),
+                    created_at_ms: 20,
+                    updated_at_ms: 20,
+                    messages: vec![make_msg("m-act", "keep", "r")],
+                },
+            ],
+        };
+        save_store_to_with_limit(&path, &huge_old, 600).expect("drop old session succeeds");
+        let loaded2 = load_store_from(&path);
+        assert_eq!(loaded2.sessions.len(), 1);
+        assert_eq!(loaded2.sessions[0].id, "s-active");
+
+        // アクティブ単体でも超過なら Err を返し、既存ファイルを壊さない
+        let before = std::fs::read(&path).unwrap();
+        let err = save_store_to_with_limit(&path, &huge_old, 100);
+        assert!(err.is_err());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after);
     }
 }
