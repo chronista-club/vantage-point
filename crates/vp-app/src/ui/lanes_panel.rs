@@ -1,11 +1,10 @@
-//! Lanes sidebar panel — 3 層の空間モデル（design 97、Pin ストリップはタイトルバー中央に統合）:
-//! - ① `ATLASES` 昇格層（位置固定・単一共通スクロール上段、0 件なら非表示）: Creo Atlas に紐付けた兄弟 Repo を
-//!   稼働中 `●`（Selected 時はツリー展開、非選択は root 1 行）・停止中 `○`（1 行 + `▶`）の別なく同じグループ枠に束ね、
-//!   最小 Pin 番号順 → `atlas-order` 順で並べる。見出し右端の `Actions` からその場でインラインドロワーを開閉し、
-//!   Sub レポは既定折りたたみ（`active` / `working` / `needs_you` は自動展開）
-//! - ② `PROCs` 主リスト（単一共通スクロール下段・常時展開）: 未昇格の全稼働 Repo。ピン → needs_you →
-//!   熱対流の順、ホバー中は並びを凍結し、席替えは vp-rhythm 半拍（既定 363ms、`rhythm.bpm` に連動）の
-//!   FLIP グライド。選択中の Repo は定位置のまま **Selected カード**として開き、非選択の Repo は root 行 1 本に畳む
+//! Lanes sidebar panel — `PINNED · #1–#8` 先頭固定 + `OTHERS`（Primary Atlas / PROCs）+ `PAUSED`:
+//! - ① `PINNED · #1–#8`（1 件以上あるとき表示）: 有効なピン留め lane をスロット 1→8 昇順・`1 slot = 1 行` で固定。
+//!   ピン済みの lane は下段 `OTHERS` から lane 単位で完全除外（Q1 = 案 A, Q3 = 案 1）
+//! - ② `OTHERS`（単一共通スクロール下段）:
+//!   - `ATLASES` 昇格層（位置固定・0 件枠非表示）: 複数 Atlas 所属 Repo は Primary（先頭 1 つ）だけに配置し、
+//!     副 Atlas はバッジで補足（Q2 = 案 1）
+//!   - `PROCs` 主リスト: 未昇格の稼働 Repo（熱対流・ホバー凍結・FLIP グライド）
 //! - ③ `PAUSED` 引き出し（既定は閉）: 未昇格の停止中 Repo
 //!
 //! 全層で「選択中の 1 lane だけが通電して光る」（通電ネオン ON / 消灯ネオン管、[`super::lanes_layers`]）。
@@ -492,12 +491,15 @@ pub(crate) struct ProcessingRepoGroup {
 pub(crate) enum ProcessingGroupView {
     /// 選択中の Repo: 定位置のまま Selected カード（3 段ツリー）として開く。
     Selected,
-    /// 非選択の Repo: `rows[idx]`（root 行）1 本だけ。配下はグルーピングドットで示す。
+    /// 非選択の Repo: `rows[idx]`（root 行、または単一残存行）1 本だけ。配下はグルーピングドットで示す。
     RootOnly(usize),
+    /// 非選択の Repo で root（`lead`）がピン留め除外され複数の sub-lane が残っている: 全行を表示する。
+    AllRows,
 }
 
 /// `PROCESSINGS` の 1 Repo の描き方を決める（calculation）。非選択の 1 行は root（`lead`）行。
-/// ピン順で sub-lane が先に並んでいても root を選び、root が無ければ先頭行（仮置き行を含む）。
+/// ピン順で sub-lane が先に並んでいても root を選び、root が無ければ 1 件だけなら先頭行、
+/// 複数残っているなら（`lead` がピン留め除外された状態）取りこぼさないよう全行を表示する。
 #[must_use]
 pub(crate) fn processings_group_view(
     group: &ProcessingRepoGroup,
@@ -506,12 +508,18 @@ pub(crate) fn processings_group_view(
     if selected_repo_path == Some(group.repo.path.as_str()) {
         return ProcessingGroupView::Selected;
     }
-    let root_idx = group
+    if let Some(root_idx) = group
         .rows
         .iter()
         .position(|r| r.lane.as_ref().is_none_or(|l| !is_sub_lane(l)))
-        .unwrap_or(0);
-    ProcessingGroupView::RootOnly(root_idx)
+    {
+        return ProcessingGroupView::RootOnly(root_idx);
+    }
+    if group.rows.len() > 1 {
+        ProcessingGroupView::AllRows
+    } else {
+        ProcessingGroupView::RootOnly(0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +721,124 @@ pub(crate) fn min_pin_slot_of_repo(pins: &PinSettings, repo_path: &str) -> Optio
         .take(PIN_SLOT_COUNT)
         .position(|slot| slot.as_ref().is_some_and(|t| t.path == repo_path))
         .map(|idx| idx + 1)
+}
+
+/// ピンスロット番号（`1..=8`）の色 hex（未設定なら既定ブルー）。
+#[must_use]
+pub(crate) fn pin_slot_hex(pins: &PinSettings, slot_1_based: usize) -> &str {
+    slot_1_based
+        .checked_sub(1)
+        .and_then(|idx| pins.colors.get(idx))
+        .map(String::as_str)
+        .unwrap_or("#3b82f6")
+}
+
+/// `PINNED · #1–#8` セクションの 1 行（スロット 1→8 昇順、`1 slot = 1 行`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedLaneEntry {
+    pub(crate) slot: usize,
+    pub(crate) repo_path: String,
+    pub(crate) lane_key: String,
+}
+
+/// `pins.slots` から有効（稼働中 Repo に実在し、World lane ではない）なピン済み lane を
+/// スロット `1..=8` 昇順・同一 `(repo_path, lane_key)` は先頭スロットのみ採用で集める（純粋関数）。
+#[must_use]
+pub(crate) fn collect_pinned_lane_entries(
+    state: &SidebarState,
+    pins: &PinSettings,
+    running_repo_paths: &HashSet<&str>,
+) -> Vec<PinnedLaneEntry> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut entries: Vec<PinnedLaneEntry> = Vec::new();
+    for (idx, slot_opt) in pins.slots.iter().take(PIN_SLOT_COUNT).enumerate() {
+        let Some(target) = slot_opt.as_ref() else {
+            continue;
+        };
+        if super::world_center::is_world_lane_in(state, &target.path, &target.address) {
+            continue;
+        }
+        if !running_repo_paths.contains(target.path.as_str()) {
+            continue;
+        }
+        let lane_exists = state
+            .lanes_by_repo
+            .get(&target.path)
+            .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == target.address));
+        if !lane_exists {
+            continue;
+        }
+        let pair = (target.path.clone(), target.address.clone());
+        if !seen.insert(pair.clone()) {
+            continue;
+        }
+        entries.push(PinnedLaneEntry {
+            slot: idx + 1,
+            repo_path: pair.0,
+            lane_key: pair.1,
+        });
+    }
+    entries
+}
+
+/// `collect_pinned_lane_entries` の結果から重複除外用の `(repo_path, lane_key)` 集合を作る。
+#[must_use]
+pub(crate) fn pinned_lane_key_set(entries: &[PinnedLaneEntry]) -> HashSet<(String, String)> {
+    entries
+        .iter()
+        .map(|e| (e.repo_path.clone(), e.lane_key.clone()))
+        .collect()
+}
+
+/// `#1–#8` にピン留めされた `(repo_path, lane_key)` を下段 `OTHERS` の `processing` / `focus` から
+/// lane 単位で除外する（Q1 = 案 A, Q3 = 案 1）。全 lane が除外された Repo は `processing` から外れる。
+/// また現在アクティブな lane 自体がピン留めされている場合、`focus` は `None` にして
+/// 上段のピン行だけを強調する。
+#[must_use]
+pub(crate) fn filter_pinned_from_partition(
+    mut partition: LanesPartition,
+    pinned: &HashSet<(String, String)>,
+    active_lane_address: Option<&str>,
+) -> LanesPartition {
+    if pinned.is_empty() {
+        return partition;
+    }
+    partition.processing = partition
+        .processing
+        .into_iter()
+        .filter_map(|mut group| {
+            let repo_path = group.repo.path.clone();
+            group.rows.retain(|row| {
+                row.lane
+                    .as_ref()
+                    .is_none_or(|lane| !pinned.contains(&(repo_path.clone(), lane.address.key())))
+            });
+            (!group.rows.is_empty()).then_some(group)
+        })
+        .collect();
+
+    if let Some(mut focus) = partition.focus.take() {
+        let repo_path = focus.repo.path.clone();
+        let active_is_pinned = active_lane_address
+            .is_some_and(|addr| pinned.contains(&(repo_path.clone(), addr.to_string())));
+        if !active_is_pinned {
+            let had_lanes = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
+            if focus
+                .root_lane
+                .as_ref()
+                .is_some_and(|l| pinned.contains(&(repo_path.clone(), l.address.key())))
+            {
+                focus.root_lane = None;
+            }
+            focus
+                .sub_lanes
+                .retain(|l| !pinned.contains(&(repo_path.clone(), l.address.key())));
+            if !had_lanes || focus.root_lane.is_some() || !focus.sub_lanes.is_empty() {
+                partition.focus = Some(focus);
+            }
+        }
+    }
+    partition
 }
 
 /// `PROCESSINGS` の Repo とその中の lane を並べ替えた、最新の並び（calculation）。
@@ -3330,11 +3456,7 @@ fn render_lane_pin_action(
     match pin_number_of_target(pins, repo_path, addr) {
         Some(num) => {
             let slot_idx = num - 1;
-            let pin_hex = pins
-                .colors
-                .get(slot_idx)
-                .map(String::as_str)
-                .unwrap_or("#3b82f6");
+            let pin_hex = pin_slot_hex(pins, num);
             let badge_border = parse_hex_rgba(pin_hex, 0.85);
             let badge_bg = parse_hex_rgba(pin_hex, 0.16);
             let badge_hover_bg = parse_hex_rgba(pin_hex, 0.28);
@@ -4854,13 +4976,13 @@ fn render_focus_lane_item(
     block.into_any_element()
 }
 
-/// Repo 行・カードを描く区画（data）。同じ Repo が複数の Atlas 枠と `PROCs` に出ても、要素 ID と
-/// `⋯` メニューの開閉が混線しないよう区画名で区切る。`primary_hint` は Secondary 枠で添える主所属の Atlas 名。
+/// Repo 行・カードを描く区画（data）。同じ Repo の `⋯` メニューの開閉が混線しないよう区画名で区切る。
+/// `atlas_badge` は Primary Atlas 枠内で副 Atlas を控えめに補足するタグ（例: `+plugins`）。
 #[derive(Debug, Clone, Copy)]
 struct RowScope<'a> {
     /// `procs` / `paused` / Atlas 枠なら [`super::lanes_atlases::atlas_member_id_scope`]。
     scope: &'a str,
-    primary_hint: Option<&'a str>,
+    atlas_badge: Option<&'a str>,
     /// 区画の中での並び位置（コンパクト行の要素 ID に使う）。
     row_idx: usize,
 }
@@ -4868,12 +4990,12 @@ struct RowScope<'a> {
 impl RowScope<'static> {
     const PROCS: Self = Self {
         scope: "procs",
-        primary_hint: None,
+        atlas_badge: None,
         row_idx: 0,
     };
     const PAUSED: Self = Self {
         scope: "paused",
-        primary_hint: None,
+        atlas_badge: None,
         row_idx: 0,
     };
 }
@@ -4885,25 +5007,26 @@ impl RowScope<'_> {
     }
 }
 
-/// Secondary 枠に並ぶ Repo の右横に添える、主所属（Primary Atlas 名）の控えめな地側タグ。
-fn render_primary_atlas_hint(
-    name: Option<&str>,
+/// 控えめな Atlas 所属バッジ（`PINNED` では `Vantage Point +1`、`OTHERS` では副 Atlas `+plugins` 等）。
+fn render_atlas_badge_pill(
+    label: Option<&str>,
     theme: &creo_ui_gpui::CreoTheme,
 ) -> Option<AnyElement> {
-    let name = name?;
+    let label = label?;
     Some(
         div()
             .flex_shrink_0()
-            .max_w(logical_px(96.0))
+            .max_w(logical_px(116.0))
             .px(logical_px(4.0))
             .rounded(logical_px(tokens::RADIUS_XS))
             .border_1()
             .border_color(to_rgba(theme.surface_border_subtle))
+            .bg(to_rgba(theme.surface_bg_subtle))
             .text_size(logical_px(9.5))
             .line_height(logical_px(13.0))
             .text_color(to_rgba(theme.text_tertiary))
             .truncate()
-            .child(SharedString::from(name.to_string()))
+            .child(SharedString::from(label.to_string()))
             .into_any_element(),
     )
 }
@@ -5151,7 +5274,7 @@ fn render_focus_repo_card(
                 .truncate()
                 .child(SharedString::from(badge.display_name(&repo.name))),
         )
-        .children(render_primary_atlas_hint(scope.primary_hint, &theme))
+        .children(render_atlas_badge_pill(scope.atlas_badge, &theme))
         .child(
             micro_ground_icon_btn(
                 format!("focus-repo-atlas-menu-{}-{}", scope.scope, repo.path),
@@ -5814,7 +5937,7 @@ fn render_flat_current_row(
         .children(if is_sub {
             None
         } else {
-            render_primary_atlas_hint(scope.primary_hint, &theme)
+            render_atlas_badge_pill(scope.atlas_badge, &theme)
         })
         .children(render_child_dots_clusters(&flat_child_dots, neon, &theme))
         .child({
@@ -6159,7 +6282,7 @@ fn render_paused_repo_row(
                 .truncate()
                 .child(SharedString::from(repo_display.clone())),
         )
-        .children(render_primary_atlas_hint(scope.primary_hint, &theme));
+        .children(render_atlas_badge_pill(scope.atlas_badge, &theme));
 
     let mut actions = div()
         .flex()
@@ -6381,6 +6504,10 @@ fn render_paused_shelf(
     Some(shelf.into_any_element())
 }
 
+/// ① 先頭固定ピンセクションの見出し。
+pub(crate) const PINNED_HEADER_LABEL: &str = "PINNED · #1–#8";
+/// ② ピン留め以外をまとめる下段セクションの見出し。
+pub(crate) const OTHERS_HEADER_LABEL: &str = "OTHERS";
 /// ② 主リストの見出し（L-Peek）。稼働中の Repo を並べる層の短い呼び名。
 pub(crate) const PROCS_HEADER_LABEL: &str = "PROCs";
 
@@ -6535,9 +6662,9 @@ fn schedule_next_frame(cx: &mut Context<VpShell>) {
 }
 
 struct ProcessingsShelfOpts<'a> {
+    pinned_entries: &'a [PinnedLaneEntry],
+    atlas_memberships: &'a HashMap<String, super::lanes_atlases::RepoAtlasMembership>,
     atlas_groups: &'a [super::lanes_atlases::AtlasGroup],
-    /// Repo path → 実効の所属 Atlas 指定列（先頭 = Primary）。
-    atlas_specs: &'a HashMap<String, Vec<String>>,
     /// Selected の Repo のカードを開く Atlas 枠。
     atlas_expanded_key: Option<&'a str>,
     action_items: &'a [crate::pane::ActionItem],
@@ -6554,6 +6681,338 @@ struct ProcessingsShelfOpts<'a> {
     metrics: EditorMetrics,
     empty_text: &'static str,
     has_unpromoted_paused: bool,
+}
+
+fn render_pinned_section_header_bar(
+    count: usize,
+    you_count: usize,
+    theme: &creo_ui_gpui::CreoTheme,
+) -> AnyElement {
+    let mut right = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(6.0));
+    if you_count > 0 {
+        right = right.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(3.0))
+                .child(
+                    div()
+                        .w(logical_px(5.0))
+                        .h(logical_px(5.0))
+                        .rounded_full()
+                        .bg(to_rgba(theme.semantic_error)),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(10.0))
+                        .line_height(logical_px(12.0))
+                        .text_color(to_rgba(theme.semantic_warning))
+                        .child(SharedString::from(format!("{you_count} you"))),
+                ),
+        );
+    }
+    right = right.child(
+        div()
+            .flex_shrink_0()
+            .text_size(logical_px(10.0))
+            .line_height(logical_px(12.0))
+            .text_color(to_rgba(theme.text_tertiary))
+            .child(SharedString::from(format!("{count} / {PIN_SLOT_COUNT}"))),
+    );
+
+    div()
+        .id("lanes-pinned-header")
+        .w_full()
+        .h(logical_px(24.0))
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_XS))
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .min_w_0()
+                .text_size(logical_px(10.5))
+                .line_height(logical_px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(to_rgba(theme.text_tertiary))
+                .truncate()
+                .child(PINNED_HEADER_LABEL),
+        )
+        .child(right)
+        .into_any_element()
+}
+
+/// `PINNED · #1–#8` セクションの 1 行（`1 slot = 1 行`）。
+/// 上部 2px スロットアクセント + `#N` バッジ + status dot + Repo 名 + session/lane 名、
+/// 下段に branch 名（あれば）と Atlas 所属バッジ（primary + `+N`）。
+fn render_pinned_lane_row(
+    shell: &VpShell,
+    entry: &PinnedLaneEntry,
+    atlas_badge: Option<&str>,
+    pins: &PinSettings,
+    metrics: EditorMetrics,
+    cx: &mut Context<VpShell>,
+) -> Option<AnyElement> {
+    let theme = cx.creo_theme();
+    let repo = shell
+        .ui
+        .sidebar_state
+        .processes
+        .iter()
+        .find(|p| p.path == entry.repo_path)?;
+    let lane = shell
+        .ui
+        .sidebar_state
+        .lanes_by_repo
+        .get(&entry.repo_path)?
+        .iter()
+        .find(|l| l.address.key() == entry.lane_key)?;
+
+    let slot = entry.slot;
+    let slot_idx = slot.saturating_sub(1);
+    let pin_hex = pin_slot_hex(pins, slot);
+    let addr = lane.address.key();
+    let is_sub = is_sub_lane(lane);
+    let awaiting = shell
+        .ui
+        .sidebar_state
+        .awaiting_input
+        .get(&addr)
+        .copied()
+        .unwrap_or(false);
+    let wire_unread = shell.ui.wire_unread_counts.get(&addr).copied().unwrap_or(0);
+    let is_active = !shell.ui.sidebar_state.devices_active
+        && shell.ui.sidebar_state.active_lane_address.as_deref() == Some(addr.as_str());
+    let needs_you = is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, lane);
+    let neon = lane_neon(is_active, needs_you, wire_unread);
+    let row_style = NeonRowStyle::new(neon, &theme);
+
+    let badge = shell.repo_badge(&entry.repo_path);
+    let repo_display = badge.display_name(&repo.name);
+    let custom_title = super::workspace::resolve_lane_custom_session_title(
+        lane,
+        &shell.ui_focused_session,
+        &shell.ui.sidebar_state.session_titles,
+    );
+    let lane_label = custom_title.unwrap_or_else(|| lane.address.name.clone());
+    let branch_label = lane_branch_trimmed(lane);
+    let dot_state = lane_presence(lane, awaiting);
+    let icon_ctx = lane_repo_icon_ctx(
+        shell,
+        &theme,
+        &entry.repo_path,
+        lane,
+        needs_you,
+        is_active,
+        AmbientTuning::from_metrics(&metrics, cx.creo_reduced_motion()),
+    );
+
+    let top_accent_color = parse_hex_rgba(pin_hex, if is_active { 1.0 } else { 0.72 });
+    let border_color = if is_active {
+        to_rgba(theme.brand_primary)
+    } else if needs_you {
+        to_rgba(theme.semantic_error)
+    } else {
+        row_style.border
+    };
+    let bg_color = if is_active {
+        to_rgba(theme.surface_surface)
+    } else {
+        to_rgba(theme.surface_bg_subtle)
+    };
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+
+    let slot_badge = div()
+        .flex_shrink_0()
+        .h(logical_px(16.0))
+        .px(logical_px(4.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .bg(parse_hex_rgba(pin_hex, if is_active { 0.24 } else { 0.14 }))
+        .border_1()
+        .border_color(parse_hex_rgba(pin_hex, if is_active { 0.85 } else { 0.55 }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(logical_px(9.5))
+        .line_height(logical_px(12.0))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(to_rgba(theme.text_primary))
+        .child(SharedString::from(format!("#{slot}")));
+
+    let mut line1 = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(4.5))
+        .child(slot_badge)
+        .child(render_lane_presence_dot(
+            SharedString::from(format!("pinned-dot-{slot}-{addr}")),
+            dot_state,
+            6.5,
+            neon,
+            &theme,
+        ))
+        .children(repo_icon_element(
+            &badge,
+            compact_figure_repo_icon_px(metrics.repo_icon_size),
+            row_style.title,
+            &icon_ctx,
+        ))
+        .child(
+            div()
+                .flex_shrink_0()
+                .max_w(logical_px(120.0))
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(14.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if is_active {
+                    to_rgba(theme.text_primary)
+                } else {
+                    to_rgba(theme.text_secondary)
+                })
+                .truncate()
+                .child(SharedString::from(repo_display.clone())),
+        )
+        .child({
+            let mut lane_part = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(logical_px(2.5));
+            if !is_sub {
+                lane_part = lane_part.child(render_lead_compass(9.5, 0.85, &theme));
+            }
+            lane_part.child(
+                div()
+                    .min_w_0()
+                    .text_size(logical_px(10.5))
+                    .line_height(logical_px(14.0))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .truncate()
+                    .child(SharedString::from(lane_label.clone())),
+            )
+        });
+    if wire_unread > 0 {
+        line1 = line1.child(
+            div().flex_shrink_0().child(
+                CreoPill::new(SharedString::from(format!("W{wire_unread}")))
+                    .variant(CreoPillVariant::Brand)
+                    .size(CreoPillSize::S),
+            ),
+        );
+    }
+
+    let mut line2 = div()
+        .w_full()
+        .min_w_0()
+        .pl(logical_px(2.0))
+        .flex()
+        .items_center()
+        .gap(logical_px(4.5));
+    let has_branch = branch_label.is_some();
+    if let Some(branch) = branch_label {
+        line2 = line2.child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(logical_px(2.5))
+                .child(
+                    div().flex_shrink_0().child(
+                        CreoIcon::new(CreoIconName::GitBranch)
+                            .size(CreoIconSize::Custom(logical_px(9.5)))
+                            .color(to_hsla(theme.text_tertiary)),
+                    ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(logical_px(9.5))
+                        .line_height(logical_px(13.0))
+                        .text_color(to_rgba(theme.text_tertiary))
+                        .truncate()
+                        .child(SharedString::from(branch)),
+                ),
+        );
+    }
+    if let Some(badge_el) = render_atlas_badge_pill(atlas_badge, &theme) {
+        line2 = line2.child(badge_el);
+    }
+
+    let mut body = div()
+        .w_full()
+        .min_w_0()
+        .px(logical_px(6.0))
+        .py(logical_px(4.0))
+        .flex()
+        .flex_col()
+        .gap(logical_px(2.5))
+        .child(line1);
+    if has_branch || atlas_badge.is_some() {
+        body = body.child(line2);
+    }
+
+    let shortcut = pin_shortcut_hint(slot);
+    Some(
+        div()
+            .id(SharedString::from(format!(
+                "lanes-pinned-row-{slot}-{addr}"
+            )))
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "Pinned #{slot} {repo_display} {lane_label} ({shortcut})"
+            )))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .rounded(logical_px(tokens::RADIUS_S))
+            .overflow_hidden()
+            .bg(bg_color)
+            .border_1()
+            .border_color(border_color)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |shell, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    shell
+                        .lanes_panel
+                        .spatial
+                        .borrow_mut()
+                        .refresh_processings_order();
+                    shell.set_midi_pin(slot_idx, None, cx);
+                }),
+            )
+            .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                shell
+                    .lanes_panel
+                    .spatial
+                    .borrow_mut()
+                    .cancel_pending_focus();
+                shell.lanes_panel.atlases.forget_frame_click();
+                shell.select_pin_by_number(slot, cx);
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .h(logical_px(2.0))
+                    .flex_shrink_0()
+                    .bg(top_accent_color),
+            )
+            .child(body)
+            .into_any_element(),
+    )
 }
 
 fn render_section_header_bar(
@@ -6647,8 +7106,6 @@ fn render_section_header_bar(
 
 struct AtlasGroupRenderOpts<'a> {
     action_items: &'a [crate::pane::ActionItem],
-    /// Repo path → 実効の所属 Atlas 指定列（先頭 = Primary）。Secondary 枠の主所属ヒントに使う。
-    repo_specs: &'a HashMap<String, Vec<String>>,
     /// 今の `ATLASES` の表示順（Atlas 鍵）。見出しの `↑` / `↓` の有効・無効と並び替えの起点。
     displayed_keys: &'a [String],
     /// Selected の Repo のカードを開く枠（[`super::lanes_atlases::expanded_atlas_key`]）。
@@ -6665,8 +7122,8 @@ struct AtlasGroupRenderOpts<'a> {
 /// ② `ATLASES` の 1 グループ枠（位置固定。見出しにホバー時だけの `↑` / `↓` と右端に `Actions` 1 個 +
 /// インラインドロワー + 稼働中 `●` / 停止中 `○` 兄弟 Repo）。
 ///
-/// 複数所属の Repo は所属する全枠に出るが、Selected カードを開くのは `expanded_key` の枠だけ（他の枠は 1 行の
-/// コンパクト行）。要素 ID と `⋯` メニューの鍵は枠ごとに区切る（[`RowScope`]）。
+/// Q2 = 案 1: 各 Repo は primary Atlas の 1 枠にだけ配置され、副 Atlas は控えめなバッジで補足する。
+/// 要素 ID と `⋯` メニューの鍵は枠ごとに区切る（[`RowScope`]）。
 fn render_atlas_group_card(
     shell: &VpShell,
     group: &super::lanes_atlases::AtlasGroup,
@@ -6678,10 +7135,8 @@ fn render_atlas_group_card(
     let is_collapsed = shell.lanes_panel.atlases.is_collapsed(&key);
     let is_actions_open = shell.lanes_panel.atlases.is_actions_open(&key);
     let selected_path = opts.selected.map(|f| f.repo.path.as_str());
-    // この枠で Selected を開くか（複数枠に居る Repo の二重展開を防ぐ）
     let expands_here = opts.expanded_key == Some(key.as_str());
     let member_id_scope = super::lanes_atlases::atlas_member_id_scope(&key);
-    let catalog = &shell.ui.sidebar_state.activity.actions_atlases;
 
     let group_you = group
         .members
@@ -6893,13 +7348,12 @@ fn render_atlas_group_card(
                          cx: &mut Context<VpShell>|
      -> AnyElement {
         let member_path = member.repo().path.clone();
-        let primary_hint = opts
-            .repo_specs
-            .get(&member_path)
-            .and_then(|specs| super::lanes_atlases::primary_atlas_hint(&key, specs, catalog));
+        let secondary_badge = super::lanes_atlases::format_secondary_atlas_badge(
+            group.secondary_atlases_of(&member_path),
+        );
         let scope = RowScope {
             scope: &member_id_scope,
-            primary_hint: primary_hint.as_deref(),
+            atlas_badge: secondary_badge.as_deref(),
             row_idx: member_idx,
         };
         let member_el = match member {
@@ -6937,6 +7391,35 @@ fn render_atlas_group_card(
                         ),
                         None => div().into_any_element(),
                     },
+                    (ProcessingGroupView::AllRows, _) => {
+                        let mut stack = div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(logical_px(2.0));
+                        for (sub_i, row) in proc_group.rows.iter().enumerate() {
+                            let row_scope = RowScope {
+                                scope: &member_id_scope,
+                                atlas_badge: if sub_i == 0 {
+                                    secondary_badge.as_deref()
+                                } else {
+                                    None
+                                },
+                                row_idx: member_idx * 100 + sub_i,
+                            };
+                            stack = stack.child(render_flat_current_row(
+                                shell,
+                                row_scope,
+                                row,
+                                opts.pins,
+                                opts.first_free_pin,
+                                opts.metrics,
+                                cx,
+                            ));
+                        }
+                        stack.into_any_element()
+                    }
                     (ProcessingGroupView::Selected, None) => div().into_any_element(),
                 }
             }
@@ -7124,7 +7607,7 @@ fn render_atlas_group_card(
     frame.into_any_element()
 }
 
-/// ② `ATLASES`（昇格層、0 件時は見出しごと非表示）と ③ `PROCs`（未昇格の稼働主リスト）を
+/// ① `PINNED · #1–#8`（ピン済み 1 件以上のとき表示）と ② `OTHERS`（`ATLASES` + 未所属 `PROCs`）を
 /// 1 本の共通縦スクロール（`flex_1`）の中に上下に並べて流す。
 fn render_processings_shelf(
     shell: &VpShell,
@@ -7132,8 +7615,9 @@ fn render_processings_shelf(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let ProcessingsShelfOpts {
+        pinned_entries,
+        atlas_memberships,
         atlas_groups,
-        atlas_specs,
         atlas_expanded_key,
         action_items,
         groups,
@@ -7173,7 +7657,7 @@ fn render_processings_shelf(
         .flex()
         .flex_col();
 
-    if atlas_groups.is_empty() && groups.is_empty() {
+    if pinned_entries.is_empty() && atlas_groups.is_empty() && groups.is_empty() {
         // 一覧ごと消えると hover の離脱が来ないので、ここで解いておく
         shell
             .lanes_panel
@@ -7189,7 +7673,7 @@ fn render_processings_shelf(
             false,
             &theme,
         );
-        // 昇格 Repo も稼働 Repo も 0 件: 主領域に空表示を出し、PAUSED は下端に留める
+        // ピン済み・昇格 Repo・稼働 Repo がすべて 0 件: 主領域に空表示を出し、PAUSED は下端に留める
         let empty = CreoScrollList::new("lanes-processings-empty")
             .gap(CreoListGap::S)
             .padding(SurfacePadding::S)
@@ -7222,7 +7706,7 @@ fn render_processings_shelf(
     let mut rows = div()
         .id("lanes-processings-scroll")
         .role(Role::List)
-        .aria_label("Atlases and processing repositories")
+        .aria_label("Pinned lanes, atlases, and processing repositories")
         .w_full()
         .flex_1()
         .min_h_0()
@@ -7244,7 +7728,66 @@ fn render_processings_shelf(
             cx.notify();
         }));
 
-    // ── 上段: ATLASES（昇格 Repo が 1 件以上あるときだけ見出しとグループ枠を出す） ──
+    let has_pinned = !pinned_entries.is_empty();
+    let atlas_other_count: usize = atlas_groups
+        .iter()
+        .map(|g| {
+            g.members
+                .iter()
+                .map(|m| match m {
+                    super::lanes_atlases::AtlasMember::Running(pg) => pg.rows.len(),
+                    super::lanes_atlases::AtlasMember::Paused(_) => 1,
+                })
+                .sum::<usize>()
+        })
+        .sum();
+    let procs_other_count: usize = groups.iter().map(|g| g.rows.len()).sum();
+    let others_count = atlas_other_count + procs_other_count;
+
+    // ── ① 最上段: PINNED · #1–#8（ピン済みが 1 件以上あるとき表示） ──
+    if has_pinned {
+        let pinned_you = pinned_entries
+            .iter()
+            .filter(|e| {
+                shell
+                    .ui
+                    .sidebar_state
+                    .lanes_by_repo
+                    .get(&e.repo_path)
+                    .and_then(|ls| ls.iter().find(|l| l.address.key() == e.lane_key))
+                    .is_some_and(|l| {
+                        is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, l)
+                    })
+            })
+            .count();
+        rows = rows.child(render_pinned_section_header_bar(
+            pinned_entries.len(),
+            pinned_you,
+            &theme,
+        ));
+        for entry in pinned_entries {
+            let atlas_badge = atlas_memberships
+                .get(&entry.repo_path)
+                .map(super::lanes_atlases::format_repo_atlas_badge);
+            if let Some(el) =
+                render_pinned_lane_row(shell, entry, atlas_badge.as_deref(), pins, metrics, cx)
+            {
+                rows = rows.child(el);
+            }
+        }
+        // ── ② OTHERS 見出し（残り件数） ──
+        rows = rows.child(render_section_header_bar(
+            "lanes-others-header",
+            OTHERS_HEADER_LABEL,
+            others_count,
+            0,
+            0,
+            true,
+            &theme,
+        ));
+    }
+
+    // ── ATLASES（primary Atlas のみ・0 件枠非表示） ──
     if !atlas_groups.is_empty() {
         let atlas_lanes = || {
             atlas_groups
@@ -7261,7 +7804,6 @@ fn render_processings_shelf(
             .filter(|l| is_lane_needs_you(&shell.ui.sidebar_state, &shell.ui.wire_unread_counts, l))
             .count();
         let atlas_working = atlas_lanes().filter(|l| is_lane_working(l)).count();
-        // item 0: ATLASES 見出し
         rows = rows.child(render_section_header_bar(
             "lanes-atlases-header",
             super::lanes_atlases::ATLASES_HEADER_LABEL,
@@ -7274,7 +7816,6 @@ fn render_processings_shelf(
         let displayed_keys = super::lanes_atlases::unpinned_atlas_keys(atlas_groups, pins);
         let atlas_opts = AtlasGroupRenderOpts {
             action_items,
-            repo_specs: atlas_specs,
             displayed_keys: &displayed_keys,
             expanded_key: atlas_expanded_key,
             selected,
@@ -7285,14 +7826,12 @@ fn render_processings_shelf(
             first_free_pin,
             metrics,
         };
-        // item 1..=N: 各 AtlasGroup（`atlas-order` → 登録順の位置固定・熱対流なし）
         for atlas_group in atlas_groups {
             rows = rows.child(render_atlas_group_card(shell, atlas_group, &atlas_opts, cx));
         }
     }
 
-    // ── 下段: PROCs 見出し + 未昇格の稼働 Repo 一覧 ──
-    // item (0 または N + 1): PROCs 見出し
+    // ── PROCs 見出し + 未昇格の稼働 Repo 一覧 ──
     rows = rows.child(render_section_header_bar(
         "lanes-processings-header",
         PROCS_HEADER_LABEL,
@@ -7304,7 +7843,9 @@ fn render_processings_shelf(
     ));
 
     if groups.is_empty() {
-        let quiet_empty = if has_unpromoted_paused {
+        let quiet_empty = if has_pinned && atlas_groups.is_empty() {
+            "すべての稼働中 lane がピン留めされています"
+        } else if has_unpromoted_paused {
             "未昇格の稼働中 Repo はありません（下の PAUSED から再開できます）"
         } else {
             "未昇格の Repo はありません"
@@ -7363,6 +7904,25 @@ fn render_processings_shelf(
                     )),
                     None => group_el,
                 },
+                (ProcessingGroupView::AllRows, _) => {
+                    for (sub_i, row) in group.rows.iter().enumerate() {
+                        let row_scope = RowScope {
+                            scope: "procs",
+                            atlas_badge: None,
+                            row_idx: sub_i,
+                        };
+                        group_el = group_el.child(render_flat_current_row(
+                            shell,
+                            row_scope,
+                            row,
+                            pins,
+                            first_free_pin,
+                            metrics,
+                            cx,
+                        ));
+                    }
+                    group_el
+                }
                 // Selected なのに focus が無い組み合わせは起きない（selected_path は focus から作る）
                 (ProcessingGroupView::Selected, None) => group_el,
             };
@@ -7410,9 +7970,18 @@ pub(crate) fn render_lanes_panel(
         .detach();
     }
 
-    // ② ATLASES への昇格: ローカル `repos.kdl` `atlas` 属性 → `.vp.kdl` `creo { atlas }` の優先順で束ねる。
-    // 複数所属の Repo は所属する全枠に出る（先頭 = Primary）。グループの並びは `vp-app.kdl` の `atlas-order` →
-    // 登録順（`ordered_repos`）の位置固定で、熱対流や FLIP 席替えから隔離する。
+    // ① PINNED · #1–#8 セット（稼働中 Repo に実在し、World lane ではないもの。slot 1→8 昇順・1 slot = 1 行）
+    let running_repo_paths: HashSet<&str> = raw_partition
+        .processing
+        .iter()
+        .map(|g| g.repo.path.as_str())
+        .collect();
+    let pinned_entries =
+        collect_pinned_lane_entries(&shell.ui.sidebar_state, &pins, &running_repo_paths);
+    let pinned_key_set = pinned_lane_key_set(&pinned_entries);
+
+    // ② ATLASES への昇格（Q2 = 案 1）: ローカル `repos.kdl` `atlas` 属性 → `.vp.kdl` `creo { atlas }` の優先順。
+    // 複数所属の Repo は Primary（先頭 1 つ）の枠だけに配置し、副 Atlas はバッジで補足する。
     let registration_order: Vec<String> = ordered_repos(&shell.ui.sidebar_state)
         .into_iter()
         .map(|r| r.path.clone())
@@ -7431,36 +8000,33 @@ pub(crate) fn render_lanes_panel(
             (!specs.is_empty()).then(|| (repo.path.clone(), specs))
         })
         .collect();
+    let catalog = &shell.ui.sidebar_state.activity.actions_atlases;
+    let atlas_memberships: HashMap<String, super::lanes_atlases::RepoAtlasMembership> = atlas_specs
+        .iter()
+        .filter_map(|(path, specs)| {
+            super::lanes_atlases::resolve_repo_atlases(specs, catalog).map(|m| (path.clone(), m))
+        })
+        .collect();
     let (partition, atlas_groups) = super::lanes_atlases::promote_to_atlases(
         raw_partition,
         &registration_order,
         &atlas_specs,
-        &shell.ui.sidebar_state.activity.actions_atlases,
+        catalog,
         &shell.ui.settings.atlas_order,
         &pins,
     );
-    // 各 Repo の所属鍵（先頭 = Primary）と、Repo を見せに行く枠（Selected を開く枠、ふだんは Primary）
-    let atlas_keys: HashMap<String, Vec<String>> = atlas_specs
+    // Q1 = 案 A, Q3 = 案 1: 上段 PINNED に載った lane を下段 OTHERS（Atlas 枠・PROCs・Selected カード）から
+    // lane 単位で完全除外し、0 件になった Repo 行・Atlas 枠を非表示にする
+    let active_lane_addr = (!shell.ui.sidebar_state.devices_active)
+        .then_some(shell.ui.sidebar_state.active_lane_address.as_deref())
+        .flatten();
+    let partition = filter_pinned_from_partition(partition, &pinned_key_set, active_lane_addr);
+    let atlas_groups =
+        super::lanes_atlases::filter_pinned_from_atlases(atlas_groups, &pinned_key_set);
+    // Q2 = 案 1: 各 Repo は Primary Atlas の 1 枠にだけ居る
+    let atlas_home_keys: HashMap<String, String> = atlas_memberships
         .iter()
-        .map(|(path, specs)| {
-            (
-                path.clone(),
-                super::lanes_atlases::atlas_keys_of(
-                    specs,
-                    &shell.ui.sidebar_state.activity.actions_atlases,
-                ),
-            )
-        })
-        .collect();
-    let atlas_home_keys: HashMap<String, String> = atlas_keys
-        .iter()
-        .filter_map(|(path, keys)| {
-            shell
-                .lanes_panel
-                .atlases
-                .expanded_key_for(path, keys)
-                .map(|k| (path.clone(), k.to_string()))
-        })
+        .map(|(path, m)| (path.clone(), m.primary.key.clone()))
         .collect();
     let action_items = super::actions_panel::effective_actions(
         &shell.ui.sidebar_state.activity.actions,
@@ -7501,8 +8067,17 @@ pub(crate) fn render_lanes_panel(
     let atlas_expanded_key: Option<String> = selected_path
         .as_deref()
         .and_then(|p| atlas_home_keys.get(p).cloned());
-    let scroll_layout =
-        super::lanes_atlases::compute_shared_scroll_layout(&atlas_groups, &atlas_home_keys);
+    let prefix_len = if pinned_entries.is_empty() {
+        0
+    } else {
+        // PINNED header + 各ピン行 + OTHERS header
+        2 + pinned_entries.len()
+    };
+    let scroll_layout = super::lanes_atlases::compute_shared_scroll_layout_with_prefix(
+        prefix_len,
+        &atlas_groups,
+        &atlas_home_keys,
+    );
     let atlas_layout_sig = super::lanes_atlases::atlas_layout_signature(
         &super::lanes_atlases::AtlasLayoutSignatureInputs {
             atlas_groups: &atlas_groups,
@@ -7630,12 +8205,13 @@ pub(crate) fn render_lanes_panel(
         "稼働中の Repo はありません（下の PAUSED からワンクリックで再開）"
     };
 
-    // ① ATLASES + ② PROCs（単一共通スクロール。選択中の Repo は定位置で Selected カード）
+    // ① PINNED · #1–#8 + ② OTHERS（ATLASES + PROCs、単一共通スクロール）
     let processings_shelf = render_processings_shelf(
         shell,
         ProcessingsShelfOpts {
+            pinned_entries: &pinned_entries,
+            atlas_memberships: &atlas_memberships,
             atlas_groups: &atlas_groups,
-            atlas_specs: &atlas_specs,
             atlas_expanded_key: atlas_expanded_key.as_deref(),
             action_items: &action_items,
             groups: &processing_groups,
@@ -10745,5 +11321,155 @@ mod tests {
             resolve_reveal_scroll_item_idx("/r/unknown", &procs, 4, &atlas_map),
             None
         );
+    }
+
+    #[test]
+    fn collect_pinned_lane_entries_orders_1_to_8_dedups_and_skips_invalid_or_world() {
+        let mut state = SidebarState::default();
+        state.activity.world_path = Some("/repos/world".into());
+        let mut a = RepoPaneState::new("/repos/a", "a");
+        a.state = Some("running".into());
+        let mut b = RepoPaneState::new("/repos/b", "b");
+        b.state = Some("running".into());
+        let mut stopped = RepoPaneState::new("/repos/stopped", "stopped");
+        stopped.state = Some("stopped".into());
+        let mut world = RepoPaneState::new("/repos/world", "world");
+        world.state = Some("running".into());
+        state.processes = vec![a, b, stopped, world];
+        state.lanes_by_repo.insert(
+            "/repos/a".into(),
+            vec![test_lane("a", "lead"), test_lane("a", "sub-1")],
+        );
+        state
+            .lanes_by_repo
+            .insert("/repos/b".into(), vec![test_lane("b", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/repos/stopped".into(), vec![test_lane("stopped", "lead")]);
+        state
+            .lanes_by_repo
+            .insert("/repos/world".into(), vec![test_lane("world", "lead")]);
+
+        let running: HashSet<&str> = ["/repos/a", "/repos/b", "/repos/world"]
+            .into_iter()
+            .collect();
+        let pins = sample_pins(vec![
+            None,                                          // #1 empty
+            Some(("/repos/b", "b/lane/lead")),             // #2 valid
+            Some(("/repos/world", "world/lane/lead")),     // #3 world -> skip
+            Some(("/repos/stopped", "stopped/lane/lead")), // #4 stopped -> skip
+            Some(("/repos/b", "b/lane/lead")),             // #5 duplicate of #2 -> skip
+            Some(("/repos/a", "a/lane/missing")),          // #6 missing lane -> skip
+            Some(("/repos/a", "a/lane/sub-1")),            // #7 valid
+        ]);
+
+        let entries = collect_pinned_lane_entries(&state, &pins, &running);
+        assert_eq!(
+            entries,
+            vec![
+                PinnedLaneEntry {
+                    slot: 2,
+                    repo_path: "/repos/b".into(),
+                    lane_key: "b/lane/lead".into(),
+                },
+                PinnedLaneEntry {
+                    slot: 7,
+                    repo_path: "/repos/a".into(),
+                    lane_key: "a/lane/sub-1".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_pinned_from_partition_dedups_by_lane_and_preserves_unpinned_siblings() {
+        let mut state = SidebarState::default();
+        let mut alpha = RepoPaneState::new("/repos/alpha", "alpha");
+        alpha.state = Some("running".into());
+        let mut beta = RepoPaneState::new("/repos/beta", "beta");
+        beta.state = Some("running".into());
+        state.processes = vec![alpha, beta];
+        state.lanes_by_repo.insert(
+            "/repos/alpha".into(),
+            vec![
+                test_lane("alpha", "lead"),
+                test_lane("alpha", "sub-1"),
+                test_lane("alpha", "sub-2"),
+            ],
+        );
+        state
+            .lanes_by_repo
+            .insert("/repos/beta".into(), vec![test_lane("beta", "lead")]);
+        // active lane is unpinned alpha/lead
+        state.active_lane_address = Some("alpha/lane/lead".into());
+
+        let spatial = LanesSpatialState::new();
+        let part = partition_repos_and_lanes(&state, &spatial);
+
+        // Q1 + Q3: alpha/sub-1 and beta/lead are pinned
+        let pinned: HashSet<(String, String)> = [
+            ("/repos/alpha".into(), "alpha/lane/sub-1".into()),
+            ("/repos/beta".into(), "beta/lane/lead".into()),
+        ]
+        .into_iter()
+        .collect();
+        let filtered =
+            filter_pinned_from_partition(part, &pinned, state.active_lane_address.as_deref());
+
+        // beta is fully pinned -> dropped from Others
+        assert_eq!(filtered.processing.len(), 1);
+        assert_eq!(filtered.processing[0].repo.path, "/repos/alpha");
+        let remaining_alpha: Vec<String> = filtered.processing[0]
+            .rows
+            .iter()
+            .filter_map(|r| r.lane.as_ref().map(|l| l.address.key()))
+            .collect();
+        assert_eq!(remaining_alpha, vec!["alpha/lane/lead", "alpha/lane/sub-2"]);
+
+        // Focus tree for alpha also drops pinned sub-1 while keeping lead and sub-2
+        let focus = filtered.focus.expect("alpha focus remains");
+        assert_eq!(
+            focus.root_lane.as_ref().map(|l| l.address.key()),
+            Some("alpha/lane/lead".into())
+        );
+        let focus_subs: Vec<String> = focus.sub_lanes.iter().map(|l| l.address.key()).collect();
+        assert_eq!(focus_subs, vec!["alpha/lane/sub-2"]);
+    }
+
+    #[test]
+    fn pinning_lead_keeps_multiple_unpinned_sub_lanes_visible_via_all_rows() {
+        let mut state = SidebarState::default();
+        let mut alpha = RepoPaneState::new("/repos/alpha", "alpha");
+        alpha.state = Some("running".into());
+        state.processes = vec![alpha];
+        state.lanes_by_repo.insert(
+            "/repos/alpha".into(),
+            vec![
+                test_lane("alpha", "lead"),
+                test_lane("alpha", "sub-1"),
+                test_lane("alpha", "sub-2"),
+            ],
+        );
+        // Active lane is pinned lead -> focus cleared so pinned row alone is active
+        state.active_lane_address = Some("alpha/lane/lead".into());
+        let spatial = LanesSpatialState::new();
+        let part = partition_repos_and_lanes(&state, &spatial);
+        let pinned: HashSet<(String, String)> = [("/repos/alpha".into(), "alpha/lane/lead".into())]
+            .into_iter()
+            .collect();
+        let filtered =
+            filter_pinned_from_partition(part, &pinned, state.active_lane_address.as_deref());
+        assert!(filtered.focus.is_none());
+        assert_eq!(filtered.processing.len(), 1);
+        assert_eq!(
+            processings_group_view(&filtered.processing[0], None),
+            ProcessingGroupView::AllRows
+        );
+    }
+
+    #[test]
+    fn pinned_and_others_header_labels_match_spec() {
+        assert_eq!(PINNED_HEADER_LABEL, "PINNED · #1–#8");
+        assert_eq!(OTHERS_HEADER_LABEL, "OTHERS");
     }
 }
