@@ -618,6 +618,43 @@ pub fn browser_content_signature(content: &str) -> u64 {
     hasher.finish()
 }
 
+/// Browser アイテムの署名と表示 URL を 3 分岐で解決する（calculation）。
+/// 1. 中間フレーム (`prev_sig == Some(sig)`): `source_sig` / `pending` を維持し `last_url`（送信済みの新 URL や 302 先）を返す。
+/// 2. 自己 `board_update` エコー到着 (`pending_self_sig == Some(sig)`): `source_sig` を進め `pending` を消し、`last_url` を維持する。
+/// 3. 外部 `board_update` / 初回観測: `pending` を消し、`source_sig = sig` / `last_url = spec_url` に切り替える。
+#[must_use]
+pub(crate) fn apply_browser_source_update(
+    source_sig_by_item: &mut std::collections::HashMap<String, u64>,
+    pending_self_update_sig_by_item: &mut std::collections::HashMap<String, u64>,
+    last_url_by_item: &mut std::collections::HashMap<String, String>,
+    item_id: &str,
+    spec_url: &str,
+    sig: u64,
+) -> String {
+    let prev_sig = source_sig_by_item.get(item_id).copied();
+    let pending_self_sig = pending_self_update_sig_by_item.get(item_id).copied();
+    if prev_sig == Some(sig) {
+        return last_url_by_item
+            .get(item_id)
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| spec_url.to_string());
+    }
+    if pending_self_sig == Some(sig) {
+        pending_self_update_sig_by_item.remove(item_id);
+        source_sig_by_item.insert(item_id.to_string(), sig);
+        return last_url_by_item
+            .get(item_id)
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| spec_url.to_string());
+    }
+    pending_self_update_sig_by_item.remove(item_id);
+    source_sig_by_item.insert(item_id.to_string(), sig);
+    last_url_by_item.insert(item_id.to_string(), spec_url.to_string());
+    spec_url.to_string()
+}
+
 /// `item.content` が外部 `board_update` で書き換わっていなければ直近の表示 URL（ページ内遷移先）を優先し、
 /// 書き換わっていれば新しい `spec_url` を優先する。
 #[must_use]
@@ -2143,12 +2180,28 @@ impl BoardWebViewHost {
             self.hide_browser();
             return;
         }
-        // アイテム切替時は既存 Browser WebView を破棄して新世代で作り直す。
+        // アイテム切替または別オリジンへの外部/強制遷移時は既存 Browser WebView を破棄して新世代で作り直す。
         // 1) 未起動ポート（ECONNREFUSED）時に前サイトが画面に残らない
-        // 2) 別アイテムの履歴が「戻る」で混線しない
+        // 2) 別アイテム・別オリジンの履歴が「戻る」で混線しない
         // 3) 各 WebView が不変 (bound_item_id, bound_epoch) を握るため遅延イベントを誤帰属しない
-        if self.browser_webview.is_some() && self.browser_loaded_item_id.as_deref() != Some(item_id)
-        {
+        let item_changed = self.browser_webview.is_some()
+            && self.browser_loaded_item_id.as_deref() != Some(item_id);
+        let cur_epoch = self.browser_epoch();
+        let already_navigated_here = self
+            .browser_current_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|(cur_id, ev_epoch, cur_url)| {
+                ev_epoch == cur_epoch && cur_id == item_id && cur_url == url
+            });
+        let cross_origin_replace = self.browser_webview.is_some()
+            && !already_navigated_here
+            && self
+                .browser_loaded_url
+                .as_deref()
+                .is_some_and(|prev| !same_browser_origin(prev, url));
+        if item_changed || cross_origin_replace {
             self.teardown_browser();
         }
         if self.browser_webview.is_none() {
@@ -2356,6 +2409,8 @@ pub(crate) struct BoardBrowserState {
     pub(crate) url_input: Option<Entity<CreoInput>>,
     /// item id → 最後に確認した `item.content` の署名（外部 `board_update` で変わったら新 URL を優先）
     pub(crate) source_sig_by_item: std::collections::HashMap<String, u64>,
+    /// item id → URL バーから送信済みで自己 `board_update` エコー待ちの署名（中間フレームの巻き戻し防止）
+    pub(crate) pending_self_update_sig_by_item: std::collections::HashMap<String, u64>,
     /// item id → 直近に表示した正規化 URL（同じ Lane 内で別アイテムへ切り替えて戻った時に復元）
     pub(crate) last_url_by_item: std::collections::HashMap<String, String>,
     /// URL 入力欄に最後にプログラムから同期した `(item_id, url)`
@@ -2371,6 +2426,8 @@ pub(crate) struct BoardBrowserState {
 impl BoardBrowserState {
     pub(crate) fn retain_items(&mut self, alive: &std::collections::HashSet<&str>) {
         self.source_sig_by_item
+            .retain(|id, _| alive.contains(id.as_str()));
+        self.pending_self_update_sig_by_item
             .retain(|id, _| alive.contains(id.as_str()));
         self.last_url_by_item
             .retain(|id, _| alive.contains(id.as_str()));
@@ -3597,40 +3654,24 @@ pub(crate) fn render_board_pane(
             if render_mode == Some(BoardRenderMode::ChildWebView(BoardWebViewKind::Browser)) =>
         {
             let sig = browser_content_signature(&item.content);
-            let prev_sig = shell
-                .board_ui
-                .browser
-                .source_sig_by_item
-                .get(&item.id)
-                .copied();
             match parse_browser_item_spec(&item.content) {
                 Ok(spec) => {
-                    let effective = resolve_browser_display_url(
+                    let effective = apply_browser_source_update(
+                        &mut shell.board_ui.browser.source_sig_by_item,
+                        &mut shell.board_ui.browser.pending_self_update_sig_by_item,
+                        &mut shell.board_ui.browser.last_url_by_item,
+                        &item.id,
                         &spec.url,
                         sig,
-                        prev_sig,
-                        shell
-                            .board_ui
-                            .browser
-                            .last_url_by_item
-                            .get(&item.id)
-                            .map(String::as_str),
                     );
-                    if prev_sig != Some(sig) {
-                        shell
-                            .board_ui
-                            .browser
-                            .source_sig_by_item
-                            .insert(item.id.clone(), sig);
-                        shell
-                            .board_ui
-                            .browser
-                            .last_url_by_item
-                            .insert(item.id.clone(), effective.clone());
-                    }
                     Some(Ok(effective))
                 }
                 Err(reason) => {
+                    shell
+                        .board_ui
+                        .browser
+                        .pending_self_update_sig_by_item
+                        .remove(&item.id);
                     shell
                         .board_ui
                         .browser
@@ -4719,11 +4760,12 @@ impl VpShell {
         }
         self.board_ui.notice = None;
         let updated_content = browser_updated_content(&item.content, &normalized);
-        // 送信と同時に更新後の署名と URL を記録し、302 リダイレクト後に自己 board_update エコーが
-        // 返ってきても元 URL へ巻き戻らないようにする。
+        // `source_sig_by_item` はまだ進めず pending に記録する。
+        // これにより ①エコー到着前の中間フレームでも新 URL を維持し、②即時 302 リダイレクト後の
+        // 自己エコー到着でも 302 先から巻き戻らず、③外部 board_update 到着時だけ切り替わる。
         self.board_ui
             .browser
-            .source_sig_by_item
+            .pending_self_update_sig_by_item
             .insert(item.id.clone(), browser_content_signature(&updated_content));
         self.board_ui
             .browser
@@ -6883,19 +6925,86 @@ mod tests {
             Some("first-item")
         ));
 
-        // 送信直後に 302 リダイレクトで /login へ到達済みの状態で、自己 board_update エコーが
-        // 返ってきても source_sig が一致するため /login から元 URL へ巻き戻らない。
-        let submitted_url = "http://localhost:3000/dashboard";
-        let updated_content = browser_updated_content("http://localhost:3000/", submitted_url);
-        let echo_sig = browser_content_signature(&updated_content);
+        // 6 ステップ遷移検証:
+        // ① 初期 old_sig → ② URL バー確定 (pending_self_sig = new_sig, last_url = new_url)
+        // → ③ 中間描画フレーム (snapshot はまだ old_sig) でも new_url 維持
+        // → ④ 即時 302 リダイレクト (last_url = login_url)
+        // → ⑤ 自己エコー到着 (new_sig) でも login_url 維持 & pending 解消
+        // → ⑥ 外部 board_update (ext_sig) 到着で ext_url へ切替
+        let mut source_sig_by_item = std::collections::HashMap::new();
+        let mut pending_self_update_sig_by_item = std::collections::HashMap::new();
+        let mut last_url_by_item = std::collections::HashMap::new();
+
+        let item_id = "b1";
+        let old_url = "http://localhost:3000/";
+        let old_sig = browser_content_signature(old_url);
+        let new_url = "http://localhost:3000/dashboard";
+        let new_content = browser_updated_content(old_url, new_url);
+        let new_sig = browser_content_signature(&new_content);
+        let login_url = "http://localhost:3000/login";
+        let ext_url = "http://localhost:5173/";
+        let ext_sig = browser_content_signature(ext_url);
+
+        // ① 初期描画
         assert_eq!(
-            resolve_browser_display_url(
-                submitted_url,
-                echo_sig,
-                Some(echo_sig),
-                Some("http://localhost:3000/login")
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                old_url,
+                old_sig,
             ),
-            "http://localhost:3000/login"
+            old_url
+        );
+        // ② URL バー確定（submit_browser_url_bar 相当）
+        pending_self_update_sig_by_item.insert(item_id.to_string(), new_sig);
+        last_url_by_item.insert(item_id.to_string(), new_url.to_string());
+        // ③ 直後の中間描画フレーム（board_snapshots がまだ old_sig）
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                old_url,
+                old_sig,
+            ),
+            new_url
+        );
+        assert_eq!(pending_self_update_sig_by_item.get(item_id), Some(&new_sig));
+        // ④ 即時 302 リダイレクト
+        last_url_by_item.insert(item_id.to_string(), login_url.to_string());
+        // ⑤ 自己 board_update エコー到着（new_sig）
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                new_url,
+                new_sig,
+            ),
+            login_url
+        );
+        assert_eq!(source_sig_by_item.get(item_id), Some(&new_sig));
+        assert!(!pending_self_update_sig_by_item.contains_key(item_id));
+        // ⑥ 外部 board_update 到着（ext_sig）
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                ext_url,
+                ext_sig,
+            ),
+            ext_url
+        );
+        assert_eq!(source_sig_by_item.get(item_id), Some(&ext_sig));
+        assert_eq!(
+            last_url_by_item.get(item_id).map(String::as_str),
+            Some(ext_url)
         );
     }
 
