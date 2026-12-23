@@ -422,7 +422,7 @@ fn restored_pane_content(content_type: Option<&str>, content: String) -> Content
     match content_type {
         Some("html") => Content::Html(content),
         Some("log") => Content::Log(content),
-        Some("url") => Content::Url(content),
+        Some("url") | Some("browser") => Content::Url(content),
         Some("drawio") => Content::Drawio {
             xml: content,
             source_path: None,
@@ -455,6 +455,10 @@ mod restored_pane_content_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        assert!(matches!(
+            restored_pane_content(Some("browser"), "http://localhost:3000".into()),
+            Content::Url(_)
+        ));
         assert!(matches!(
             restored_pane_content(Some("nope"), "x".into()),
             Content::Markdown(_)

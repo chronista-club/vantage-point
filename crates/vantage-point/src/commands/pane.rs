@@ -170,7 +170,7 @@ pub fn content_from_format(format: &str, body: String, source_path: Option<Strin
     match format {
         "html" => Content::Html(body),
         "log" => Content::Log(body),
-        "url" => Content::Url(body),
+        "url" | "browser" => Content::Url(body),
         "drawio" => Content::Drawio {
             xml: body,
             source_path,
@@ -312,6 +312,10 @@ mod tests {
         ));
         assert!(matches!(
             content_from_format("url", "x".into(), None),
+            Content::Url(_)
+        ));
+        assert!(matches!(
+            content_from_format("browser", "http://localhost:3000".into(), None),
             Content::Url(_)
         ));
         assert!(matches!(

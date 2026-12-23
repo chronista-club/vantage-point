@@ -969,7 +969,7 @@ pub(crate) fn render_workspace(
     };
 
     let main_content: AnyElement = if board_open {
-        let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, cx);
+        let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, window, cx);
         if let Some(body) = body {
             div()
                 .flex_1()

@@ -22,13 +22,13 @@ fn validate_board_scope(scope: Option<&str>) -> Result<Option<String>, McpError>
 pub struct ShowParams {
     /// Content to display
     #[schemars(
-        description = "Content to display (markdown, html, plain text, draw.io <mxfile> XML, or an image data: URI thumbnail for content_type='image'). For content_type='drawio' you may pass an empty string together with source_path to read the file."
+        description = "Content to display (markdown, html, plain text, a URL or JSON {\"url\":...,\"title\":...} for content_type='browser'/'url', draw.io <mxfile> XML, or an image data: URI thumbnail for content_type='image'). For content_type='drawio' you may pass an empty string together with source_path to read the file."
     )]
     pub content: String,
 
-    /// Content type (markdown, html, log, url, drawio, image)
+    /// Content type (markdown, html, log, browser, url, drawio, image)
     #[schemars(
-        description = "Content type: 'markdown' (default), 'html', 'log', 'url' (display a web page in an iframe), 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app), or 'image' (a local image rendered natively in GPUI; pass a downscaled data:image/*;base64,... thumbnail up to 1 MiB in content and an optional absolute image file path in source_path). Use 'markdown' for reports, tables and documents (rendered natively in GPUI). Use 'html' for a UI-First Blueprint / interactive visual mock: Vantage Point auto-injects the `--color-*` theme variables, so <style>, <script> and inline SVG are all allowed."
+        description = "Content type: 'markdown' (default), 'html', 'log', 'browser' (or 'url'; display an http(s) web page or localhost dev server inside the board's dedicated Browser WebView with navigation bar), 'drawio' (a draw.io <mxfile> XML diagram; the board shows its pages as SVG and can open the source file in the draw.io app), or 'image' (a local image rendered natively in GPUI; pass a downscaled data:image/*;base64,... thumbnail up to 1 MiB in content and an optional absolute image file path in source_path). Use 'markdown' for reports, tables and documents (rendered natively in GPUI). Use 'html' for a UI-First Blueprint / interactive visual mock: Vantage Point auto-injects the `--color-*` theme variables, so <style>, <script> and inline SVG are all allowed."
     )]
     pub content_type: Option<String>,
 
@@ -129,12 +129,14 @@ pub struct UpdateParams {
     pub id: String,
 
     /// New content
-    #[schemars(description = "The new content (markdown, html, or plain text)")]
+    #[schemars(
+        description = "The new content (markdown, html, plain text, or URL / JSON {\"url\":...,\"title\":...} for browser/url)"
+    )]
     pub content: String,
 
     /// Content type
     #[schemars(
-        description = "Content type: 'markdown', 'html', or 'log'. Omit to keep the item's current type (only pass this when you intend to change how the content is rendered). 'markdown' is for reports, tables and documents; 'html' is for a UI-First Blueprint / interactive visual mock (the `--color-*` theme variables are auto-injected; <style>, <script> and inline SVG are allowed)."
+        description = "Content type: 'markdown', 'html', 'log', 'browser', 'url', 'drawio', or 'image'. Omit to keep the item's current type (only pass this when you intend to change how the content is rendered). 'markdown' is for reports, tables and documents; 'html' is for a UI-First Blueprint / interactive visual mock (the `--color-*` theme variables are auto-injected; <style>, <script> and inline SVG are allowed); 'browser' (or 'url') renders an http(s) URL or local dev server inside the dedicated Browser WebView."
     )]
     pub content_type: Option<String>,
 
@@ -215,7 +217,7 @@ fn format_board_item_for_read_board(it: &serde_json::Value, cursor: Option<&str>
 impl VantageMcp {
     /// Show content in the browser viewer
     #[tool(
-        description = "Pin content to the current lane's board. Use 'markdown' for reports, tables and documents (pure GPUI rendering) and 'html' for a UI-First Blueprint / interactive visual mock (Vantage Point auto-injects the `--color-*` theme variables; <style>, <script> and inline SVG are allowed). Use content_type='url' to embed a web page in an iframe, and content_type='drawio' (with source_path when it comes from a file) for draw.io diagrams."
+        description = "Pin content to the current lane's board. Use 'markdown' for reports, tables and documents (pure GPUI rendering) and 'html' for a UI-First Blueprint / interactive visual mock (Vantage Point auto-injects the `--color-*` theme variables; <style>, <script> and inline SVG are allowed). Use content_type='browser' (or 'url') to open an http(s) web page or local dev server in the board's dedicated Browser WebView, and content_type='drawio' (with source_path when it comes from a file) for draw.io diagrams."
     )]
     async fn show(
         &self,

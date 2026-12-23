@@ -132,6 +132,11 @@ pub enum AppEvent {
     BoardCreoOpen {
         memory_id: String,
     },
+    /// Board の Browser 子 WebView がページ遷移した（URL バー同期と item 別 URL 保持用）
+    BoardBrowserNavigated {
+        item_id: String,
+        url: String,
+    },
     BoardRead {
         repo_path: String,
         lane: Option<String>,

@@ -523,13 +523,14 @@ impl rmcp::ServerHandler for VantageMcp {
         // ServerConfig は non_exhaustive のため、struct literal でなく Default から field を設定する。
         let mut info = ServerConfig::default();
         info.instructions = Some(
-            "Vantage Point Process - Pin rich content (markdown, HTML, images) to the board (Board). \
+            "Vantage Point Process - Pin rich content (markdown, HTML, images, browser URLs) to the board (Board). \
              Use 'capture_window' to take a PNG screenshot of the GUI window (viewable with Read tool), \
              'show' to pin content to the board, 'clear' to clear the board, \
              and 'restart' to restart the Process.\n\n\
              When using 'show', prefer content_type='markdown' as the default format. \
              Markdown renders well on the board and is easy to read. \
-             Use content_type='html' only when you need precise visual layout (dashboards, diagrams with colors, interactive elements).".into()
+             Use content_type='html' only when you need precise visual layout (dashboards, diagrams with colors, interactive elements), \
+             and content_type='browser' (or 'url') to preview an http(s) URL or local dev server inside the board's Browser WebView.".into()
         );
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info

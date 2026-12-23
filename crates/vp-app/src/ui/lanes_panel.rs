@@ -3147,7 +3147,7 @@ fn drain_sync_local_urls_result(shell: &mut VpShell) {
     }
 }
 
-fn load_local_urls(
+pub(crate) fn load_local_urls(
     shell: &mut VpShell,
     repo_path: String,
     address: String,
