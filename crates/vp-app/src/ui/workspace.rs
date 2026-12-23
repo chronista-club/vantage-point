@@ -1001,6 +1001,7 @@ pub(crate) fn render_workspace(
         }
     } else {
         shell.board_ui.clear_image_viewer(cx);
+        shell.board_ui.teardown_browser();
         shell.board_ui.hide_webview();
         body.expect("workspace body is always rendered when board is closed")
     };

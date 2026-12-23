@@ -945,8 +945,12 @@ impl VpShell {
                 } => {
                     board_pane::settle_creo_pending(&mut self.board_ui.creo_pending, method, id);
                 }
-                AppEvent::BoardBrowserNavigated { item_id, url } => {
-                    self.on_board_browser_navigated(item_id, url);
+                AppEvent::BoardBrowserNavigated {
+                    item_id,
+                    epoch,
+                    url,
+                } => {
+                    self.on_board_browser_navigated(item_id, *epoch, url);
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
@@ -1113,6 +1117,7 @@ impl VpShell {
         self.ui.viewing_lanes_section = next == NavSection::Lanes;
         if next != NavSection::Lanes {
             self.board_ui.clear_image_viewer(cx);
+            self.board_ui.teardown_browser();
             self.board_ui.hide_webview();
             self.lane_hud.dismiss_now();
         }

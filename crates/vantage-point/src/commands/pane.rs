@@ -18,7 +18,7 @@ pub enum PaneCommands {
         /// Board が元ファイルを draw.io で開けるよう絶対 path も渡す
         #[arg(long, value_name = "PATH")]
         file: Option<std::path::PathBuf>,
-        /// コンテンツ形式: markdown（デフォルト）, html, log, url, drawio
+        /// コンテンツ形式: markdown（デフォルト）, html, log, browser, url, drawio
         #[arg(long, short)]
         format: Option<String>,
         /// 表示先ペインID（デフォルト: main）
