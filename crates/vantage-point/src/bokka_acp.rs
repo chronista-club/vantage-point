@@ -2425,6 +2425,13 @@ fn sync_selected_model(
                 .or_else(|| choices.first().cloned());
             session.model_explicit = false;
         }
+    } else if session
+        .model
+        .as_deref()
+        .is_some_and(|m| chat_model_rank(m).is_none())
+    {
+        session.model = None;
+        session.model_explicit = false;
     }
     session.model.clone()
 }
@@ -2583,7 +2590,9 @@ pub async fn run_with_transport(
                         CONFIG_ID_MODEL => {
                             let (_, models) = state.resolve_endpoint_and_models().await;
                             let sorted = sorted_chat_models(&models);
-                            if !sorted.is_empty() && !sorted.iter().any(|m| m == &value) {
+                            if chat_model_rank(&value).is_none()
+                                || (!sorted.is_empty() && !sorted.iter().any(|m| m == &value))
+                            {
                                 let _ = responder.respond_with_error(
                                     Error::invalid_params()
                                         .data(format!("利用できないモデルです: {value}")),
@@ -4054,6 +4063,19 @@ profile "coder-qwen" label="コードQwen" model="qwen3-8b" system="CODER_QWEN"
             sync_selected_model(&mut s3, &models, coder).as_deref(),
             Some("plamo-3-chat")
         );
+
+        // 汎用チャット候補が空でも翻訳専用モデルの保存済み選択はクリアする
+        let mut s4 = SessionFile::with_profile(
+            "s4",
+            Some("plamo-2-translate".to_string()),
+            Some("coder".to_string()),
+        );
+        s4.model_explicit = true;
+        assert_eq!(
+            sync_selected_model(&mut s4, &["plamo-2-translate".to_string()], coder),
+            None
+        );
+        assert!(!s4.model_explicit);
         assert!(s3.model_explicit);
     }
 

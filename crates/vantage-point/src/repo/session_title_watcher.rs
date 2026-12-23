@@ -145,7 +145,7 @@ pub(crate) fn validate_loopback_base_url(raw: &str) -> Option<url::Url> {
 }
 
 /// `/v1/models` の一覧からチャットモデルを選択する（PLaMo-3 chat / instruct 第一、Qwen / Gemma 次点、
-/// 翻訳専用 PLaMo は最後。正本は `vp_bokka::resident::chat_model_rank`）。
+/// 翻訳専用モデルは除外。正本は `vp_bokka::resident::chat_model_rank`）。
 pub(crate) fn select_chat_model(models: &[String]) -> Option<String> {
     vp_bokka::resident::select_chat_model(models)
 }

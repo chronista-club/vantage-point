@@ -1,8 +1,8 @@
 //! 歩荷くんの常駐ローカル推論（`bokka-resident`）— モデル順位・backend 計画・状態ファイル。
 //!
 //! - **loopback 厳守**: 推論先は `127.0.0.1` / `localhost` / `::1` だけ。会話をクラウドへ出さない。
-//! - **PLaMo 第一**: 国産 PLaMo の chat / instruct を第一選択、Qwen / Gemma 等は次点。翻訳専用 PLaMo は
-//!   命名に向かないので最後に回す。
+//! - **PLaMo 第一**: 国産 PLaMo の chat / instruct を第一選択、Qwen / Gemma 等は次点。翻訳専用モデル
+//!   （`translate`）は汎用チャット・自動命名で空応答になりやすいため除外する。
 //! - **既存と共存**: `VP_BOKKA_INFER_URL` や稼働中の LM Studio（`:1234`）があればそれを使い、無い時だけ
 //!   `llama-server` で `.gguf` を loopback 専用ポートに常駐させる（[`supervisor`]）。
 //!
@@ -88,30 +88,32 @@ pub fn is_embedding_model_id(id: &str) -> bool {
         || lower.contains("rerank")
 }
 
-fn is_translate_model(lower: &str) -> bool {
-    lower.contains("translate")
+/// 翻訳専用モデル（`plamo-2-translate` / `pfnet/plamo-3-translate-2b` 等）の id か。
+/// 翻訳専用テンプレートのため汎用チャット・自動命名では空応答になりやすい。
+#[must_use]
+pub fn is_translation_model_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("translate")
 }
 
-/// チャット（命名）に使うモデルの順位。小さいほど優先、`None` はチャットに使わない。
+/// チャット（命名・対話・比較）に使うモデルの順位。小さいほど優先、`None` は汎用チャットに使わない。
 ///
 /// 0. PLaMo-3 の chat / instruct / sft（第一選択）
 /// 1. その他の PLaMo（翻訳専用を除く）
 /// 2. Qwen / Gemma（次点のフォールバック）
 /// 3. その他のチャットモデル
-/// 4. 翻訳専用の PLaMo（命名の指示に従いにくいので最後）
 ///
-/// Embedding / rerank 系と `mmproj`（視覚投影器）は除外（`None`）。
+/// Embedding / rerank 系・`mmproj`（視覚投影器）・翻訳専用モデル（`translate`）は除外（`None`）。
 #[must_use]
 pub fn chat_model_rank(id: &str) -> Option<u8> {
     let lower = id.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains("mmproj") || is_embedding_model_id(&lower) {
+    if lower.is_empty()
+        || lower.contains("mmproj")
+        || is_embedding_model_id(&lower)
+        || is_translation_model_id(&lower)
+    {
         return None;
     }
-    let plamo = lower.contains("plamo");
-    if plamo && is_translate_model(&lower) {
-        return Some(4);
-    }
-    if plamo {
+    if lower.contains("plamo") {
         let gen3 = lower.contains("plamo-3") || lower.contains("plamo3");
         let chatty = lower.contains("chat") || lower.contains("instruct") || lower.contains("sft");
         return Some(if gen3 && chatty { 0 } else { 1 });
@@ -212,10 +214,11 @@ pub fn match_server_model_rank(server_id: &str, hint: &str) -> Option<u8> {
     let server_lower = server.to_ascii_lowercase();
     let hint_lower = hint.to_ascii_lowercase();
 
-    // embedding / rerank / mmproj のクロス誤マッチを禁止
+    // embedding / rerank / mmproj / translate のクロス誤マッチを禁止
     if is_embedding_model_id(&server_lower) != is_embedding_model_id(&hint_lower)
         || server_lower.contains("rerank") != hint_lower.contains("rerank")
         || server_lower.contains("mmproj") != hint_lower.contains("mmproj")
+        || is_translation_model_id(&server_lower) != is_translation_model_id(&hint_lower)
     {
         return None;
     }
@@ -262,7 +265,7 @@ pub fn match_server_model_rank(server_id: &str, hint: &str) -> Option<u8> {
 }
 
 /// `/v1/models` の候補からヒントに最もよく一致するチャット可能モデル ID を解決する（単一正本）。
-/// `embedding` / `rerank` / `mmproj` は対象外。
+/// `embedding` / `rerank` / `mmproj` / 翻訳専用モデル（`translate`）は対象外。
 #[must_use]
 pub fn resolve_chat_model_id(available: &[String], hint: &str) -> Option<String> {
     available
@@ -312,22 +315,51 @@ pub fn default_gguf_roots(home: Option<&Path>, models_dir: Option<&Path>) -> Vec
     roots
 }
 
-/// root 以下の `.gguf` を探し、チャット順位（PLaMo 第一）→ 小さい順に並べる。
-/// mmproj（画像の投影器）と embedding 用は除く。symlink は辿らない。
+/// `overview` 表示用の `.gguf` 順位。
+/// 汎用チャットモデル（`0..=3`）に加えて翻訳専用 `.gguf` も末尾（`4`）で残し、
+/// `mmproj`（画像の投影器）と embedding / rerank のみ除外する。
+fn gguf_rank_for_overview(name: &str) -> Option<u8> {
+    if let Some(r) = chat_model_rank(name) {
+        return Some(r);
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    if !lower.is_empty()
+        && !lower.contains("mmproj")
+        && !is_embedding_model_id(&lower)
+        && is_translation_model_id(&lower)
+    {
+        return Some(4);
+    }
+    None
+}
+
+/// root 以下の汎用チャット用 `.gguf` を探し、チャット順位（PLaMo 第一）→ 小さい順に並べる。
+/// `mmproj`（画像の投影器）・embedding / rerank・翻訳専用モデル（`translate`）は除く。symlink は辿らない。
 #[must_use]
 pub fn discover_gguf(roots: &[PathBuf]) -> Vec<GgufCandidate> {
     let mut out = Vec::new();
     let mut visited = 0usize;
     for root in roots {
-        walk_gguf(root, 0, &mut out, &mut visited);
+        walk_gguf(root, 0, &mut out, &mut visited, false);
     }
     sort_gguf_candidates(&mut out);
     out
 }
 
-/// 単一ファイルがチャット用 `.gguf` として有効なら [`GgufCandidate`] を組む（`mmproj`・embedding は除外）。
+/// root 以下の `.gguf` を一覧表示（`overview`）向けに探し、チャット順位 → 翻訳専用（末尾）→ 小さい順に並べる。
+/// `mmproj`（画像の投影器）と embedding / rerank のみ除く。symlink は辿らない。
 #[must_use]
-pub fn gguf_candidate_from_path(path: &Path) -> Option<GgufCandidate> {
+pub fn discover_gguf_for_overview(roots: &[PathBuf]) -> Vec<GgufCandidate> {
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    for root in roots {
+        walk_gguf(root, 0, &mut out, &mut visited, true);
+    }
+    sort_gguf_candidates(&mut out);
+    out
+}
+
+fn gguf_candidate_from_path_inner(path: &Path, include_translation: bool) -> Option<GgufCandidate> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -354,7 +386,11 @@ pub fn gguf_candidate_from_path(path: &Path) -> Option<GgufCandidate> {
     } else {
         format!("{parent}/{stem}")
     };
-    chat_model_rank(&name)?;
+    if include_translation {
+        gguf_rank_for_overview(&name)?;
+    } else {
+        chat_model_rank(&name)?;
+    }
     Some(GgufCandidate {
         path: path.to_path_buf(),
         name,
@@ -362,7 +398,20 @@ pub fn gguf_candidate_from_path(path: &Path) -> Option<GgufCandidate> {
     })
 }
 
-fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<GgufCandidate>, visited: &mut usize) {
+/// 単一ファイルが汎用チャット用 `.gguf` として有効なら [`GgufCandidate`] を組む
+/// （`mmproj`・embedding / rerank・翻訳専用モデルは除外）。
+#[must_use]
+pub fn gguf_candidate_from_path(path: &Path) -> Option<GgufCandidate> {
+    gguf_candidate_from_path_inner(path, false)
+}
+
+fn walk_gguf(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<GgufCandidate>,
+    visited: &mut usize,
+    include_translation: bool,
+) {
     if depth > GGUF_MAX_DEPTH {
         return;
     }
@@ -379,20 +428,20 @@ fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<GgufCandidate>, visited: &m
             continue;
         };
         if meta.is_dir() {
-            walk_gguf(&path, depth + 1, out, visited);
+            walk_gguf(&path, depth + 1, out, visited, include_translation);
             continue;
         }
-        if let Some(cand) = gguf_candidate_from_path(&path) {
+        if let Some(cand) = gguf_candidate_from_path_inner(&path, include_translation) {
             out.push(cand);
         }
     }
 }
 
-/// 順位 → サイズの小さい順（同順位なら軽い方が常駐向き）→ 名前。
+/// 順位（汎用チャット `0..=3` → 翻訳専用 `4`）→ サイズの小さい順 → 名前。
 pub fn sort_gguf_candidates(list: &mut [GgufCandidate]) {
     list.sort_by(|a, b| {
-        let ra = chat_model_rank(&a.name).unwrap_or(u8::MAX);
-        let rb = chat_model_rank(&b.name).unwrap_or(u8::MAX);
+        let ra = gguf_rank_for_overview(&a.name).unwrap_or(u8::MAX);
+        let rb = gguf_rank_for_overview(&b.name).unwrap_or(u8::MAX);
         ra.cmp(&rb)
             .then(a.bytes.cmp(&b.bytes))
             .then(a.name.cmp(&b.name))
@@ -1082,15 +1131,19 @@ mod tests {
             select_chat_model(&s(&["openai/gpt-oss-20b", "gemma-3-4b"])).as_deref(),
             Some("gemma-3-4b")
         );
-        // 翻訳専用 PLaMo しか無い時は他のチャットモデルを優先する。
+        // 翻訳専用モデルは汎用チャット選択から除外される。
         assert_eq!(
             select_chat_model(&s(&["plamo-2-translate", "llama-3.2-3b"])).as_deref(),
             Some("llama-3.2-3b")
         );
-        assert_eq!(
-            select_chat_model(&s(&["plamo-2-translate"])).as_deref(),
-            Some("plamo-2-translate")
-        );
+        assert_eq!(select_chat_model(&s(&["plamo-2-translate"])), None);
+        assert_eq!(chat_model_rank("plamo-2-translate"), None);
+        assert_eq!(chat_model_rank("pfnet/plamo-3-translate-2b"), None);
+        assert_eq!(chat_model_rank("plamo-3-translate-0.8b-GGUF"), None);
+        assert!(is_translation_model_id("plamo-2-translate"));
+        assert!(is_translation_model_id("pfnet/plamo-3-translate-2b"));
+        assert!(is_translation_model_id("PLaMo-3-TRANSLATE-0.8b-GGUF"));
+        assert!(!is_translation_model_id("pfnet/plamo-3-0.8b-fin-instruct"));
         assert_eq!(select_chat_model(&s(&["bge-m3", "text-embedding-3"])), None);
         assert_eq!(chat_model_rank("pfnet/plamo-3-0.8b-fin-instruct"), Some(0));
     }
@@ -1166,18 +1219,28 @@ mod tests {
         );
         mk("x/readme.md", 1);
 
-        let found = discover_gguf(&[root, tmp.path().join("missing")]);
+        let found = discover_gguf(&[root.clone(), tmp.path().join("missing")]);
         let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
             names,
             vec![
                 "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
                 "Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M",
-                "plamo-2-translate-gguf/plamo-2-translate-Q6_K",
             ]
         );
         assert_eq!(found[0].alias(), "Way-plamo3-Q4_K_M");
         assert_eq!(found[0].bytes, 30);
+
+        let overview_found = discover_gguf_for_overview(&[root, tmp.path().join("missing")]);
+        let overview_names: Vec<&str> = overview_found.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            overview_names,
+            vec![
+                "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
+                "Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M",
+                "plamo-2-translate-gguf/plamo-2-translate-Q6_K",
+            ]
+        );
     }
 
     fn base_inputs() -> PlanInputs {
@@ -1490,6 +1553,11 @@ mod tests {
         );
         // 空 GGUF 親（"-gguf/x"）も親照合に使わない
         assert_eq!(match_server_model_rank("other", "-gguf/x"), None);
+        // 翻訳専用と非翻訳モデルのクロス誤マッチを禁止
+        assert_eq!(
+            match_server_model_rank("plamo-3-translate-2b", "plamo-3-2b"),
+            None
+        );
 
         // resolve_chat_model_id は完全一致を quant 一致より優先し、embedding / mmproj / rerank を除外
         let avail = s(&[

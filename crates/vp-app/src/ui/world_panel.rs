@@ -188,9 +188,8 @@ impl WorldPanelState {
         };
         ov.models
             .iter()
-            .filter(|row| row.pill == vp_bokka::overview::ModelPill::Active)
+            .filter(|row| super::bokka_models::is_lab_selectable_row(row))
             .map(super::bokka_models::model_lab_key)
-            .filter(|key| vp_bokka::resident::chat_model_rank(key).is_some())
             .collect()
     }
 

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{BokkaConfig, PinEntry};
 use crate::resident::{
-    GgufCandidate, ResidentState, ResidentStatus, default_gguf_roots, discover_gguf,
+    GgufCandidate, ResidentState, ResidentStatus, default_gguf_roots, discover_gguf_for_overview,
 };
 use crate::roles::{BokkaRole, RoleStates};
 use crate::store::LocalModelEntry;
@@ -347,7 +347,7 @@ pub fn load_overview(
     };
     let roles = RoleStates::from_entries(&cfg.roles);
     let local = crate::store::list_models(&env.models_dir).unwrap_or_default();
-    let gguf = discover_gguf(&default_gguf_roots(home, None));
+    let gguf = discover_gguf_for_overview(&default_gguf_roots(home, None));
     let mut resident = crate::resident::read_status(state_dir);
     if let Some(st) = resident.as_mut() {
         let _ = crate::resident::normalize_status_liveness(st);

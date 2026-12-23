@@ -803,6 +803,11 @@ pub(crate) fn resolve_chat_model_with_hint(
 
     let trimmed_override = preferred_override.map(str::trim).filter(|s| !s.is_empty());
     if let Some(ov) = trimmed_override {
+        if vp_bokka::resident::is_translation_model_id(ov) {
+            return Err(format!(
+                "指定モデル「{ov}」は翻訳専用モデルのため汎用チャットには使用できません。{unloaded_hint}"
+            ));
+        }
         if let Some(matched) = vp_bokka::resident::resolve_chat_model_id(available_models, ov) {
             return Ok(matched);
         }
@@ -2100,7 +2105,15 @@ pub(crate) fn render_bokka_chat_page(
                         .is_generating_message(&session.id, &msg.id);
                     let key = (session.id.clone(), msg.id.clone());
                     let recall_expanded = shell.bokka_chat.expanded_recall_msgs.contains(&key);
-                    render_message_card(&session.id, msg, is_streaming, recall_expanded, &theme, cx)
+                    let card = render_message_card(
+                        &session.id,
+                        msg,
+                        is_streaming,
+                        recall_expanded,
+                        &theme,
+                        cx,
+                    );
+                    super::bokka_models::bokka_scroll_child_wrapper(card).into_any_element()
                 })
                 .collect();
             CreoScrollList::new("bokka-chat-timeline")
@@ -2124,21 +2137,13 @@ pub(crate) fn render_bokka_chat_page(
     // 入力エリア
     let composer = render_composer(shell, generating, generating_in_other_session, &theme, cx);
 
-    let mut page = div().size_full().flex().flex_col().min_h_0().child(header);
+    let mut page = super::world_center::world_center_page_shell().child(header);
     if let Some(bar) = session_bar {
         page = page.child(bar);
     }
-    page.child(
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(timeline),
-    )
-    .child(composer)
-    .into_any_element()
+    page.child(super::world_center::world_center_scroll_body_host().child(timeline))
+        .child(composer)
+        .into_any_element()
 }
 
 fn render_session_bar(
@@ -2418,12 +2423,25 @@ fn render_empty_state(
     }
 
     div()
-        .size_full()
+        .id("bokka-chat-empty-scroll")
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .overflow_y_scroll()
         .flex()
-        .items_center()
-        .justify_center()
-        .p(logical_px(tokens::SPACING_XL))
-        .child(card)
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .min_h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(logical_px(tokens::SPACING_XL))
+                .child(card),
+        )
         .into_any_element()
 }
 
@@ -3139,6 +3157,11 @@ mod tests {
         assert!(resolve_chat_model(&available, Some("pfnet/plamo-embedding-1b")).is_err());
         assert!(resolve_chat_model(&available, Some("mmproj-model-f16")).is_err());
         assert!(resolve_chat_model(&available, Some("bge-reranker-base")).is_err());
+        // 翻訳専用モデルは「未ロード」ではなく翻訳専用であることを明示して拒否
+        let err_translate =
+            resolve_chat_model(&available, Some("plamo-2-translate")).expect_err("must reject");
+        assert!(err_translate.contains("翻訳専用モデル"));
+        assert!(err_translate.contains("汎用チャットには使用できません"));
         // 空白のみは無効扱い（通常解決へフォールバック）
         assert_eq!(
             resolve_chat_model(&available, Some("   ")).as_deref(),

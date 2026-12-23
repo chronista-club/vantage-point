@@ -13,9 +13,9 @@ use std::time::Instant;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList,
-    CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
-    SurfaceElevation, SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
+    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, CreoSwitch, CreoSwitchSize,
+    CreoTheme, PresenceDot, PresenceState, SurfaceElevation, SurfacePadding, logical_px, to_hsla,
+    to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
@@ -413,16 +413,50 @@ pub(crate) fn reconcile_lanes_after_load(
     plan
 }
 
-/// モデル一覧を Chat 系 / Embedding 系に分ける（単一正本: `bokka_models::is_embed_model_row`）。
-/// `mmproj` 等のチャット非対応・非 Embedding 行はどちらからも除外する。
+/// World Center の最外枠コンテナ。
+/// `CreoEdgeShell` 内で `error_banner` 共存時も 100% 超過せず、子に縦方向の flex 高さを配る。
+#[must_use]
+pub(crate) fn world_center_page_shell() -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+/// `CreoScrollList`（自身に `min_h_0` を持たず `flex_1` のみ）を直接包むホストコンテナ。
+/// `display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden` を満たす。
+#[must_use]
+pub(crate) fn world_center_scroll_body_host() -> gpui::Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
+/// モデル一覧を Chat 系（翻訳専用を含む） / Embedding 系に分ける。
+/// `mmproj` 等の補助ファイルと空名行はどちらからも除外する。
+/// 翻訳専用モデルは `Models` タブで見えるよう Chat 系に残し、選択ガード側で非活性化する。
 #[must_use]
 pub(crate) fn split_models_by_kind(models: &[ModelRow]) -> (Vec<&ModelRow>, Vec<&ModelRow>) {
     let mut chat = Vec::new();
     let mut embed = Vec::new();
     for row in models {
+        let key = super::bokka_models::model_lab_key(row);
         if super::bokka_models::is_embed_model_row(row) {
             embed.push(row);
-        } else if chat_model_rank(&super::bokka_models::model_lab_key(row)).is_some() {
+        } else if !key.trim().is_empty()
+            && !super::bokka_models::is_mmproj_model_row(row)
+            && (super::bokka_models::is_translation_model_row(row)
+                || chat_model_rank(&key).is_some())
+        {
             chat.push(row);
         }
     }
@@ -654,53 +688,68 @@ fn render_world_lane_empty(
             })),
     );
 
-    div()
-        .flex_1()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(logical_px(tokens::SPACING_XL))
+    world_center_page_shell()
         .child(
-            CreoSurface::new()
-                .elevation(SurfaceElevation::Card)
-                .padding(SurfacePadding::L)
-                .map_div(|d| {
-                    d.max_w(logical_px(500.0))
-                        .flex()
-                        .flex_col()
-                        .gap(logical_px(tokens::SPACING_S))
-                })
+            div()
+                .id("world-center-lane-empty-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
                 .child(
                     div()
+                        .w_full()
+                        .min_h_full()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(logical_px(tokens::SPACING_S))
+                        .justify_center()
+                        .p(logical_px(tokens::SPACING_XL))
                         .child(
-                            CreoIcon::new(CreoIconName::Robot)
-                                .size(CreoIconSize::Custom(logical_px(20.0)))
-                                .color(to_hsla(theme.text_secondary)),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_L))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(to_rgba(theme.text_primary))
-                                .child(SharedString::from(title)),
-                        )
-                        .child(
-                            CreoPill::new(world_agent_status_label(false))
-                                .variant(CreoPillVariant::Neutral)
-                                .size(CreoPillSize::S),
+                            CreoSurface::new()
+                                .elevation(SurfaceElevation::Card)
+                                .padding(SurfacePadding::L)
+                                .map_div(|d| {
+                                    d.max_w(logical_px(500.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(logical_px(tokens::SPACING_S))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(logical_px(tokens::SPACING_S))
+                                        .child(
+                                            CreoIcon::new(CreoIconName::Robot)
+                                                .size(CreoIconSize::Custom(logical_px(20.0)))
+                                                .color(to_hsla(theme.text_secondary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_L))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(to_rgba(theme.text_primary))
+                                                .child(SharedString::from(title)),
+                                        )
+                                        .child(
+                                            CreoPill::new(world_agent_status_label(false))
+                                                .variant(CreoPillVariant::Neutral)
+                                                .size(CreoPillSize::S),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                        .text_color(to_rgba(theme.text_secondary))
+                                        .child(description),
+                                )
+                                .child(actions),
                         ),
-                )
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .text_color(to_rgba(theme.text_secondary))
-                        .child(description),
-                )
-                .child(actions),
+                ),
         )
         .into_any_element()
 }
@@ -786,22 +835,16 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
     ensure_title_outcomes(shell, cx);
 
     let (chat_models, _embed_models) = split_models_by_kind(&overview.models);
-    let chat_keys: Vec<String> = chat_models
-        .iter()
-        .map(|row| super::bokka_models::model_lab_key(row))
-        .filter(|key| chat_model_rank(key).is_some())
-        .collect();
     let active_chat_keys: Vec<String> = chat_models
         .iter()
-        .filter(|row| row.pill == vp_bokka::overview::ModelPill::Active)
+        .filter(|row| super::bokka_models::is_lab_selectable_row(row))
         .map(|row| super::bokka_models::model_lab_key(row))
-        .filter(|key| chat_model_rank(key).is_some())
         .collect();
     if !shell.bokka_lab.core.running {
         shell
             .bokka_models
             .core
-            .seed_lab_defaults_if_needed(&active_chat_keys, &chat_keys);
+            .sync_lab_selection_to_active(&active_chat_keys);
     }
 
     let (avatar, bubble) =
@@ -1451,13 +1494,9 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
         }
     };
 
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .min_h_0()
+    world_center_page_shell()
         .child(header_block)
-        .child(div().flex_1().min_h_0().w_full().child(body))
+        .child(world_center_scroll_body_host().child(body))
         .into_any_element()
 }
 
@@ -1695,16 +1734,18 @@ fn render_bokka_role_page(
         BokkaRole::TopicShift => render_topic_watch_standby_card(role_states, resident, &theme),
     };
 
-    CreoScrollList::new("world-center-bokka-role-scroll")
-        .gap(CreoListGap::M)
-        .padding(SurfacePadding::L)
-        .track_scroll(&role_scroll)
-        .children(vec![
+    let scroll = super::bokka_models::render_bokka_tab_scroll(
+        "world-center-bokka-role-scroll",
+        &role_scroll,
+        vec![
             breadcrumb.into_any_element(),
             header.into_any_element(),
             info_card.into_any_element(),
             body_section,
-        ])
+        ],
+    );
+    world_center_page_shell()
+        .child(world_center_scroll_body_host().child(scroll))
         .into_any_element()
 }
 
@@ -2498,11 +2539,28 @@ mod tests {
                 bytes: 6_000,
                 source: "server".into(),
             },
+            ModelRow {
+                name: "plamo-2-translate".into(),
+                repo_id: None,
+                pill: ModelPill::Active,
+                bytes: 7_000,
+                source: "server".into(),
+            },
+            ModelRow {
+                name: "pfnet/plamo-3-translate-2b".into(),
+                repo_id: Some("pfnet/plamo-3-translate-2b".into()),
+                pill: ModelPill::Synced,
+                bytes: 8_000,
+                source: "pin".into(),
+            },
         ];
         let (chat, embed) = split_models_by_kind(&models);
-        assert_eq!(chat.len(), 1);
+        assert_eq!(chat.len(), 3);
         assert_eq!(embed.len(), 4);
         assert_eq!(chat[0].name, "pfnet/plamo-2-1b");
+        assert!(chat.iter().any(|r| r.name == "plamo-2-translate"));
+        assert!(chat.iter().any(|r| r.name == "pfnet/plamo-3-translate-2b"));
+        assert!(!chat.iter().any(|r| r.name == "mmproj-Qwen3-VL-4B.gguf"));
         assert!(embed.iter().any(|r| r.name == "pfnet/plamo-embedding-1b"));
         assert!(embed.iter().any(|r| r.name == "BAAI/bge-m3"));
         assert!(embed.iter().any(|r| r.name == "intfloat/e5-small"));
@@ -2537,5 +2595,26 @@ mod tests {
             clean_title_run_target("Session Title · vp/lane/lead#1"),
             "vp/lane/lead#1"
         );
+    }
+
+    #[test]
+    fn world_center_scroll_containers_enforce_flex_col_and_min_h_zero() {
+        let mut page = world_center_page_shell();
+        let page_style = page.style();
+        assert_eq!(page_style.display, Some(gpui::Display::Flex));
+        assert_eq!(page_style.flex_direction, Some(gpui::FlexDirection::Column));
+        assert_eq!(page_style.flex_grow, Some(1.0));
+        assert_eq!(page_style.min_size.height, Some(gpui::px(0.0).into()));
+        assert_eq!(page_style.min_size.width, Some(gpui::px(0.0).into()));
+        assert_eq!(page_style.overflow.y, Some(gpui::Overflow::Hidden));
+
+        let mut host = world_center_scroll_body_host();
+        let host_style = host.style();
+        assert_eq!(host_style.display, Some(gpui::Display::Flex));
+        assert_eq!(host_style.flex_direction, Some(gpui::FlexDirection::Column));
+        assert_eq!(host_style.flex_grow, Some(1.0));
+        assert_eq!(host_style.min_size.height, Some(gpui::px(0.0).into()));
+        assert_eq!(host_style.min_size.width, Some(gpui::px(0.0).into()));
+        assert_eq!(host_style.overflow.y, Some(gpui::Overflow::Hidden));
     }
 }
