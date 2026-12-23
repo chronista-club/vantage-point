@@ -36,9 +36,9 @@ use super::actions_panel::{
     resolve_atlas_by_spec, resolve_import_chat_session, toggle_item_done_and_persist,
 };
 use super::devices_panel::PinSettings;
-use super::lanes_panel::{
-    LanesPartition, ProcessingRepoGroup, is_lane_needs_you, is_lane_working, min_pin_slot_of_repo,
-};
+#[cfg(test)]
+use super::lanes_panel::min_pin_slot_of_repo;
+use super::lanes_panel::{LanesPartition, ProcessingRepoGroup, is_lane_needs_you, is_lane_working};
 use crate::pane::{ActionAtlas, ActionItem, RepoPaneState, SidebarState};
 
 /// `ATLASES` 層の見出しラベル。
@@ -298,9 +298,8 @@ impl AtlasGroup {
 ///
 /// - `registration_order`: Repo の登録順（[`super::lanes_panel::ordered_repos`] の path 列）。位置固定の基準
 /// - `specs`: Repo path → 実効の所属 Atlas 指定列（[`effective_atlas_specs`] が空でない Repo だけ）
-/// - `atlas_order`: Pin を持たないグループの並び（`vp-app.kdl` の `atlas-order`、Atlas 鍵）。
-///   Pin を持つグループは最小 Pin 番号の昇順（`#1` → `#8`）で先頭、Pin を持たないグループは
-///   `atlas_order` → 登録順で後ろに並ぶ。グループ内の Repo も Pin 済み Repo を Pin 番号順で先頭に並べる。
+/// - `atlas_order`: グループの並び（`vp-app.kdl` の `atlas-order`、Atlas 鍵 → 登録順）。
+///   `OTHERS` 側は生 `pins` に依存せず、ピン済み lane は `filter_pinned_from_atlases` で除外される（Q1 = 案 A）。
 #[must_use]
 pub(crate) fn promote_to_atlases(
     mut partition: LanesPartition,
@@ -308,7 +307,7 @@ pub(crate) fn promote_to_atlases(
     specs: &HashMap<String, Vec<String>>,
     catalog: &[ActionAtlas],
     atlas_order: &[String],
-    pins: &PinSettings,
+    _pins: &PinSettings,
 ) -> (LanesPartition, Vec<AtlasGroup>) {
     let promoted = |path: &str| specs.get(path).is_some_and(|v| !v.is_empty());
     if !specs.values().any(|v| !v.is_empty()) {
@@ -370,7 +369,7 @@ pub(crate) fn promote_to_atlases(
             }
         }
     }
-    sort_atlas_groups(&mut groups, atlas_order, pins);
+    sort_atlas_groups(&mut groups, atlas_order);
     (partition, groups)
 }
 
@@ -418,7 +417,8 @@ pub(crate) fn filter_pinned_from_atlases(
         .collect()
 }
 
-/// Atlas グループ内の Repo が持つ最小の Pin 番号（`1..=8`）。Pin 済み Repo が無ければ `None`。
+/// Atlas グループ内の Repo が持つ最小の Pin 番号（`1..=8`）。テスト互換ヘルパー。
+#[cfg(test)]
 #[must_use]
 pub(crate) fn min_pin_number_of_atlas_group(
     group: &AtlasGroup,
@@ -431,37 +431,23 @@ pub(crate) fn min_pin_number_of_atlas_group(
         .min()
 }
 
-/// グループを「最小 Pin 番号昇順（同一最小 Pin は `atlas_order` 順）→ 非 Pin は `atlas_order` 順（安定ソート）」へ並べ、
-/// 各グループ内の Repo も「Pin 番号昇順 → 非 Pin は登録順（安定ソート）」へ並べる。
-fn sort_atlas_groups(groups: &mut [AtlasGroup], atlas_order: &[String], pins: &PinSettings) {
-    for group in groups.iter_mut() {
-        group
-            .members
-            .sort_by_key(|m| match min_pin_slot_of_repo(pins, &m.repo().path) {
-                Some(pin) => (0u8, pin),
-                None => (1u8, usize::MAX),
-            });
-    }
+/// `OTHERS` の Atlas グループを `atlas_order` 順（未掲載は登録順の安定ソート）へ並べる。
+/// Q1 = 案 A によりピン済み lane は `PINNED` へ抜けるため、生 `pins` で順序をロックしない。
+fn sort_atlas_groups(groups: &mut [AtlasGroup], atlas_order: &[String]) {
     let order_pos = |key: &str| {
         atlas_order
             .iter()
             .position(|k| k == key)
             .unwrap_or(usize::MAX)
     };
-    groups.sort_by_key(|g| match min_pin_number_of_atlas_group(g, pins) {
-        Some(pin) => (0u8, pin, order_pos(&g.identity.key)),
-        None => (1u8, usize::MAX, order_pos(&g.identity.key)),
-    });
+    groups.sort_by_key(|g| order_pos(&g.identity.key));
 }
 
-/// 手動 `↑` / `↓` 並び替えの対象になる非 Pin Atlas グループの鍵列（表示順）。
+/// 手動 `↑` / `↓` 並び替えの対象になる `OTHERS` の全 Atlas グループの鍵列（表示順）。
+/// Q1 = 案 A によりピン済み lane は上段 `PINNED` へ抜けるため、生 `pins` によるロックは行わない。
 #[must_use]
-pub(crate) fn unpinned_atlas_keys(groups: &[AtlasGroup], pins: &PinSettings) -> Vec<String> {
-    groups
-        .iter()
-        .filter(|g| min_pin_number_of_atlas_group(g, pins).is_none())
-        .map(|g| g.identity.key.clone())
-        .collect()
+pub(crate) fn unpinned_atlas_keys(groups: &[AtlasGroup]) -> Vec<String> {
+    groups.iter().map(|g| g.identity.key.clone()).collect()
 }
 
 /// Sub レポの自動折りたたみを適用しない未分類 / Atlas なし枠か。
@@ -492,35 +478,17 @@ pub(crate) struct AtlasGroupRepoPartition<'a> {
 ///
 /// 1. グループ内に Repo が 1 件のみ → そのまま主 Repo（Sub なし）。
 /// 2. 未分類グループ `"__unassigned__"` や Atlas なし枠 → 折りたたまず全件を主 Repo。
-/// 3. Pin 済み（`#1`–`#8`）の Repo が 1 件以上ある → Pin 済み Repo すべてを主 Repo、残りを Sub レポ。
-/// 4. Pin 済み Repo が 0 件 → Atlas 名（または表示名）に一致する Repo（なければ先頭 1 件）を主 Repo、残りを Sub レポ。
+/// 3. Atlas 名（または表示名）に一致する Repo（なければ先頭 1 件）を主 Repo、残りを Sub レポ。
+///    Q1 = 案 A により `OTHERS` の Repo は生 `pins` に依存せず安定分類する。
 #[must_use]
 pub(crate) fn partition_atlas_group_repos<'a>(
     group: &'a AtlasGroup,
-    pins: &PinSettings,
 ) -> AtlasGroupRepoPartition<'a> {
     if group.members.len() <= 1 || is_unassigned_atlas_key(&group.identity.key) {
         return AtlasGroupRepoPartition {
             primary: group.members.iter().collect(),
             sub: Vec::new(),
         };
-    }
-
-    let has_pinned = group
-        .members
-        .iter()
-        .any(|m| min_pin_slot_of_repo(pins, &m.repo().path).is_some());
-    if has_pinned {
-        let mut primary = Vec::new();
-        let mut sub = Vec::new();
-        for member in &group.members {
-            if min_pin_slot_of_repo(pins, &member.repo().path).is_some() {
-                primary.push(member);
-            } else {
-                sub.push(member);
-            }
-        }
-        return AtlasGroupRepoPartition { primary, sub };
     }
 
     let atlas_norm = normalize_atlas_match_name(&group.identity.name);
@@ -571,14 +539,13 @@ pub(crate) struct AtlasGroupDisplayState<'a> {
 #[must_use]
 pub(crate) fn resolve_atlas_group_display<'a>(
     group: &'a AtlasGroup,
-    pins: &PinSettings,
     selected_repo_path: Option<&str>,
     expands_here: bool,
     manually_expanded: bool,
     sidebar_state: &SidebarState,
     wire_unread_counts: &HashMap<String, usize>,
 ) -> AtlasGroupDisplayState<'a> {
-    let partitioned = partition_atlas_group_repos(group, pins);
+    let partitioned = partition_atlas_group_repos(group);
     let sub_has_active = partitioned
         .sub
         .iter()
@@ -635,8 +602,8 @@ pub(crate) fn atlas_move_enabled(displayed: &[String], key: &str, dir: AtlasMove
 
 /// グループを 1 つ上 / 下へ動かした後の `atlas-order`（calculation）。動かせなければ `None`。
 ///
-/// 今の表示順（`displayed`）をそのまま書き出してから隣と入れ替える — 書かれていなかったグループの位置も
-/// 見たままで固定される。今は出ていない（所属 Repo が無い）保存済みの鍵は後ろに残す（再び現れたときの席）。
+/// 今の表示順（`displayed`）で隣と入れ替えたうえで、一時的に 0 件非表示になっている保存済みの鍵
+/// （`saved` にあって `displayed` に無い鍵）は元の相対位置（アンカー）を保持する。
 #[must_use]
 pub(crate) fn moved_atlas_order(
     displayed: &[String],
@@ -648,17 +615,28 @@ pub(crate) fn moved_atlas_order(
         return None;
     }
     let idx = displayed.iter().position(|k| k == key)?;
-    let mut next = displayed.to_vec();
+    let mut next_displayed = displayed.to_vec();
     match dir {
-        AtlasMoveDir::Up => next.swap(idx, idx - 1),
-        AtlasMoveDir::Down => next.swap(idx, idx + 1),
+        AtlasMoveDir::Up => next_displayed.swap(idx, idx - 1),
+        AtlasMoveDir::Down => next_displayed.swap(idx, idx + 1),
     }
+    if saved.is_empty() {
+        return Some(next_displayed);
+    }
+    let visible_set: HashSet<&str> = displayed.iter().map(String::as_str).collect();
+    let mut disp_iter = next_displayed.into_iter();
+    let mut merged: Vec<String> = Vec::with_capacity(saved.len().max(displayed.len()));
     for k in saved {
-        if !next.contains(k) {
-            next.push(k.clone());
+        if visible_set.contains(k.as_str()) {
+            if let Some(next_k) = disp_iter.next() {
+                merged.push(next_k);
+            }
+        } else if !merged.contains(k) {
+            merged.push(k.clone());
         }
     }
-    Some(next)
+    merged.extend(disp_iter);
+    Some(merged)
 }
 
 /// 折りたたんだグループでも、Selected カードの Repo だけは見せる（今いる lane を見失わない）。
@@ -856,9 +834,11 @@ pub(crate) struct AtlasesViewState {
     pub(crate) open_actions: Option<String>,
     /// `⋯` の Atlas メニューを開いている枠と Repo（[`atlas_scope_key`]、同時に 1 つ）。
     pub(crate) menu_repo: Option<String>,
-    /// 最後に Repo をクリックした Atlas 枠の鍵（複数枠に居る Repo の Selected をどの枠で開くか）。
+    /// 最後に Repo をクリックした Atlas 枠の鍵（テスト互換・複数枠時代）。
+    #[cfg(test)]
     pub(crate) selected_atlas_key: Option<String>,
-    /// `selected_atlas_key` の枠でクリックした Repo の path（別の Repo の選択には効かせない）。
+    /// `selected_atlas_key` の枠でクリックした Repo の path（テスト互換・複数枠時代）。
+    #[cfg(test)]
     pub(crate) selected_atlas_repo: Option<String>,
 }
 
@@ -904,12 +884,14 @@ impl AtlasesViewState {
     }
 
     /// Atlas 枠の中で Repo をクリックした（その枠で Selected を開く）。枠外からの選択は [`Self::forget_frame_click`]。
+    #[cfg(test)]
     pub(crate) fn remember_frame_click(&mut self, atlas_key: &str, repo_path: &str) {
         self.selected_atlas_key = Some(atlas_key.to_string());
         self.selected_atlas_repo = Some(repo_path.to_string());
     }
 
     /// 枠外（`PROCs`・`PAUSED`・`⌘K`・ピン）から別の Repo を選んだ（Selected は Primary 枠で開く）。
+    #[cfg(test)]
     pub(crate) fn forget_frame_click(&mut self) {
         self.selected_atlas_key = None;
         self.selected_atlas_repo = None;
@@ -1026,7 +1008,6 @@ pub(crate) struct AtlasLayoutSignatureInputs<'a> {
     pub(crate) expanded_key: Option<&'a str>,
     pub(crate) open_drawer_item_count: usize,
     pub(crate) expanded_sub_repos: &'a std::collections::HashSet<String>,
-    pub(crate) pins: &'a PinSettings,
     pub(crate) sidebar_state: &'a SidebarState,
     pub(crate) wire_unread_counts: &'a HashMap<String, usize>,
 }
@@ -1049,7 +1030,23 @@ pub(crate) fn atlas_layout_signature(inputs: &AtlasLayoutSignatureInputs<'_>) ->
             let path = member.repo().path.as_str();
             path.hash(h);
             member.is_running().hash(h);
-            (inputs.selected_repo_path == Some(path) && inputs.expanded_key == Some(key)).hash(h);
+            let is_selected_here =
+                inputs.selected_repo_path == Some(path) && inputs.expanded_key == Some(key);
+            is_selected_here.hash(h);
+            if let AtlasMember::Running(pg) = member {
+                let view_selected = if is_selected_here {
+                    inputs.selected_repo_path
+                } else {
+                    None
+                };
+                let view_tag = match super::lanes_panel::processings_group_view(pg, view_selected) {
+                    super::lanes_panel::ProcessingGroupView::Selected => 0u8,
+                    super::lanes_panel::ProcessingGroupView::RootOnly(_) => 1u8,
+                    super::lanes_panel::ProcessingGroupView::AllRows => 2u8,
+                };
+                view_tag.hash(h);
+                pg.rows.len().hash(h);
+            }
             inputs
                 .view
                 .is_menu_open(&atlas_frame_menu_key(key, path))
@@ -1065,7 +1062,6 @@ pub(crate) fn atlas_layout_signature(inputs: &AtlasLayoutSignatureInputs<'_>) ->
         } else {
             let display = resolve_atlas_group_display(
                 group,
-                inputs.pins,
                 inputs.selected_repo_path,
                 inputs.expanded_key == Some(key),
                 inputs.expanded_sub_repos.contains(key),
@@ -2116,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn moved_atlas_order_swaps_neighbours_and_keeps_absent_saved_keys() {
+    fn moved_atlas_order_swaps_neighbours_and_keeps_absent_saved_keys_in_place() {
         let shown = strs(&["atl-vp", "spec:plugins", "atl-creo"]);
         assert!(!atlas_move_enabled(&shown, "atl-vp", AtlasMoveDir::Up));
         assert!(atlas_move_enabled(&shown, "atl-vp", AtlasMoveDir::Down));
@@ -2130,12 +2126,22 @@ mod tests {
         assert_eq!(
             moved_atlas_order(
                 &shown,
+                &strs(&["atl-vp", "gone", "spec:plugins", "atl-creo"]),
+                "atl-vp",
+                AtlasMoveDir::Down
+            ),
+            Some(strs(&["spec:plugins", "gone", "atl-vp", "atl-creo"])),
+            "一時的に 0 件非表示の保存済みキーは末尾へ落とさず相対位置を保持する"
+        );
+        assert_eq!(
+            moved_atlas_order(
+                &shown,
                 &strs(&["gone", "atl-vp"]),
                 "atl-vp",
                 AtlasMoveDir::Down
             ),
-            Some(strs(&["spec:plugins", "atl-vp", "atl-creo", "gone"])),
-            "今は出ていない保存済みの鍵は後ろに残す"
+            Some(strs(&["gone", "spec:plugins", "atl-vp", "atl-creo"])),
+            "先頭側にあった非表示キーも先頭アンカーを維持する"
         );
         assert_eq!(
             moved_atlas_order(&shown, &[], "atl-vp", AtlasMoveDir::Up),
@@ -2484,14 +2490,12 @@ mod tests {
         );
         let mut view = AtlasesViewState::default();
         let mut expanded_subs = std::collections::HashSet::new();
-        let pins = empty_pins();
         let wire_unread = HashMap::new();
         let sig = |view: &AtlasesViewState,
                    selected: Option<&str>,
                    expanded: Option<&str>,
                    drawer_items: usize,
                    expanded_subs: &std::collections::HashSet<String>,
-                   pins: &PinSettings,
                    sidebar: &SidebarState| {
             atlas_layout_signature(&AtlasLayoutSignatureInputs {
                 atlas_groups: &groups,
@@ -2500,20 +2504,11 @@ mod tests {
                 expanded_key: expanded,
                 open_drawer_item_count: drawer_items,
                 expanded_sub_repos: expanded_subs,
-                pins,
                 sidebar_state: sidebar,
                 wire_unread_counts: &wire_unread,
             })
         };
-        let base_sig = sig(
-            &view,
-            Some("/r/other"),
-            None,
-            0,
-            &expanded_subs,
-            &pins,
-            &state,
-        );
+        let base_sig = sig(&view, Some("/r/other"), None, 0, &expanded_subs, &state);
         assert_ne!(
             base_sig,
             sig(
@@ -2522,7 +2517,6 @@ mod tests {
                 Some("atl-vp"),
                 0,
                 &expanded_subs,
-                &pins,
                 &state
             ),
             "ATLASES 内で Selected カードが開閉したら高さが変わる"
@@ -2534,80 +2528,38 @@ mod tests {
                 Some("atl-vp"),
                 0,
                 &expanded_subs,
-                &pins,
                 &state
             ),
-            sig(&view, Some("/r/vp"), None, 0, &expanded_subs, &pins, &state),
+            sig(&view, Some("/r/vp"), None, 0, &expanded_subs, &state),
             "Selected を開く枠が外れれば高さの配分が変わる"
         );
         view.toggle_collapsed("atl-vp");
-        let collapsed_sig = sig(
-            &view,
-            Some("/r/other"),
-            None,
-            0,
-            &expanded_subs,
-            &pins,
-            &state,
-        );
+        let collapsed_sig = sig(&view, Some("/r/other"), None, 0, &expanded_subs, &state);
         assert_ne!(base_sig, collapsed_sig);
         view.toggle_actions("atl-vp");
-        let drawer_sig = sig(
-            &view,
-            Some("/r/other"),
-            None,
-            2,
-            &expanded_subs,
-            &pins,
-            &state,
-        );
+        let drawer_sig = sig(&view, Some("/r/other"), None, 2, &expanded_subs, &state);
         assert_ne!(base_sig, drawer_sig);
         assert_ne!(
             drawer_sig,
-            sig(
-                &view,
-                Some("/r/other"),
-                None,
-                3,
-                &expanded_subs,
-                &pins,
-                &state
-            ),
+            sig(&view, Some("/r/other"), None, 3, &expanded_subs, &state),
             "ドロワー内の Action 件数が変われば高さが変わる"
         );
         // 描画側と同じ鍵（RowScope に atlas_member_id_scope を渡したもの）で開く
         view.toggle_menu(&atlas_scope_key(&atlas_member_id_scope("atl-vp"), "/r/vp"));
         assert_ne!(
             drawer_sig,
-            sig(
-                &view,
-                Some("/r/other"),
-                None,
-                2,
-                &expanded_subs,
-                &pins,
-                &state
-            ),
+            sig(&view, Some("/r/other"), None, 2, &expanded_subs, &state),
             "ATLASES 内の ⋯ メニューが開閉すれば高さが変わる"
         );
         expanded_subs.insert("atl-vp".to_string());
         assert_ne!(
-            sig(
-                &view,
-                Some("/r/other"),
-                None,
-                2,
-                &expanded_subs,
-                &pins,
-                &state
-            ),
+            sig(&view, Some("/r/other"), None, 2, &expanded_subs, &state),
             sig(
                 &view,
                 Some("/r/other"),
                 None,
                 2,
                 &std::collections::HashSet::new(),
-                &pins,
                 &state
             ),
             "Sub レポ折りたたみの開閉で高さが変わる"
@@ -2637,7 +2589,7 @@ mod tests {
             &specs,
             &catalog(),
             &[],
-            &pins,
+            &empty_pins(),
         );
         let base_unexpanded = atlas_layout_signature(&AtlasLayoutSignatureInputs {
             atlas_groups: &groups,
@@ -2646,7 +2598,6 @@ mod tests {
             expanded_key: None,
             open_drawer_item_count: 0,
             expanded_sub_repos: &std::collections::HashSet::new(),
-            pins: &pins,
             sidebar_state: &state,
             wire_unread_counts: &wire_unread,
         });
@@ -2657,13 +2608,67 @@ mod tests {
             expanded_key: None,
             open_drawer_item_count: 0,
             expanded_sub_repos: &std::collections::HashSet::new(),
-            pins: &pins,
             sidebar_state: &working_state,
             wire_unread_counts: &wire_unread,
         });
         assert_ne!(
             base_unexpanded, auto_expanded_sig,
             "Sub レポ自動展開（working）でも高さ署名が変わる"
+        );
+        // AllRows の残存 sub-lane 行数が変わった場合も署名が変わる（FLIP 抑止）
+        let mut two_sub_state = state.clone();
+        two_sub_state.lanes_by_repo.insert(
+            "/r/vp".to_string(),
+            vec![lane("vp", "sub-1"), lane("vp", "sub-2")],
+        );
+        let (_, two_sub_groups) = promote_to_atlases(
+            partition_repos_and_lanes(&two_sub_state, &spatial),
+            &registration(&two_sub_state),
+            &specs,
+            &catalog(),
+            &[],
+            &empty_pins(),
+        );
+        let mut three_sub_state = state.clone();
+        three_sub_state.lanes_by_repo.insert(
+            "/r/vp".to_string(),
+            vec![
+                lane("vp", "sub-1"),
+                lane("vp", "sub-2"),
+                lane("vp", "sub-3"),
+            ],
+        );
+        let (_, three_sub_groups) = promote_to_atlases(
+            partition_repos_and_lanes(&three_sub_state, &spatial),
+            &registration(&three_sub_state),
+            &specs,
+            &catalog(),
+            &[],
+            &empty_pins(),
+        );
+        let two_sub_sig = atlas_layout_signature(&AtlasLayoutSignatureInputs {
+            atlas_groups: &two_sub_groups,
+            view: &AtlasesViewState::default(),
+            selected_repo_path: Some("/r/other"),
+            expanded_key: None,
+            open_drawer_item_count: 0,
+            expanded_sub_repos: &std::collections::HashSet::new(),
+            sidebar_state: &two_sub_state,
+            wire_unread_counts: &wire_unread,
+        });
+        let three_sub_sig = atlas_layout_signature(&AtlasLayoutSignatureInputs {
+            atlas_groups: &three_sub_groups,
+            view: &AtlasesViewState::default(),
+            selected_repo_path: Some("/r/other"),
+            expanded_key: None,
+            open_drawer_item_count: 0,
+            expanded_sub_repos: &std::collections::HashSet::new(),
+            sidebar_state: &three_sub_state,
+            wire_unread_counts: &wire_unread,
+        });
+        assert_ne!(
+            two_sub_sig, three_sub_sig,
+            "AllRows の行数変化でも高さ署名が変わる"
         );
         assert_eq!(
             atlas_frame_menu_key("atl-vp", "/r/vp"),
@@ -2672,7 +2677,7 @@ mod tests {
     }
 
     #[test]
-    fn unpinned_atlas_keys_excludes_pinned_groups_for_manual_reorder() {
+    fn unpinned_atlas_keys_allows_reordering_all_others_groups_even_with_stale_pins() {
         let state = sidebar();
         let spatial = LanesSpatialState::new();
         let specs = specs_of(&[
@@ -2681,6 +2686,7 @@ mod tests {
             ("/r/other", &["unpinned-a"]),
             ("/r/misc", &["unpinned-b"]),
         ]);
+        // /r/portal の旧ピンが残っていても、OTHERS の全グループで ↑/↓ 並び替えが可能
         let pins = pins_of(&[(0, "/r/portal", "portal/lane/lead")]);
         let (_, groups) = promote_to_atlases(
             partition_repos_and_lanes(&state, &spatial),
@@ -2690,33 +2696,41 @@ mod tests {
             &strs(&["spec:unpinned-b", "spec:unpinned-a"]),
             &pins,
         );
-        let unpinned = unpinned_atlas_keys(&groups, &pins);
+        let displayed = unpinned_atlas_keys(&groups);
         assert_eq!(
-            unpinned,
-            strs(&["spec:unpinned-b", "spec:unpinned-a", "atl-vp"])
+            displayed,
+            strs(&["spec:unpinned-b", "spec:unpinned-a", "atl-vp", "atl-creo"])
         );
-        // Pin 付きグループは ↑/↓ とも無効
-        assert!(!atlas_move_enabled(&unpinned, "atl-creo", AtlasMoveDir::Up));
+        assert!(atlas_move_enabled(&displayed, "atl-creo", AtlasMoveDir::Up));
         assert!(!atlas_move_enabled(
-            &unpinned,
+            &displayed,
             "atl-creo",
             AtlasMoveDir::Down
         ));
-        // 先頭の非 Pin グループは ↑ 無効、↓ 有効
         assert!(!atlas_move_enabled(
-            &unpinned,
+            &displayed,
             "spec:unpinned-b",
             AtlasMoveDir::Up
         ));
         assert!(atlas_move_enabled(
-            &unpinned,
+            &displayed,
             "spec:unpinned-b",
             AtlasMoveDir::Down
         ));
+        // ピン抜け後 Atlas を ↑ で動かすと即座に atlas_order が更新される
+        assert_eq!(
+            moved_atlas_order(&displayed, &[], "atl-creo", AtlasMoveDir::Up),
+            Some(strs(&[
+                "spec:unpinned-b",
+                "spec:unpinned-a",
+                "atl-creo",
+                "atl-vp"
+            ]))
+        );
     }
 
     #[test]
-    fn promote_orders_primary_atlas_groups_by_min_pin_then_atlas_order() {
+    fn promote_orders_primary_atlas_groups_by_atlas_order_ignoring_raw_pins() {
         let state = sidebar();
         let spatial = LanesSpatialState::new();
         let specs = specs_of(&[
@@ -2736,13 +2750,13 @@ mod tests {
             &pins,
         );
         let keys: Vec<&str> = groups.iter().map(|g| g.identity.key.as_str()).collect();
-        // /r/other (#1) is in atl-creo; /r/vp (#3) is only in its primary atl-vp
-        assert_eq!(keys, vec!["atl-creo", "atl-vp"]);
-        assert_eq!(groups[1].secondary_atlases_of("/r/vp")[0].key, "atl-creo");
+        // Q1 = 案 A: OTHERS は生 pins ではなく atlas_order 順
+        assert_eq!(keys, vec!["atl-vp", "atl-creo"]);
+        assert_eq!(groups[0].secondary_atlases_of("/r/vp")[0].key, "atl-creo");
     }
 
     #[test]
-    fn promote_orders_pinned_atlas_groups_by_min_pin_then_unpinned_by_atlas_order() {
+    fn promote_orders_groups_by_atlas_order_then_registration_regardless_of_pins() {
         let state = sidebar();
         let spatial = LanesSpatialState::new();
         let specs = specs_of(&[
@@ -2752,7 +2766,6 @@ mod tests {
             ("/r/plugin", &["atl-vp"]),
             ("/r/misc", &["unpinned-b"]),
         ]);
-        // atl-creo has pin #1, atl-vp has pin #3 (on /r/plugin) and #5 (on /r/vp)
         let pins = pins_of(&[
             (0, "/r/portal", "portal/lane/lead"),
             (2, "/r/plugin", "plugin/lane/lead"),
@@ -2768,25 +2781,25 @@ mod tests {
             &pins,
         );
         let keys: Vec<&str> = groups.iter().map(|g| g.identity.key.as_str()).collect();
-        // #1 (atl-creo) -> #3 (atl-vp) -> unpinned-b (atlas_order[0]) -> unpinned-a (atlas_order[2])
+        // atlas_order[0..3] -> unlisted (atl-creo) in registration order
         assert_eq!(
             keys,
-            vec!["atl-creo", "atl-vp", "spec:unpinned-b", "spec:unpinned-a"]
+            vec!["spec:unpinned-b", "atl-vp", "spec:unpinned-a", "atl-creo"]
         );
-        assert_eq!(min_pin_number_of_atlas_group(&groups[0], &pins), Some(1));
+        assert_eq!(min_pin_number_of_atlas_group(&groups[3], &pins), Some(1));
         assert_eq!(min_pin_number_of_atlas_group(&groups[1], &pins), Some(3));
-        assert_eq!(min_pin_number_of_atlas_group(&groups[2], &pins), None);
-        // Inside atl-vp, /r/plugin (#3) precedes /r/vp (#5)
+        assert_eq!(min_pin_number_of_atlas_group(&groups[0], &pins), None);
+        // Inside atl-vp, members preserve registration order (/r/vp, /r/plugin)
         let vp_members: Vec<&str> = groups[1]
             .members
             .iter()
             .map(|m| m.repo().path.as_str())
             .collect();
-        assert_eq!(vp_members, vec!["/r/plugin", "/r/vp"]);
+        assert_eq!(vp_members, vec!["/r/vp", "/r/plugin"]);
     }
 
     #[test]
-    fn promote_orders_pinned_repos_before_unpinned_within_atlas_group() {
+    fn promote_preserves_registration_order_within_atlas_group_ignoring_raw_pins() {
         let state = sidebar();
         let spatial = LanesSpatialState::new();
         let specs = specs_of(&[
@@ -2808,12 +2821,11 @@ mod tests {
             .iter()
             .map(|m| m.repo().path.as_str())
             .collect();
-        // Pinned /r/plugin first, then unpinned keeping registration order (/r/vp, /r/portal)
-        assert_eq!(members, vec!["/r/plugin", "/r/vp", "/r/portal"]);
+        assert_eq!(members, vec!["/r/vp", "/r/portal", "/r/plugin"]);
     }
 
     #[test]
-    fn partition_atlas_group_repos_handles_single_pinned_unpinned_and_unassigned() {
+    fn partition_atlas_group_repos_handles_single_name_match_fallback_and_unassigned() {
         let member = |path: &str, name: &str| {
             let mut r = RepoPaneState::new(path, name);
             r.state = Some("running".into());
@@ -2829,36 +2841,15 @@ mod tests {
             members,
             secondary_atlases: HashMap::new(),
         };
-        let empty_pins = empty_pins();
 
         // 1. Single repo -> primary only
         let single = make_group("atl-vp", "Vantage Point", vec![member("/r/a", "alpha")]);
-        let p = partition_atlas_group_repos(&single, &empty_pins);
+        let p = partition_atlas_group_repos(&single);
         assert_eq!(p.primary.len(), 1);
         assert!(p.sub.is_empty());
 
-        // 2. With pinned repos -> all pinned repos are primary, unpinned are sub
-        let multi = make_group(
-            "atl-vp",
-            "Vantage Point",
-            vec![
-                member("/r/vp", "vantage-point"),
-                member("/r/portal", "vp-portal"),
-                member("/r/docs", "vp-docs"),
-            ],
-        );
-        let pins = pins_of(&[
-            (0, "/r/portal", "portal/lane/lead"),
-            (2, "/r/docs", "docs/lane/lead"),
-        ]);
-        let p = partition_atlas_group_repos(&multi, &pins);
-        let prim: Vec<&str> = p.primary.iter().map(|m| m.repo().path.as_str()).collect();
-        let sub: Vec<&str> = p.sub.iter().map(|m| m.repo().path.as_str()).collect();
-        assert_eq!(prim, vec!["/r/portal", "/r/docs"]);
-        assert_eq!(sub, vec!["/r/vp"]);
-
-        // 3. No pinned repos -> matching atlas name (normalized) is primary
-        let no_pins_match = make_group(
+        // 2. Matching atlas name (normalized) is primary regardless of stale pins
+        let match_group = make_group(
             "atl-vp",
             "Vantage Point",
             vec![
@@ -2867,32 +2858,32 @@ mod tests {
                 member("/r/docs", "vp-docs"),
             ],
         );
-        let p = partition_atlas_group_repos(&no_pins_match, &empty_pins);
+        let p = partition_atlas_group_repos(&match_group);
         let prim: Vec<&str> = p.primary.iter().map(|m| m.repo().path.as_str()).collect();
         let sub: Vec<&str> = p.sub.iter().map(|m| m.repo().path.as_str()).collect();
         assert_eq!(prim, vec!["/r/vp"]);
         assert_eq!(sub, vec!["/r/portal", "/r/docs"]);
 
-        // 4. No pinned repos, no matching name -> first repo is primary
-        let no_pins_fallback = make_group(
+        // 3. No matching name -> first repo is primary
+        let fallback = make_group(
             "atl-vp",
             "Vantage Point",
             vec![member("/r/x", "xray"), member("/r/y", "yankee")],
         );
-        let p = partition_atlas_group_repos(&no_pins_fallback, &empty_pins);
+        let p = partition_atlas_group_repos(&fallback);
         let prim: Vec<&str> = p.primary.iter().map(|m| m.repo().path.as_str()).collect();
         let sub: Vec<&str> = p.sub.iter().map(|m| m.repo().path.as_str()).collect();
         assert_eq!(prim, vec!["/r/x"]);
         assert_eq!(sub, vec!["/r/y"]);
 
-        // 5. Unassigned / empty atlas group -> never folds
+        // 4. Unassigned / empty atlas group -> never folds
         for key in ["__unassigned__", "spec:__unassigned__", ""] {
             let unassigned = make_group(
                 key,
                 "Unassigned",
                 vec![member("/r/x", "xray"), member("/r/y", "yankee")],
             );
-            let p = partition_atlas_group_repos(&unassigned, &empty_pins);
+            let p = partition_atlas_group_repos(&unassigned);
             assert_eq!(p.primary.len(), 2, "key={key:?} must stay flat");
             assert!(p.sub.is_empty(), "key={key:?} must not fold");
         }

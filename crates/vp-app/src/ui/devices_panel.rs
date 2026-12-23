@@ -1644,7 +1644,25 @@ impl VpShell {
         self.devices_panel.pending_takeover = None;
         cx.notify();
     }
+}
 
+/// Remove every slot pointing to `target` (including corrupt duplicates).
+#[must_use]
+pub(crate) fn clear_pin_slots_for_target(
+    pins: &PinSettings,
+    target: &PinLaneTarget,
+) -> PinSettings {
+    let mut next = pins.clone();
+    next.slots.resize(PIN_SLOT_COUNT, None);
+    for slot in next.slots.iter_mut().take(PIN_SLOT_COUNT) {
+        if slot.as_ref() == Some(target) {
+            *slot = None;
+        }
+    }
+    next
+}
+
+impl VpShell {
     pub(crate) fn set_midi_pin(
         &mut self,
         slot: usize,
@@ -1655,6 +1673,25 @@ impl VpShell {
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = assign_pin_slot(&current, slot, target);
         // サイドバーがホバー中でも並びを即時に反映する（lanes_panel の ✕ ボタンと同じ）
+        self.lanes_panel
+            .spatial
+            .borrow_mut()
+            .refresh_processings_order();
+        let settings_str = pin_settings_to_json(&next).to_string();
+        let msg = serde_json::json!({
+            "t": "midi:navigation",
+            "settings": settings_str,
+        })
+        .to_string();
+        self.send_sidebar_ipc(&msg);
+        self.sync_midi_feedback(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_midi_pin_target(&mut self, target: &PinLaneTarget, cx: &mut Context<Self>) {
+        let theme = self.creo_theme(cx);
+        let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
+        let next = clear_pin_slots_for_target(&current, target);
         self.lanes_panel
             .spatial
             .borrow_mut()
@@ -1858,6 +1895,17 @@ mod tests {
         let next = assign_pin_slot(&pins, 0, None);
         assert_eq!(next.slots[0], None);
         assert_eq!(next.slots[1], Some(pin_target("b")));
+    }
+
+    #[test]
+    fn clear_pin_slots_for_target_removes_all_duplicate_slots() {
+        let dup = pin_target("dup");
+        let other = pin_target("other");
+        let pins = pins_with(&[(0, "dup"), (2, "other"), (5, "dup")]);
+        let cleared = clear_pin_slots_for_target(&pins, &dup);
+        assert_eq!(cleared.slots[0], None);
+        assert_eq!(cleared.slots[2], Some(other));
+        assert_eq!(cleared.slots[5], None);
     }
 
     #[test]

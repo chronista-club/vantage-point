@@ -117,6 +117,10 @@ pub(crate) struct LanesSpatialState {
     pub(crate) processings_last_base_idx: usize,
     /// 前コマの `ATLASES` ブロック縦寸署名（変化したコマは `PROCs` の FLIP グライドを抑止する）。
     pub(crate) last_atlas_layout_sig: u64,
+    /// 前コマの `PINNED · #1–#8` ブロック縦寸署名（変化したコマは `PROCs` の FLIP グライドを抑止する）。
+    pub(crate) last_pinned_layout_sig: u64,
+    /// 前コマの `PROCs` 各 Repo の描画行数（`AllRows` 等で行数が変わったコマは FLIP グライドを抑止する）。
+    pub(crate) last_procs_row_counts: Vec<(String, usize)>,
     /// 前コマの `ATLASES` 昇格 Repo path → 所属 `AtlasGroup` のスクロール子 index（視界外 reveal 用）。
     pub(crate) last_atlas_item_by_repo: HashMap<String, usize>,
     /// 走っている席替え（repo path → 動き始めのずれ）。
@@ -154,6 +158,8 @@ impl LanesSpatialState {
             processings_last_order: Vec::new(),
             processings_last_base_idx: 1,
             last_atlas_layout_sig: 0,
+            last_pinned_layout_sig: 0,
+            last_procs_row_counts: Vec::new(),
             last_atlas_item_by_repo: HashMap::new(),
             flip_tracks: HashMap::new(),
             flip_anim_gen: 0,
@@ -707,14 +713,14 @@ pub(crate) fn partition_repos_and_lanes(
 /// `PROCESSINGS` の並べ替えに要る外部の入力（data）。
 pub(crate) struct ProcessingOrderInputs<'a> {
     pub(crate) state: &'a SidebarState,
-    pub(crate) pins: &'a PinSettings,
     pub(crate) wire_unread_counts: &'a HashMap<String, usize>,
     pub(crate) warmth:
         &'a std::collections::BTreeMap<String, crate::session_state::RepoWarmthEntry>,
     pub(crate) now_ms: u64,
 }
 
-/// Repo が持つピンの最小番号（`1..=8`）。
+/// Repo が持つピンの最小番号（`1..=8`）。テスト互換ヘルパー。
+#[cfg(test)]
 pub(crate) fn min_pin_slot_of_repo(pins: &PinSettings, repo_path: &str) -> Option<usize> {
     pins.slots
         .iter()
@@ -792,13 +798,12 @@ pub(crate) fn pinned_lane_key_set(entries: &[PinnedLaneEntry]) -> HashSet<(Strin
 
 /// `#1–#8` にピン留めされた `(repo_path, lane_key)` を下段 `OTHERS` の `processing` / `focus` から
 /// lane 単位で除外する（Q1 = 案 A, Q3 = 案 1）。全 lane が除外された Repo は `processing` から外れる。
-/// また現在アクティブな lane 自体がピン留めされている場合、`focus` は `None` にして
-/// 上段のピン行だけを強調する。
+/// `active_lane_address` がピン留め済みであっても、未ピンの sibling lane（または元々 lane が 0 件）が
+/// 残っていれば `focus` は維持する（通電ハイライトは `active_lane_address == addr` 基準のため二重点灯しない）。
 #[must_use]
 pub(crate) fn filter_pinned_from_partition(
     mut partition: LanesPartition,
     pinned: &HashSet<(String, String)>,
-    active_lane_address: Option<&str>,
 ) -> LanesPartition {
     if pinned.is_empty() {
         return partition;
@@ -819,30 +824,67 @@ pub(crate) fn filter_pinned_from_partition(
 
     if let Some(mut focus) = partition.focus.take() {
         let repo_path = focus.repo.path.clone();
-        let active_is_pinned = active_lane_address
-            .is_some_and(|addr| pinned.contains(&(repo_path.clone(), addr.to_string())));
-        if !active_is_pinned {
-            let had_lanes = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
-            if focus
-                .root_lane
-                .as_ref()
-                .is_some_and(|l| pinned.contains(&(repo_path.clone(), l.address.key())))
-            {
-                focus.root_lane = None;
-            }
-            focus
-                .sub_lanes
-                .retain(|l| !pinned.contains(&(repo_path.clone(), l.address.key())));
-            if !had_lanes || focus.root_lane.is_some() || !focus.sub_lanes.is_empty() {
-                partition.focus = Some(focus);
-            }
+        let had_lanes = focus.root_lane.is_some() || !focus.sub_lanes.is_empty();
+        if focus
+            .root_lane
+            .as_ref()
+            .is_some_and(|l| pinned.contains(&(repo_path.clone(), l.address.key())))
+        {
+            focus.root_lane = None;
+        }
+        focus
+            .sub_lanes
+            .retain(|l| !pinned.contains(&(repo_path.clone(), l.address.key())));
+        if !had_lanes || focus.root_lane.is_some() || !focus.sub_lanes.is_empty() {
+            partition.focus = Some(focus);
         }
     }
     partition
 }
 
-/// `PROCESSINGS` の Repo とその中の lane を並べ替えた、最新の並び（calculation）。
-/// Repo: ピン → needs_you → 熱対流（[`order_processing_repos`]）。lane: ピン番号昇順 → lead → sub-lane。
+/// `PROCESSINGS`（`OTHERS`）の未ピン sub-lane ドット色だけを集計する（Q1 = 案 A / M-4）。
+fn unpinned_sub_lane_dot_tones(
+    repo_path: &str,
+    lanes: &[LaneInfo],
+    pinned: &HashSet<(String, String)>,
+    state: &SidebarState,
+    wire_unread_counts: &HashMap<String, usize>,
+) -> Vec<ChildDotTone> {
+    let filtered = lanes
+        .iter()
+        .filter(|l| !pinned.contains(&(repo_path.to_string(), l.address.key())));
+    sub_lane_dot_tones(filtered, state, wire_unread_counts)
+}
+
+/// `PINNED · #1–#8` セクションの縦寸署名（`(slot, lane_key, has_line2)` が変われば FLIP を 1 コマ抑止）。
+#[must_use]
+pub(crate) fn pinned_layout_signature(
+    entries: &[PinnedLaneEntry],
+    state: &SidebarState,
+    atlas_memberships: &HashMap<String, super::lanes_atlases::RepoAtlasMembership>,
+) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    entries.len().hash(&mut hasher);
+    for e in entries {
+        e.slot.hash(&mut hasher);
+        e.repo_path.hash(&mut hasher);
+        e.lane_key.hash(&mut hasher);
+        let has_branch = state
+            .lanes_by_repo
+            .get(&e.repo_path)
+            .and_then(|ls| ls.iter().find(|l| l.address.key() == e.lane_key))
+            .is_some_and(|l| lane_branch_trimmed(l).is_some());
+        let has_atlas = atlas_memberships.contains_key(&e.repo_path);
+        (has_branch || has_atlas).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// `OTHERS` の `PROCESSINGS` Repo とその中の lane を並べ替えた、最新の並び（calculation）。
+/// Q1 = 案 A によりピン済み lane は上段 `PINNED` へ抜けるため、生 `pins` に依存せず
+/// Repo: `needs_you` → 熱対流（[`order_processing_repos`]）、lane: `lead` → `sub-lane`（名前順）で並べる。
 pub(crate) fn order_processing_groups(
     groups: Vec<ProcessingRepoGroup>,
     inputs: &ProcessingOrderInputs<'_>,
@@ -851,7 +893,7 @@ pub(crate) fn order_processing_groups(
         .iter()
         .map(|g| ProcessingSortKey {
             path: g.repo.path.clone(),
-            min_pin_slot: min_pin_slot_of_repo(inputs.pins, &g.repo.path),
+            min_pin_slot: None,
             needs_you: g.rows.iter().any(|r| {
                 r.lane
                     .as_ref()
@@ -872,13 +914,8 @@ pub(crate) fn order_processing_groups(
         .into_iter()
         .filter_map(|path| by_path.remove(&path))
         .map(|mut g| {
-            let repo_path = g.repo.path.clone();
             g.rows.sort_by_key(|r| match r.lane.as_ref() {
-                Some(l) => lane_order_key(
-                    pin_number_of_target(inputs.pins, &repo_path, &l.address.key()),
-                    is_sub_lane(l),
-                    &l.address.name,
-                ),
+                Some(l) => lane_order_key(None, is_sub_lane(l), &l.address.name),
                 None => (u8::MAX, 0, String::new()),
             });
             g
@@ -5656,15 +5693,26 @@ fn render_focus_repo_card(
     }
 }
 
+struct FlatRowOpts<'a> {
+    pinned_keys: &'a HashSet<(String, String)>,
+    pins: &'a PinSettings,
+    first_free_pin: Option<usize>,
+    metrics: EditorMetrics,
+}
+
 fn render_flat_current_row(
     shell: &VpShell,
     scope: RowScope<'_>,
     row: &FlatCurrentLaneRow,
-    pins: &PinSettings,
-    first_free_pin: Option<usize>,
-    metrics: EditorMetrics,
+    opts: FlatRowOpts<'_>,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    let FlatRowOpts {
+        pinned_keys,
+        pins,
+        first_free_pin,
+        metrics,
+    } = opts;
     let theme = cx.creo_theme();
     let row_idx = scope.row_idx;
     let repo = &row.repo;
@@ -5877,7 +5925,7 @@ fn render_flat_current_row(
     } else {
         lane_presence(lane, awaiting)
     };
-    // 子の状態・数: root 行はその Repo の全 sub-lane + `lead` 自身の稼働中 Subagent、
+    // 子の状態・数: root 行はその Repo の未ピン sub-lane + `lead` 自身の稼働中 Subagent（M-4）、
     // sub-lane 行はその sub-lane 自身の稼働中 Subagent だけ
     let flat_child_dots = {
         let own_subagents = running_subagents_of_lane(lane, &shell.ui.chat_models).len();
@@ -5890,8 +5938,10 @@ fn render_flat_current_row(
                 .lanes_by_repo
                 .get(&repo_path)
                 .map(|lanes| {
-                    sub_lane_dot_tones(
-                        lanes.iter(),
+                    unpinned_sub_lane_dot_tones(
+                        &repo_path,
+                        lanes,
+                        pinned_keys,
                         &shell.ui.sidebar_state,
                         &shell.ui.wire_unread_counts,
                     )
@@ -5934,11 +5984,7 @@ fn render_flat_current_row(
                 .truncate()
                 .child(SharedString::from(labels.primary)),
         )
-        .children(if is_sub {
-            None
-        } else {
-            render_atlas_badge_pill(scope.atlas_badge, &theme)
-        })
+        .children(render_atlas_badge_pill(scope.atlas_badge, &theme))
         .children(render_child_dots_clusters(&flat_child_dots, neon, &theme))
         .child({
             // 地ラベル（session 名 / `lead`）。root 行だけ先頭に地側の `Compass` を添える
@@ -6663,6 +6709,7 @@ fn schedule_next_frame(cx: &mut Context<VpShell>) {
 
 struct ProcessingsShelfOpts<'a> {
     pinned_entries: &'a [PinnedLaneEntry],
+    pinned_keys: &'a HashSet<(String, String)>,
     atlas_memberships: &'a HashMap<String, super::lanes_atlases::RepoAtlasMembership>,
     atlas_groups: &'a [super::lanes_atlases::AtlasGroup],
     /// Selected の Repo のカードを開く Atlas 枠。
@@ -6754,6 +6801,7 @@ fn render_pinned_lane_row(
     shell: &VpShell,
     entry: &PinnedLaneEntry,
     atlas_badge: Option<&str>,
+    has_focus_card_in_others: bool,
     pins: &PinSettings,
     metrics: EditorMetrics,
     cx: &mut Context<VpShell>,
@@ -6774,10 +6822,15 @@ fn render_pinned_lane_row(
         .find(|l| l.address.key() == entry.lane_key)?;
 
     let slot = entry.slot;
-    let slot_idx = slot.saturating_sub(1);
     let pin_hex = pin_slot_hex(pins, slot);
     let addr = lane.address.key();
     let is_sub = is_sub_lane(lane);
+    let is_resuming = shell
+        .lanes_panel
+        .spatial
+        .borrow()
+        .optimistic_resuming
+        .contains_key(&entry.repo_path);
     let awaiting = shell
         .ui
         .sidebar_state
@@ -6801,7 +6854,11 @@ fn render_pinned_lane_row(
     );
     let lane_label = custom_title.unwrap_or_else(|| lane.address.name.clone());
     let branch_label = lane_branch_trimmed(lane);
-    let dot_state = lane_presence(lane, awaiting);
+    let dot_state = if is_resuming {
+        PresenceState::Reconnecting
+    } else {
+        lane_presence(lane, awaiting)
+    };
     let icon_ctx = lane_repo_icon_ctx(
         shell,
         &theme,
@@ -6826,6 +6883,7 @@ fn render_pinned_lane_row(
         to_rgba(theme.surface_bg_subtle)
     };
     let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let hover_group = SharedString::from(format!("lanes-pinned-row-group-{slot}-{addr}"));
 
     let slot_badge = div()
         .flex_shrink_0()
@@ -6866,8 +6924,9 @@ fn render_pinned_lane_row(
         ))
         .child(
             div()
-                .flex_shrink_0()
-                .max_w(logical_px(120.0))
+                .min_w_0()
+                .flex_shrink(1.0)
+                .max_w(logical_px(110.0))
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .line_height(logical_px(14.0))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -6899,6 +6958,28 @@ fn render_pinned_lane_row(
                     .child(SharedString::from(lane_label.clone())),
             )
         });
+    if !is_sub {
+        let add_sub_path = entry.repo_path.clone();
+        line1 = line1.child(
+            micro_ground_icon_btn(
+                format!("pinned-add-sub-{slot}-{addr}"),
+                "Add sub-lane",
+                CreoIconName::Plus,
+                false,
+                &theme,
+            )
+            .flex_shrink_0()
+            .opacity(0.0)
+            .group_hover(hover_group.clone(), |s| s.opacity(0.85))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |shell, _ev, window, cx| {
+                cx.stop_propagation();
+                open_add_sub_form(shell, add_sub_path.clone(), window, cx);
+            })),
+        );
+    }
     if wire_unread > 0 {
         line1 = line1.child(
             div().flex_shrink_0().child(
@@ -6960,59 +7041,74 @@ fn render_pinned_lane_row(
         body = body.child(line2);
     }
 
+    let clear_target = PinLaneTarget {
+        path: entry.repo_path.clone(),
+        address: addr.clone(),
+    };
     let shortcut = pin_shortcut_hint(slot);
-    Some(
-        div()
-            .id(SharedString::from(format!(
-                "lanes-pinned-row-{slot}-{addr}"
-            )))
-            .role(Role::Button)
-            .aria_label(SharedString::from(format!(
-                "Pinned #{slot} {repo_display} {lane_label} ({shortcut})"
-            )))
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .rounded(logical_px(tokens::RADIUS_S))
-            .overflow_hidden()
-            .bg(bg_color)
-            .border_1()
-            .border_color(border_color)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .flex()
-            .flex_col()
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |shell, _ev, _win, cx| {
-                    cx.stop_propagation();
-                    shell
-                        .lanes_panel
-                        .spatial
-                        .borrow_mut()
-                        .refresh_processings_order();
-                    shell.set_midi_pin(slot_idx, None, cx);
-                }),
-            )
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell
-                    .lanes_panel
-                    .spatial
-                    .borrow_mut()
-                    .cancel_pending_focus();
-                shell.lanes_panel.atlases.forget_frame_click();
-                shell.select_pin_by_number(slot, cx);
-            }))
-            .child(
-                div()
-                    .w_full()
-                    .h(logical_px(2.0))
-                    .flex_shrink_0()
-                    .bg(top_accent_color),
-            )
-            .child(body)
-            .into_any_element(),
-    )
+    let card = div()
+        .id(SharedString::from(format!(
+            "lanes-pinned-row-{slot}-{addr}"
+        )))
+        .group(hover_group)
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "Pinned #{slot} {repo_display} {lane_label} ({shortcut})"
+        )))
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .rounded(logical_px(tokens::RADIUS_S))
+        .overflow_hidden()
+        .bg(bg_color)
+        .border_1()
+        .border_color(border_color)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .flex_col()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |shell, _ev, _win, cx| {
+                cx.stop_propagation();
+                shell.clear_midi_pin_target(&clear_target, cx);
+            }),
+        )
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .cancel_pending_focus();
+            shell.select_pin_by_number(slot, cx);
+        }))
+        .child(
+            div()
+                .w_full()
+                .h(logical_px(2.0))
+                .flex_shrink_0()
+                .bg(top_accent_color),
+        )
+        .child(body);
+
+    let show_inline_add_sub = !is_sub
+        && !has_focus_card_in_others
+        && shell.lanes_panel.add_sub_repo.as_deref() == Some(entry.repo_path.as_str());
+    if show_inline_add_sub {
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(logical_px(2.0))
+                .child(card)
+                .child(render_focus_add_sub_form(shell, &entry.repo_path, cx))
+                .into_any_element(),
+        )
+    } else {
+        Some(card.into_any_element())
+    }
 }
 
 fn render_section_header_bar(
@@ -7110,6 +7206,7 @@ struct AtlasGroupRenderOpts<'a> {
     displayed_keys: &'a [String],
     /// Selected の Repo のカードを開く枠（[`super::lanes_atlases::expanded_atlas_key`]）。
     expanded_key: Option<&'a str>,
+    pinned_keys: &'a HashSet<(String, String)>,
     selected: Option<&'a FocusRepoView>,
     focus_gen: u64,
     tree_expanded: bool,
@@ -7356,7 +7453,7 @@ fn render_atlas_group_card(
             atlas_badge: secondary_badge.as_deref(),
             row_idx: member_idx,
         };
-        let member_el = match member {
+        match member {
             super::lanes_atlases::AtlasMember::Running(proc_group) => {
                 // Selected を開かない枠では、選択中の Repo も 1 行のコンパクト行
                 let view_selected = if expands_here { selected_path } else { None };
@@ -7384,9 +7481,12 @@ fn render_atlas_group_card(
                             shell,
                             scope,
                             row,
-                            opts.pins,
-                            opts.first_free_pin,
-                            opts.metrics,
+                            FlatRowOpts {
+                                pinned_keys: opts.pinned_keys,
+                                pins: opts.pins,
+                                first_free_pin: opts.first_free_pin,
+                                metrics: opts.metrics,
+                            },
                             cx,
                         ),
                         None => div().into_any_element(),
@@ -7412,9 +7512,12 @@ fn render_atlas_group_card(
                                 shell,
                                 row_scope,
                                 row,
-                                opts.pins,
-                                opts.first_free_pin,
-                                opts.metrics,
+                                FlatRowOpts {
+                                    pinned_keys: opts.pinned_keys,
+                                    pins: opts.pins,
+                                    first_free_pin: opts.first_free_pin,
+                                    metrics: opts.metrics,
+                                },
                                 cx,
                             ));
                         }
@@ -7432,25 +7535,7 @@ fn render_atlas_group_card(
                 opts.metrics.repo_icon_size,
                 cx,
             ),
-        };
-        // この枠の中で Repo を選んだら、その枠で Selected を開く（行の on_click → select_lane の後に届く）
-        let click_key = key.clone();
-        let click_path = member_path.clone();
-        div()
-            .id(SharedString::from(format!(
-                "atlas-member-{key}-{member_path}"
-            )))
-            .w_full()
-            .min_w_0()
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell
-                    .lanes_panel
-                    .atlases
-                    .remember_frame_click(&click_key, &click_path);
-                cx.notify();
-            }))
-            .child(member_el)
-            .into_any_element()
+        }
     };
 
     if is_collapsed {
@@ -7477,7 +7562,6 @@ fn render_atlas_group_card(
     } else if !group.members.is_empty() {
         let display = super::lanes_atlases::resolve_atlas_group_display(
             group,
-            opts.pins,
             selected_path,
             expands_here,
             shell.lanes_panel.is_sub_repo_group_expanded(&key),
@@ -7616,6 +7700,7 @@ fn render_processings_shelf(
 ) -> AnyElement {
     let ProcessingsShelfOpts {
         pinned_entries,
+        pinned_keys,
         atlas_memberships,
         atlas_groups,
         atlas_expanded_key,
@@ -7769,9 +7854,16 @@ fn render_processings_shelf(
             let atlas_badge = atlas_memberships
                 .get(&entry.repo_path)
                 .map(super::lanes_atlases::format_repo_atlas_badge);
-            if let Some(el) =
-                render_pinned_lane_row(shell, entry, atlas_badge.as_deref(), pins, metrics, cx)
-            {
+            let has_focus_card = selected_path == Some(entry.repo_path.as_str());
+            if let Some(el) = render_pinned_lane_row(
+                shell,
+                entry,
+                atlas_badge.as_deref(),
+                has_focus_card,
+                pins,
+                metrics,
+                cx,
+            ) {
                 rows = rows.child(el);
             }
         }
@@ -7813,11 +7905,12 @@ fn render_processings_shelf(
             false,
             &theme,
         ));
-        let displayed_keys = super::lanes_atlases::unpinned_atlas_keys(atlas_groups, pins);
+        let displayed_keys = super::lanes_atlases::unpinned_atlas_keys(atlas_groups);
         let atlas_opts = AtlasGroupRenderOpts {
             action_items,
             displayed_keys: &displayed_keys,
             expanded_key: atlas_expanded_key,
+            pinned_keys,
             selected,
             focus_gen,
             tree_expanded,
@@ -7843,8 +7936,10 @@ fn render_processings_shelf(
     ));
 
     if groups.is_empty() {
-        let quiet_empty = if has_pinned && atlas_groups.is_empty() {
-            "すべての稼働中 lane がピン留めされています"
+        let quiet_empty = if has_pinned && atlas_groups.is_empty() && has_unpromoted_paused {
+            "未昇格の稼働中 lane はすべてピン留めされています（下の PAUSED から再開できます）"
+        } else if has_pinned && atlas_groups.is_empty() {
+            "稼働中の lane はすべてピン留めされています"
         } else if has_unpromoted_paused {
             "未昇格の稼働中 Repo はありません（下の PAUSED から再開できます）"
         } else {
@@ -7897,9 +7992,12 @@ fn render_processings_shelf(
                         shell,
                         RowScope::PROCS,
                         row,
-                        pins,
-                        first_free_pin,
-                        metrics,
+                        FlatRowOpts {
+                            pinned_keys,
+                            pins,
+                            first_free_pin,
+                            metrics,
+                        },
                         cx,
                     )),
                     None => group_el,
@@ -7915,9 +8013,12 @@ fn render_processings_shelf(
                             shell,
                             row_scope,
                             row,
-                            pins,
-                            first_free_pin,
-                            metrics,
+                            FlatRowOpts {
+                                pinned_keys,
+                                pins,
+                                first_free_pin,
+                                metrics,
+                            },
                             cx,
                         ));
                     }
@@ -7970,12 +8071,21 @@ pub(crate) fn render_lanes_panel(
         .detach();
     }
 
-    // ① PINNED · #1–#8 セット（稼働中 Repo に実在し、World lane ではないもの。slot 1→8 昇順・1 slot = 1 行）
-    let running_repo_paths: HashSet<&str> = raw_partition
-        .processing
-        .iter()
-        .map(|g| g.repo.path.as_str())
-        .collect();
+    // ① PINNED · #1–#8 セット（find_available_pin_lane と同じ state == "running" && !optimistic_pausing 条件）
+    let running_repo_paths: HashSet<&str> = {
+        let spatial = shell.lanes_panel.spatial.borrow();
+        shell
+            .ui
+            .sidebar_state
+            .processes
+            .iter()
+            .filter(|p| {
+                p.state.as_deref() == Some("running")
+                    && !spatial.optimistic_pausing.contains_key(&p.path)
+            })
+            .map(|p| p.path.as_str())
+            .collect()
+    };
     let pinned_entries =
         collect_pinned_lane_entries(&shell.ui.sidebar_state, &pins, &running_repo_paths);
     let pinned_key_set = pinned_lane_key_set(&pinned_entries);
@@ -8016,11 +8126,8 @@ pub(crate) fn render_lanes_panel(
         &pins,
     );
     // Q1 = 案 A, Q3 = 案 1: 上段 PINNED に載った lane を下段 OTHERS（Atlas 枠・PROCs・Selected カード）から
-    // lane 単位で完全除外し、0 件になった Repo 行・Atlas 枠を非表示にする
-    let active_lane_addr = (!shell.ui.sidebar_state.devices_active)
-        .then_some(shell.ui.sidebar_state.active_lane_address.as_deref())
-        .flatten();
-    let partition = filter_pinned_from_partition(partition, &pinned_key_set, active_lane_addr);
+    // lane 単位で完全除外し、0 件になった Repo 行・Atlas 枠を非表示にする（未ピン sibling があれば focus は維持）
+    let partition = filter_pinned_from_partition(partition, &pinned_key_set);
     let atlas_groups =
         super::lanes_atlases::filter_pinned_from_atlases(atlas_groups, &pinned_key_set);
     // Q2 = 案 1: 各 Repo は Primary Atlas の 1 枠にだけ居る
@@ -8056,7 +8163,6 @@ pub(crate) fn render_lanes_panel(
         partition.processing.clone(),
         &ProcessingOrderInputs {
             state: &shell.ui.sidebar_state,
-            pins: &pins,
             wire_unread_counts: &shell.ui.wire_unread_counts,
             warmth: &shell.ui.persist.session.repo_warmth,
             now_ms: now_epoch_ms(),
@@ -8086,11 +8192,16 @@ pub(crate) fn render_lanes_panel(
             expanded_key: atlas_expanded_key.as_deref(),
             open_drawer_item_count,
             expanded_sub_repos: &shell.lanes_panel.expanded_sub_repo_groups,
-            pins: &pins,
             sidebar_state: &shell.ui.sidebar_state,
             wire_unread_counts: &shell.ui.wire_unread_counts,
         },
     );
+    let pinned_layout_sig =
+        pinned_layout_signature(&pinned_entries, &shell.ui.sidebar_state, &atlas_memberships);
+    let procs_row_counts_map: HashMap<&str, usize> = latest_groups
+        .iter()
+        .map(|g| (g.repo.path.as_str(), g.rows.len()))
+        .collect();
     let (
         display_order,
         start_flip,
@@ -8109,9 +8220,20 @@ pub(crate) fn render_lanes_panel(
             spatial.observe_processings_selected_and_arm_reveal(selected_path.as_deref());
         let reveal_next_frame = reveal_next_frame || spatial.processings_pending_reveal.is_some();
         let order = spatial.resolve_processings_order(&latest_order);
+        let procs_row_counts: Vec<(String, usize)> = order
+            .iter()
+            .map(|p| {
+                (
+                    p.clone(),
+                    procs_row_counts_map.get(p.as_str()).copied().unwrap_or(0),
+                )
+            })
+            .collect();
         let atlas_shifted = spatial.last_atlas_layout_sig != atlas_layout_sig
+            || spatial.last_pinned_layout_sig != pinned_layout_sig
+            || spatial.last_procs_row_counts != procs_row_counts
             || spatial.processings_last_base_idx != scroll_layout.processings_base_idx;
-        // Selected 切替または上段 ATLASES の高さ変化があったコマは旧位置からの席替えが跳ぶので滑らせない
+        // Selected 切替または上段 PINNED / ATLASES / PROCs 行数の高さ変化があったコマは滑らせない
         let animate = !reduced_motion && !selected_changed && !atlas_shifted;
         let measured = if animate {
             measure_processings_rows(&spatial, now)
@@ -8128,6 +8250,8 @@ pub(crate) fn render_lanes_panel(
         );
         spatial.processings_last_base_idx = scroll_layout.processings_base_idx;
         spatial.last_atlas_layout_sig = atlas_layout_sig;
+        spatial.last_pinned_layout_sig = pinned_layout_sig;
+        spatial.last_procs_row_counts = procs_row_counts;
         spatial.last_atlas_item_by_repo = scroll_layout.atlas_item_by_repo;
         let offsets: HashMap<String, f32> = order
             .iter()
@@ -8210,6 +8334,7 @@ pub(crate) fn render_lanes_panel(
         shell,
         ProcessingsShelfOpts {
             pinned_entries: &pinned_entries,
+            pinned_keys: &pinned_key_set,
             atlas_memberships: &atlas_memberships,
             atlas_groups: &atlas_groups,
             atlas_expanded_key: atlas_expanded_key.as_deref(),
@@ -8848,14 +8973,12 @@ mod tests {
             ProcessingGroupView::RootOnly(_)
         ));
 
-        let pins = sample_pins(vec![]);
         let unread = HashMap::new();
         let warmth = std::collections::BTreeMap::new();
         let ordered = order_processing_groups(
             part.processing.clone(),
             &ProcessingOrderInputs {
                 state: &state,
-                pins: &pins,
                 wire_unread_counts: &unread,
                 warmth: &warmth,
                 now_ms: 0,
@@ -10113,9 +10236,9 @@ mod tests {
     }
 
     #[test]
-    fn order_processing_groups_puts_pins_first_then_needs_you_then_warmth_and_sorts_lanes() {
+    fn order_processing_groups_sorts_by_needs_you_then_warmth_ignoring_stale_raw_pins() {
         let mut state = SidebarState::default();
-        for name in ["cold", "hot", "asking", "pinned"] {
+        for name in ["cold", "hot", "asking", "stale_pin"] {
             state
                 .processes
                 .push(test_repo(&format!("/r/{name}"), name, Some("running")));
@@ -10130,22 +10253,22 @@ mod tests {
             .lanes_by_repo
             .insert("/r/asking".into(), vec![test_lane("asking", "lead")]);
         state.lanes_by_repo.insert(
-            "/r/pinned".into(),
+            "/r/stale_pin".into(),
             vec![
-                test_lane("pinned", "lead"),
-                test_lane("pinned", "b-sub"),
-                test_lane("pinned", "a-sub"),
+                test_lane("stale_pin", "lead"),
+                test_lane("stale_pin", "b-sub"),
+                test_lane("stale_pin", "a-sub"),
             ],
         );
         state.awaiting_input.insert("asking/lane/lead".into(), true);
-        // pinned の b-sub を #2、lead を #6 にピン
-        let pins = sample_pins(vec![
+        // stale_pin に旧ピンが残っていても、OTHERS 側は needs_you -> warmth の順（生 pins 非依存）
+        let _stale_pins = sample_pins(vec![
             None,
-            Some(("/r/pinned", "pinned/lane/b-sub")),
+            Some(("/r/stale_pin", "stale_pin/lane/b-sub")),
             None,
             None,
             None,
-            Some(("/r/pinned", "pinned/lane/lead")),
+            Some(("/r/stale_pin", "stale_pin/lane/lead")),
         ]);
         let mut warmth = std::collections::BTreeMap::new();
         warmth.insert(
@@ -10168,21 +10291,23 @@ mod tests {
             part.processing,
             &ProcessingOrderInputs {
                 state: &state,
-                pins: &pins,
                 wire_unread_counts: &wire,
                 warmth: &warmth,
                 now_ms: 1_000,
             },
         );
         let paths: Vec<&str> = ordered.iter().map(|g| g.repo.path.as_str()).collect();
-        assert_eq!(paths, vec!["/r/pinned", "/r/asking", "/r/hot", "/r/cold"]);
-        // Repo 内: ピン番号昇順 → lead → sub-lane（名前順）
-        let lanes: Vec<&str> = ordered[0]
+        assert_eq!(
+            paths,
+            vec!["/r/asking", "/r/hot", "/r/cold", "/r/stale_pin"]
+        );
+        // Repo 内も生 pins ではなく lead -> sub-lane（名前順）
+        let lanes: Vec<&str> = ordered[3]
             .rows
             .iter()
             .filter_map(|r| r.lane.as_ref().map(|l| l.address.name.as_str()))
             .collect();
-        assert_eq!(lanes, vec!["b-sub", "lead", "a-sub"]);
+        assert_eq!(lanes, vec!["lead", "a-sub", "b-sub"]);
     }
 
     #[test]
@@ -11413,8 +11538,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let filtered =
-            filter_pinned_from_partition(part, &pinned, state.active_lane_address.as_deref());
+        let filtered = filter_pinned_from_partition(part, &pinned);
 
         // beta is fully pinned -> dropped from Others
         assert_eq!(filtered.processing.len(), 1);
@@ -11437,7 +11561,7 @@ mod tests {
     }
 
     #[test]
-    fn pinning_lead_keeps_multiple_unpinned_sub_lanes_visible_via_all_rows() {
+    fn pinning_lead_keeps_unpinned_sub_lanes_in_focus_and_all_rows() {
         let mut state = SidebarState::default();
         let mut alpha = RepoPaneState::new("/repos/alpha", "alpha");
         alpha.state = Some("running".into());
@@ -11450,20 +11574,84 @@ mod tests {
                 test_lane("alpha", "sub-2"),
             ],
         );
-        // Active lane is pinned lead -> focus cleared so pinned row alone is active
+        // Active lane is pinned lead -> H-1: focus stays with root_lane=None and remaining sub-lanes
         state.active_lane_address = Some("alpha/lane/lead".into());
         let spatial = LanesSpatialState::new();
         let part = partition_repos_and_lanes(&state, &spatial);
         let pinned: HashSet<(String, String)> = [("/repos/alpha".into(), "alpha/lane/lead".into())]
             .into_iter()
             .collect();
-        let filtered =
-            filter_pinned_from_partition(part, &pinned, state.active_lane_address.as_deref());
-        assert!(filtered.focus.is_none());
+        let filtered = filter_pinned_from_partition(part, &pinned);
+        let focus = filtered
+            .focus
+            .expect("H-1: focus remains when unpinned sibling lanes survive");
+        assert!(focus.root_lane.is_none());
+        let subs: Vec<String> = focus.sub_lanes.iter().map(|l| l.address.key()).collect();
+        assert_eq!(subs, vec!["alpha/lane/sub-1", "alpha/lane/sub-2"]);
         assert_eq!(filtered.processing.len(), 1);
         assert_eq!(
             processings_group_view(&filtered.processing[0], None),
             ProcessingGroupView::AllRows
+        );
+    }
+
+    #[test]
+    fn unpinned_sub_lane_dot_tones_excludes_pinned_sub_lanes() {
+        let mut state = SidebarState::default();
+        let lanes = vec![
+            test_lane("alpha", "lead"),
+            test_lane("alpha", "sub-pinned"),
+            test_lane("alpha", "sub-open"),
+        ];
+        state
+            .awaiting_input
+            .insert("alpha/lane/sub-pinned".into(), true);
+        let unread = HashMap::new();
+        let pinned: HashSet<(String, String)> =
+            [("/repos/alpha".into(), "alpha/lane/sub-pinned".into())]
+                .into_iter()
+                .collect();
+        let tones = unpinned_sub_lane_dot_tones("/repos/alpha", &lanes, &pinned, &state, &unread);
+        assert_eq!(tones.len(), 1);
+        assert_eq!(tones[0], ChildDotTone::Idle);
+    }
+
+    #[test]
+    fn pinned_layout_signature_tracks_slot_lane_and_line2_presence() {
+        let mut state = SidebarState::default();
+        let mut lane_no_branch = test_lane("alpha", "lead");
+        lane_no_branch.branch = None;
+        state
+            .lanes_by_repo
+            .insert("/repos/alpha".into(), vec![lane_no_branch]);
+        let entries = vec![PinnedLaneEntry {
+            slot: 1,
+            repo_path: "/repos/alpha".into(),
+            lane_key: "alpha/lane/lead".into(),
+        }];
+        let empty_memberships = HashMap::new();
+        let base = pinned_layout_signature(&entries, &state, &empty_memberships);
+
+        // Slot change alters signature
+        let moved = vec![PinnedLaneEntry {
+            slot: 2,
+            repo_path: "/repos/alpha".into(),
+            lane_key: "alpha/lane/lead".into(),
+        }];
+        assert_ne!(
+            base,
+            pinned_layout_signature(&moved, &state, &empty_memberships)
+        );
+
+        // Branch appearing (line2 toggled on) alters signature
+        let mut lane_with_branch = test_lane("alpha", "lead");
+        lane_with_branch.branch = Some("wip/test".into());
+        state
+            .lanes_by_repo
+            .insert("/repos/alpha".into(), vec![lane_with_branch]);
+        assert_ne!(
+            base,
+            pinned_layout_signature(&entries, &state, &empty_memberships)
         );
     }
 
