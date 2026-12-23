@@ -969,7 +969,7 @@ pub(crate) fn render_workspace(
     };
 
     let main_content: AnyElement = if board_open {
-        let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, cx);
+        let board_el = super::board_pane::render_board_pane(shell, &repo_path, &lane, window, cx);
         if let Some(body) = body {
             div()
                 .flex_1()
@@ -1001,6 +1001,7 @@ pub(crate) fn render_workspace(
         }
     } else {
         shell.board_ui.clear_image_viewer(cx);
+        shell.board_ui.teardown_browser();
         shell.board_ui.hide_webview();
         body.expect("workspace body is always rendered when board is closed")
     };

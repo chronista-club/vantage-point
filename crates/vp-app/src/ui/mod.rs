@@ -825,7 +825,8 @@ impl VpShell {
         })
         .detach();
 
-        let board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+        let mut board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+        board_ui.set_event_proxy(runtime.proxy.clone());
         let installed_fonts =
             crate::settings::sanitize_system_font_names(window.text_system().all_font_names());
         let (initial_ui_font, _) = crate::settings::resolve_effective_font(
@@ -943,6 +944,13 @@ impl VpShell {
                     item_id: Some(id),
                 } => {
                     board_pane::settle_creo_pending(&mut self.board_ui.creo_pending, method, id);
+                }
+                AppEvent::BoardBrowserNavigated {
+                    item_id,
+                    epoch,
+                    url,
+                } => {
+                    self.on_board_browser_navigated(item_id, *epoch, url);
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
@@ -1109,6 +1117,7 @@ impl VpShell {
         self.ui.viewing_lanes_section = next == NavSection::Lanes;
         if next != NavSection::Lanes {
             self.board_ui.clear_image_viewer(cx);
+            self.board_ui.teardown_browser();
             self.board_ui.hide_webview();
             self.lane_hud.dismiss_now();
         }

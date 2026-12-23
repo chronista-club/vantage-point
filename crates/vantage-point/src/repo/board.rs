@@ -34,7 +34,7 @@ fn board_key(scope: Option<&str>, lane: Option<&str>) -> (String, String, Option
     ("lane".to_string(), lane_name, broadcast_lane)
 }
 
-/// board item の (content_type, 本文, 元ファイル path)。url は board に貼らない。
+/// board item の (content_type, 本文, 元ファイル path)。url は browser として保存する。
 fn content_to_parts(content: &Content) -> Option<(&'static str, String, Option<String>)> {
     match content {
         Content::Markdown(s) => Some(("markdown", s.clone(), None)),
@@ -44,17 +44,19 @@ fn content_to_parts(content: &Content) -> Option<(&'static str, String, Option<S
         Content::Image { source_path, thumb } => {
             Some(("image", thumb.clone(), source_path.clone()))
         }
-        Content::Url(_) => None,
+        Content::Url(url) => Some(("browser", url.clone(), None)),
     }
 }
 
 fn normalize_board_content_type(ct: &str) -> Option<&'static str> {
-    match ct {
+    match ct.trim().to_ascii_lowercase().as_str() {
         "markdown" => Some("markdown"),
         "html" => Some("html"),
         "log" | "text" => Some("text"),
         "drawio" => Some("drawio"),
         "image" => Some("image"),
+        "url" => Some("url"),
+        "browser" => Some("browser"),
         _ => None,
     }
 }
@@ -296,7 +298,7 @@ pub(crate) async fn handle_board_update(
         Some(ct) => normalize_board_content_type(ct)
             .ok_or_else(|| {
                 format!(
-                    "board_update: content_type '{}' は board 非対応（markdown / html / log / drawio / image のみ）",
+                    "board_update: content_type '{}' は board 非対応（markdown / html / log / drawio / image / url / browser のみ）",
                     ct
                 )
             })?
@@ -1857,15 +1859,39 @@ mod tests {
             "content_type 省略で既存 type(html) が保たれる"
         );
 
+        dispatch_repo_method(
+            &state,
+            "board_update",
+            serde_json::json!({ "id": id, "content": "http://localhost:3000", "content_type": "url" }),
+        )
+        .await
+        .expect("url content_type の update が通る");
+        let read_url = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board url");
+        assert_eq!(read_url["items"][0]["contentType"], "url");
+
+        dispatch_repo_method(
+            &state,
+            "board_update",
+            serde_json::json!({ "id": id, "content": "http://localhost:5173", "content_type": "browser" }),
+        )
+        .await
+        .expect("browser content_type の update が通る");
+        let read_browser = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board browser");
+        assert_eq!(read_browser["items"][0]["contentType"], "browser");
+
         let bad_ct = dispatch_repo_method(
             &state,
             "board_update",
-            serde_json::json!({ "id": id, "content": "x", "content_type": "url" }),
+            serde_json::json!({ "id": id, "content": "x", "content_type": "bogus" }),
         )
         .await;
         assert!(
             bad_ct.is_err(),
-            "url content_type の update は error: {bad_ct:?}"
+            "未対応 content_type の update は error: {bad_ct:?}"
         );
 
         let err = dispatch_repo_method(
@@ -1875,6 +1901,39 @@ mod tests {
         )
         .await;
         assert!(err.is_err(), "未知 id の update は error: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn show_url_saves_as_browser_item() {
+        use crate::db::VpDb;
+        use crate::repo::state::build_test_app_state_with;
+        use crate::repo::unison_server::dispatch_repo_method;
+        use std::sync::Arc;
+
+        let db = Arc::new(VpDb::connect_mem().await.unwrap());
+        db.define_schema().await.unwrap();
+        let state = build_test_app_state_with("/repos/vp", Some(db)).await;
+
+        let show = serde_json::json!({
+            "type": "show",
+            "pane_id": "main",
+            "content": { "url": "http://localhost:3000/" },
+            "append": false,
+            "title": "Dev Server"
+        });
+        let res = dispatch_repo_method(&state, "show", show)
+            .await
+            .expect("show url");
+        assert_eq!(res["status"], "ok");
+
+        let read = dispatch_repo_method(&state, "read_board", serde_json::json!({}))
+            .await
+            .expect("read_board");
+        let items = read["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["contentType"], "browser");
+        assert_eq!(items[0]["content"], "http://localhost:3000/");
+        assert_eq!(items[0]["title"], "Dev Server");
     }
 
     #[tokio::test]
