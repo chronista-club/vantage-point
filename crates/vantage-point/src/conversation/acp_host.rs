@@ -320,6 +320,7 @@ pub struct AcpAgentHost {
     grok: Arc<super::grok_settings::GrokConfigState>,
     replay: ReplayRequester,
     port: Mutex<Option<ReplayPort>>,
+    answered: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl AcpAgentHost {
@@ -371,6 +372,7 @@ impl AcpAgentHost {
         let engine = config.engine;
         let host = Arc::new(host);
         let (replay, requests) = ReplayRequester::channel();
+        let (answered, answered_rx) = tokio::sync::mpsc::unbounded_channel();
         let whom = format!("repo={}, lane={}", config.repo, config.lane);
         tokio::spawn(watch_exit(engine, whom.clone(), host.subscribe()));
         let grok = Arc::default();
@@ -386,7 +388,9 @@ impl AcpAgentHost {
             port: Mutex::new(Some(ReplayPort {
                 source: Arc::new(AcpReplaySource(handle)),
                 requests,
+                answered: Some(answered_rx),
             })),
+            answered,
             host,
             grok,
         }
@@ -508,7 +512,9 @@ impl AcpAgentHost {
         self.host
             .respond_permission(request_id, answers, cancel)
             .await
-            .map_err(|e| anyhow::anyhow!("{} の質問に答えられません: {e}", self.engine.name()))
+            .map_err(|e| anyhow::anyhow!("{} の質問に答えられません: {e}", self.engine.name()))?;
+        let _ = self.answered.send(request_id.to_string());
+        Ok(())
     }
 
     pub fn stop(&mut self) {

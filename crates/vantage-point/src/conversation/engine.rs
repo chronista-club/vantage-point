@@ -274,6 +274,14 @@ impl ChatHost {
         }
     }
 
+    /// replay の後に配り直す未回答の要求。ACP は pump が控えから配り直すので、ここには出ない。
+    pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
+        match self {
+            ChatHost::Claude(h) => h.pending_interaction_events(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn acp_config(&self) -> Option<super::acp_config::AcpConfigView> {
         match self {
             ChatHost::Grok(h)

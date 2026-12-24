@@ -28,8 +28,8 @@ pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 pub const MAX_MEMORY_BYTES: usize = 2 * 1024 * 1024;
 /// 1 回の評価で許す interrupt の回数。
 pub const MAX_STEPS: usize = 25_000;
-/// 1 回の評価の壁時計の上限。
-pub const MAX_WALL: Duration = Duration::from_millis(25);
+/// 1 回の評価の壁時計の上限。混んだ機械で thread が待たされただけで切れない長さにする。
+pub const MAX_WALL: Duration = Duration::from_millis(200);
 /// phase の数の範囲。
 pub const MAX_PHASES: usize = 16;
 /// 1 つの `cmd` の要素数の上限。

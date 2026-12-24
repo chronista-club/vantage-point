@@ -609,3 +609,152 @@ async fn context_falls_back_to_turn_completed_without_support() {
     let done = feed.next("turn_completed").await;
     assert_eq!(done["event"]["context_window"], 1000);
 }
+
+fn can_use_tool(id: &str, tool: &str, input: Value) -> Value {
+    json!({
+        "type": "control_request", "request_id": id,
+        "request": {"subtype": "can_use_tool", "tool_name": tool, "input": input},
+    })
+}
+
+/// 質問 `q1` と承認 `p1` をこの順で出し、両方が購読者に届くまで待つ。
+async fn ask_two(rig: &Rig, feed: &mut ContextFeed) {
+    emit_frames(
+        rig,
+        &[
+            can_use_tool(
+                "q1",
+                "AskUserQuestion",
+                json!({"questions": [{"question": "どれ?", "header": "色", "options": [{"label": "赤"}]}]}),
+            ),
+            can_use_tool("p1", "Bash", json!({"command": "ls"})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        feed.next("question").await["event"]["request_id"],
+        json!("q1")
+    );
+    assert_eq!(
+        feed.next("permission_request").await["event"]["request_id"],
+        json!("p1")
+    );
+}
+
+/// engine の stdout に frame を流させる。
+async fn emit_frames(rig: &Rig, frames: &[Value]) {
+    let lines: String = frames.iter().map(|f| format!("{f}\n")).collect();
+    std::fs::write(rig.dir.join("turn.jsonl"), lines).unwrap();
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+}
+
+async fn answer(rig: &Rig, id: &str) -> Result<Value, String> {
+    dispatch_repo_method(
+        &rig.state,
+        "conversation_respond",
+        json!({"lane": rig.addr.canonical(), "session": 1, "request_id": id, "behavior": "allow"}),
+    )
+    .await
+}
+
+fn responses(rig: &Rig) -> Vec<String> {
+    rig.stdin()
+        .iter()
+        .filter(|v| v["type"] == "control_response")
+        .map(|v| v["response"]["request_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// 開き直した client に届く列の、`ReplayEnd` より後の対話カード。
+async fn cards_after_replay(rig: &Rig, feed: &mut ContextFeed) -> Vec<(String, String)> {
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    feed.next("replay_end").await;
+    let mut cards = Vec::new();
+    while let Ok((_, message)) = feed.0.try_recv() {
+        let event = serde_json::to_value(message).unwrap()["event"].clone();
+        if let Some(id) = event["request_id"].as_str() {
+            cards.push((event["kind"].as_str().unwrap().to_string(), id.to_string()));
+        }
+    }
+    cards
+}
+
+fn card(kind: &str, id: &str) -> (String, String) {
+    (kind.into(), id.into())
+}
+
+#[tokio::test]
+async fn unanswered_cards_are_redelivered_in_order_after_replay_end() {
+    let rig = Rig::new("cards").await;
+    let mut feed = start_with_feed(&rig).await;
+    ask_two(&rig, &mut feed).await;
+    // 会話 id の無い session と、transcript を読む session の両方の経路。
+    for conversation in [None, Some("no-such-transcript")] {
+        session_registry::set_conversation("cards", "lead", "claude", 1, conversation).unwrap();
+        assert_eq!(
+            cards_after_replay(&rig, &mut feed).await,
+            [card("question", "q1"), card("permission_request", "p1")],
+            "conversation={conversation:?}"
+        );
+    }
+    answer(&rig, "q1").await.unwrap();
+    feed.next("permission_cancelled").await;
+    assert_eq!(
+        cards_after_replay(&rig, &mut feed).await,
+        [card("permission_request", "p1")],
+        "回答済みは配り直さない"
+    );
+}
+
+#[tokio::test]
+async fn answering_closes_the_card_everywhere_and_a_second_answer_is_refused() {
+    let rig = Rig::new("answer").await;
+    let mut feed = start_with_feed(&rig).await;
+    ask_two(&rig, &mut feed).await;
+
+    answer(&rig, "p1").await.unwrap();
+    let closed = feed.next("permission_cancelled").await;
+    assert_eq!(
+        closed["event"]["request_id"], "p1",
+        "答えた要求だけを閉じる"
+    );
+    rig.until("回答", |r| responses(r) == ["p1"]).await;
+
+    for id in ["p1", "unknown"] {
+        assert!(
+            answer(&rig, id).await.is_err(),
+            "{id} への回答は受け付けない"
+        );
+    }
+    rig.settle().await;
+    assert_eq!(responses(&rig), ["p1"], "engine へ余分な応答を送らない");
+    assert!(answer(&rig, "q1").await.is_ok(), "残りの要求には答えられる");
+}
+
+/// engine が自分で取り下げた要求（中断など）も、答えた要求と同じに扱う。
+#[tokio::test]
+async fn request_withdrawn_by_the_engine_is_closed_refused_and_not_redelivered() {
+    use crate::conversation::progress::ProgressPhase;
+    let rig = Rig::new("withdrawn").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(&rig, &[can_use_tool("p1", "Bash", json!({}))]).await;
+    feed.next("permission_request").await;
+    emit_frames(
+        &rig,
+        &[json!({"type": "control_cancel_request", "request_id": "p1"})],
+    )
+    .await;
+    let closed = feed.next("permission_cancelled").await;
+    assert_eq!(closed["event"]["request_id"], "p1");
+    let progress = rig
+        .state
+        .topic_router
+        .conversation_progress
+        .view(&rig.addr.canonical(), 1)
+        .unwrap();
+    assert_ne!(progress.phase, ProgressPhase::Requesting);
+    assert!(answer(&rig, "p1").await.is_err());
+    assert_eq!(cards_after_replay(&rig, &mut feed).await, []);
+}

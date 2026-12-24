@@ -175,7 +175,7 @@ run (run-id)"0001797306312671-1a2b3c4d" chain=review slot=review version=1 link-
 - base から `require` / `load` / `loadstring` / `dofile` / `loadfile` / `getfenv` / `setfenv` / `print` / `collectgarbage` を消す
 - `Lua::sandbox(true)` で環境を読み取り専用にする
 - chunk は `ChunkMode::Text`（bytecode は Luau が検証しない）
-- メモリ `MAX_MEMORY_BYTES`（2 MiB）、interrupt `MAX_STEPS`（25000）、壁時計 `MAX_WALL`（25 ms）
+- メモリ `MAX_MEMORY_BYTES`（2 MiB）、interrupt `MAX_STEPS`（25000）、壁時計 `MAX_WALL`（200 ms）
 - 予算が一度切れたら以後の interrupt はすべて失敗する。`pcall` が 1 回握っても次の interrupt で止まる
 - script は 64 KiB まで。戻り値は table か `function(ctx) -> table`。`ctx` は読み取り専用（`repo_root_name` / `os`）
 - table の読みは rawget だけ（metamethod を走らせない）。整数の欄は Luau の number（f64）を整数値か確かめて読む

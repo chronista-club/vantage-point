@@ -1123,6 +1123,19 @@ impl LanePool {
             .session_init()
     }
 
+    /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。engine が居なければ空。
+    pub(crate) fn chat_pending_interactions(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+    ) -> Vec<crate::conversation::ConversationEvent> {
+        self.chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .map(|slot| slot.host.pending_interaction_events())
+            .unwrap_or_default()
+    }
+
     /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
     pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
         if let Some(link) = self
