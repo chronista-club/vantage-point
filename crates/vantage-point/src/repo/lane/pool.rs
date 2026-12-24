@@ -1093,17 +1093,16 @@ impl LanePool {
             .session_init()
     }
 
-    pub(crate) fn chat_context(
-        &self,
-        addr: &LaneAddress,
-        session: SessionKey,
-    ) -> Option<crate::conversation::ClaudeContext> {
-        self.chat_engines
-            .get(addr)?
-            .get(&session)?
-            .host
-            .context_link()?
-            .snapshot()
+    /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
+    pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
+        if let Some(link) = self
+            .chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .and_then(|slot| slot.host.context_link())
+        {
+            link.request_refresh();
+        }
     }
 
     pub fn chat_commit_seq(&self, addr: &LaneAddress, session: Option<SessionKey>) -> Option<u64> {

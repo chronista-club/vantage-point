@@ -37,11 +37,18 @@ while IFS= read -r line; do
       frame "$t"
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
     *'"subtype":"get_context_usage"'*)
+      if [ -f '@DIR@/hold' ]; then
+        rm '@DIR@/hold'
+        printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/context.json')" > '@DIR@/held-reply'
+        continue
+      fi
       [ -f '@DIR@/context-error' ] && printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"busy"}}\n' "$rid" && continue
       [ -f '@DIR@/context.json' ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/context.json')" ;;
     *'"subtype":"set_model"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid" ;;
-    *'"text":"turn"'*) cat '@DIR@/turn.jsonl' ;;
+    *'"text":"turn"'*)
+      cat '@DIR@/turn.jsonl'
+      [ -f '@DIR@/held-reply' ] && cat '@DIR@/held-reply' && rm '@DIR@/held-reply' ;;
     *'"text":"die"'*) exit 0 ;;
     *'/rename '*)
       frame "$(printf '%s\n' "$line" | sed -n 's/.*\/rename \([^"]*\)".*/\1/p')" ;;
@@ -432,6 +439,13 @@ impl ContextFeed {
         .await
         .unwrap_or_else(|_| panic!("{kind} が届かない"))
     }
+
+    fn assert_no_context(&mut self) {
+        while let Ok((_, message)) = self.0.try_recv() {
+            let message = serde_json::to_value(message).unwrap();
+            assert_ne!(message["event"]["kind"], "context_usage", "{message}");
+        }
+    }
 }
 
 /// `start` と同じだが、本物の pump で router まで流す。
@@ -545,10 +559,35 @@ async fn stale_context_is_not_replayed_after_a_failed_refresh() {
     rig.call("conversation_demand_start", json!({"session": 1}))
         .await;
     feed.next("replay_end").await;
-    while let Ok((_, message)) = feed.0.try_recv() {
-        let message = serde_json::to_value(message).unwrap();
-        assert_ne!(message["event"]["kind"], "context_usage", "{message}");
-    }
+    rig.settle().await;
+    feed.assert_no_context();
+}
+
+/// turn の前に頼んだ応答が turn の後に届いても、進んだゲージを戻さない（次の取り直しが失敗しても）。
+#[tokio::test]
+async fn context_requested_before_the_turn_ended_is_discarded() {
+    let rig = Rig::new("ctxlate").await;
+    std::fs::write(rig.dir.join("context.json"), context_response(300, 900)).unwrap();
+    std::fs::write(rig.dir.join("hold"), "").unwrap();
+    std::fs::write(rig.dir.join("context-error"), "").unwrap();
+    std::fs::write(
+        rig.dir.join("turn.jsonl"),
+        concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let mut feed = start_with_feed(&rig).await;
+    rig.until("応答の保留", |r| r.dir.join("held-reply").exists())
+        .await;
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+    feed.next("turn_completed").await;
+    rig.until("応答の放出", |r| !r.dir.join("held-reply").exists())
+        .await;
+    rig.settle().await;
+    feed.assert_no_context();
 }
 
 /// `get_context_usage` を知らない CLI では、従来どおり turn 完了の値だけが届く。

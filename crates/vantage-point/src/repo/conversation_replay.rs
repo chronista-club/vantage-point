@@ -232,7 +232,12 @@ async fn replay_once(
                 .chat_session_init(addr, Some(resolved.key)),
         );
         route_conversation(state, lane, resolved.key, events).await;
-        route_context(state, addr, lane, resolved.key).await;
+        // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
+        state
+            .lane_pool
+            .read()
+            .await
+            .refresh_claude_context(addr, resolved.key);
         tracing::info!(
             "conversation replay-log: {count} events を配送 (lane={lane}, session={})",
             resolved.key
@@ -265,7 +270,12 @@ async fn replay_once(
 
     let count = events.len();
     route_conversation(state, lane, resolved.key, events).await;
-    route_context(state, addr, lane, resolved.key).await;
+    // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
+    state
+        .lane_pool
+        .read()
+        .await
+        .refresh_claude_context(addr, resolved.key);
     tracing::info!(
         "conversation transcript replay: {count} events を配送 (lane={lane}, session={}, in-flight tail={tail_len})",
         resolved.key
@@ -372,34 +382,6 @@ pub(crate) async fn handle_conversation_demand_stop(
     );
     crate::repo::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({"status": "slept", "lane": lane, "sessions": dropped}))
-}
-
-/// transcript に無い Context の値を配り直す。会話の列を流し終えてから読む: `ReplayStart` が内訳を消すので、
-/// 先に読むと、その間に届いた live の値ごと失われる。
-async fn route_context(
-    state: &RepoState,
-    addr: &crate::repo::lane::LaneAddress,
-    lane: &str,
-    session: crate::lane::session_registry::SessionKey,
-) {
-    let mut sent = None;
-    // 読んでから流すまでに live の新しい値が先に届くと、古い値が最後に残る。変わっていれば流し直す。
-    loop {
-        let latest = state.lane_pool.read().await.chat_context(addr, session);
-        let Some(context) = latest.filter(|latest| sent.as_ref() != Some(latest)) else {
-            return;
-        };
-        state
-            .topic_router
-            .route(crate::protocol::RepoMessage::ConversationEvent {
-                lane: lane.to_string(),
-                session,
-                event: context.event(),
-                context_breakdown: context.categories.clone(),
-            })
-            .await;
-        sent = Some(context);
-    }
 }
 
 async fn route_conversation(

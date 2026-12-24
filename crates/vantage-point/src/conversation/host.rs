@@ -131,10 +131,17 @@ impl ContextLink {
     }
 
     /// 進行中の取り直しがあれば、その後にもう 1 回だけ走る（容量 1 の channel にまとめる）。
-    fn request_refresh(&self) {
+    pub(crate) fn request_refresh(&self) {
         if let Some(tx) = self.refresh.upgrade() {
             let _ = tx.try_send(());
         }
+    }
+
+    /// 持っている値を古いものとして捨て、取り直す。`latest` の lock の中で呼ぶ: 進行中だった取り直しの応答は、
+    /// 同じ lock の中で合図の有無を見て捨てられる。
+    fn invalidate(&self, latest: &mut Option<ClaudeContext>) {
+        *latest = None;
+        self.request_refresh();
     }
 }
 
@@ -376,8 +383,7 @@ impl ClaudeConfigHandle {
             *init_model = Some(resolved.to_string());
         }
         // 分母は model で変わる。前の model の値を turn 完了や replay に使わせない。
-        *self.context.latest() = None;
-        self.context.request_refresh();
+        self.context.invalidate(&mut self.context.latest());
         Ok(payload)
     }
 
@@ -738,22 +744,25 @@ impl ClaudeHost {
                         // 載らない = 保持しないと GUI 再起動で永久に失われる）。
                         *pump_session_init.lock().expect("session_init lock") = Some(event.clone());
                     }
-                    // `modelUsage.contextWindow` は圧縮の方針を含まない。分母を揃えないと turn ごとに針が動く。
-                    if let ConversationEvent::TurnCompleted {
-                        context_window: Some(window),
-                        ..
-                    } = &mut event
-                        && let Some(context) = pump_context.latest().as_ref()
-                    {
-                        *window = context.window;
-                    }
-                    let turn_ended = matches!(
+                    if matches!(
                         event,
                         ConversationEvent::TurnCompleted { .. } | ConversationEvent::Error { .. }
-                    );
-                    let _ = tx.send(event);
-                    if turn_ended {
-                        pump_context.request_refresh();
+                    ) {
+                        // 送信までを lock に含め、turn の前に取った値がこの event の後に流れないようにする。
+                        let mut latest = pump_context.latest();
+                        // `modelUsage.contextWindow` は圧縮の方針を含まない。分母を揃えないと turn ごとに針が動く。
+                        if let ConversationEvent::TurnCompleted {
+                            context_window: Some(window),
+                            ..
+                        } = &mut event
+                            && let Some(context) = latest.as_ref()
+                        {
+                            *window = context.window;
+                        }
+                        pump_context.invalidate(&mut latest);
+                        let _ = tx.send(event);
+                    } else {
+                        let _ = tx.send(event);
                     }
                 }
             }
@@ -811,16 +820,20 @@ impl ClaudeHost {
         let tx = host.event_tx.clone();
         tokio::spawn(async move {
             while refresh_rx.recv().await.is_some() {
-                match handle.get_context_usage().await {
+                let context = handle.get_context_usage().await;
+                let mut latest = handle.context.latest();
+                if !refresh_rx.is_empty() {
+                    // 待つ間に turn か model が進んだ。この応答は古いので、次の応答に任せる。
+                    continue;
+                }
+                match context {
                     Ok(context) => {
                         let event = context.event();
-                        // 先に保持する: 開き直しの再送が、この event か保持した値のどちらかを必ず拾う。
-                        *handle.context.latest() = Some(context);
+                        *latest = Some(context);
                         let _ = tx.send(event);
                     }
                     Err(e) => {
-                        // 取れなかった後に前の turn の値を配り直すと、turn 完了で進んだゲージが戻る。
-                        *handle.context.latest() = None;
+                        *latest = None;
                         tracing::debug!("conversation: Context の内訳を取れず: {e}");
                     }
                 }

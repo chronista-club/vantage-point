@@ -69,17 +69,17 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 | `rawMaxTokens` | ゲージの分母。CLI の `percentage` の分母で、圧縮の方針により model の上限より小さいことがある |
 | `categories[]` の `id` / `name` / `tokens` / `kind` | hover の内訳。`kind` は `used`（合計が `totalTokens`）/ `deferred`（未ロードで合計外）/ `buffer` / `free` |
 
-- **取り直す時**: `initialize` の応答、turn の終わり（`TurnCompleted` / `Error`）、`set_model` の成功。合図は容量 1 の
-  channel にまとめ、1 本の task が順に問い合わせる（応答の追い越しで古い値が勝たない）。
+- **取り直す時**: `initialize` の応答、turn の終わり（`TurnCompleted` / `Error`）、`set_model` の成功、GUI の開き直し。
+  合図は容量 1 の channel にまとめ、1 本の task が順に問い合わせる。応答を待つ間に次の合図が来ていたら、
+  その応答は捨てる（turn の前の値が、turn の後のゲージを戻さない）。
 - **運び方**: 値は既存の `ConversationEvent::ContextUsage`、内訳は `RepoMessage::ConversationEvent` の補助 field
   `context_breakdown` に載せる。共有語彙（`vendor/agent-chat`）には Claude 固有の内訳を足さない。
   vp-app は受信時に内訳を event の中へ移し、`ChatState` が合計と一緒に畳む。
-- **開き直し**: `ClaudeHost` が最新値を持ち、replay の列を流し終えた後に配り直す（`ReplayStart` が内訳を消すため）。
-  流す間に最新値が進んでいれば流し直す。
-- **分母を揃える**: `TurnCompleted.context_window`（`modelUsage.contextWindow`）は、最新値があればその分母に置き換える。
-  揃えないと turn のたびに針が動く。`set_model` の成功で最新値を捨て、前の model の分母を使わない。
-- **未対応の CLI / 失敗**: 応答待ちは 5 秒。取れなければ持っていた最新値を捨て、従来どおり
-  `TurnCompleted` の値だけで動く（内訳は出ない）。
+- **開き直し**: replay の列を流し終えた後に host へ取り直しを頼む（`ReplayStart` が内訳を消すため）。保持した値を
+  別の経路で再送しないので、live の値と順序が入れ替わらない。
+- **分母を揃える**: `TurnCompleted.context_window`（`modelUsage.contextWindow`）は、直前に取れた値があればその分母に
+  置き換える。揃えないと turn のたびに針が動く。`set_model` の成功で直前の値を捨て、前の model の分母を使わない。
+- **未対応の CLI / 失敗**: 応答待ちは 5 秒。取れなければ従来どおり `TurnCompleted` の値だけで動く（内訳は出ない）。
 
 ## やってはいけない
 
