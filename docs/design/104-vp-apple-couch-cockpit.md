@@ -167,3 +167,20 @@ xcodebuild -project VantagePoint.xcodeproj -scheme VantagePointIOS \
 ```
 
 本物の daemon を読むテストは、`TEST_RUNNER_VP_LIVE_LANE=<lane address>` を付けた時だけ走る（書き込みはしない）。
+
+## TestFlight に配る
+
+| 項目 | 値 |
+|---|---|
+| App Store Connect | Vantage Point for iOS（App ID `6851803501`） |
+| Bundle ID | `tech.anycreative.vp.ios`（Mac 版の `tech.anycreative.vp` とは別） |
+| 対応端末 | iPhone + iPad |
+| version | `0.1.0` |
+
+```bash
+apps/vp-apple/scripts/upload-testflight.sh --archive-only   # build/VantagePoint.xcarchive を作るだけ。アップロードしない
+VP_APPLE_DEPS=pinned apps/vp-apple/scripts/upload-testflight.sh   # archive → IPA → TestFlight の「mako Internal」へ配る
+```
+
+build 番号は、App Store Connect にある最大の整数 + 1（`BUILD_NUMBER` で指定もできる）。
+`ASC_GROUP=""` を渡すと、グループに配らずアップロードだけする。
