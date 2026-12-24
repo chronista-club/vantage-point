@@ -17,8 +17,8 @@ use creo_ui_gpui::{
     SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, div,
 };
 use serde_json::Value;
 
@@ -808,6 +808,66 @@ pub(crate) fn render_composer_sweep_band(
     )
 }
 
+/// `1048576` → `1,048,576`。
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Context メーターの hover に出す行。内訳は engine が報告した項目だけ。
+fn context_detail_lines(chat: &ChatState) -> Vec<String> {
+    let (Some(tokens), Some(window)) = (chat.context_tokens, chat.context_window) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!(
+        "Context {} / {} tokens",
+        group_digits(tokens),
+        group_digits(window)
+    )];
+    if let Some(usage) = &chat.turn_usage {
+        lines.extend(
+            [
+                ("入力", usage.input_tokens),
+                ("出力", usage.output_tokens),
+                ("思考", usage.thought_tokens),
+                ("キャッシュ読取", usage.cached_read_tokens),
+            ]
+            .into_iter()
+            .filter_map(|(label, n)| n.map(|n| format!("{label} {}", group_digits(n)))),
+        );
+    }
+    lines
+}
+
+struct ContextDetails(Vec<String>);
+
+impl gpui::Render for ContextDetails {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.creo_theme_for_window(window);
+        div()
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0))
+            .px(logical_px(6.0))
+            .py(logical_px(3.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .shadow_sm()
+            .text_size(logical_px(10.5))
+            .text_color(to_rgba(theme.text_primary))
+            .children(self.0.iter().cloned().map(SharedString::from))
+    }
+}
+
 /// Composer 直上の Engine Control Strip（固定エリアの背景は呼び出し側が敷く）。
 pub(crate) fn render_engine_strip(
     shell: &VpShell,
@@ -834,9 +894,14 @@ pub(crate) fn render_engine_strip(
             ContextGaugeTone::Elevated => to_rgba(theme.semantic_warning),
             ContextGaugeTone::Critical => to_rgba(theme.semantic_error),
         };
+        let details = context_detail_lines(chat);
         row = row.child(
             div()
                 .id(SharedString::from(format!("engine-ctx-{session_key}")))
+                .tooltip(move |_window, cx| {
+                    let details = details.clone();
+                    cx.new(|_| ContextDetails(details)).into()
+                })
                 .role(Role::Meter)
                 .aria_label(SharedString::from(format!("Context {pct}%")))
                 .flex_shrink_0()
@@ -936,6 +1001,31 @@ mod tests {
 
     fn ids(model: &EngineStripModel) -> Vec<&str> {
         model.chips.iter().map(|c| c.id.as_str()).collect()
+    }
+
+    #[test]
+    fn context_details_list_only_the_reported_breakdown() {
+        let mut chat = ChatState::new();
+        assert!(context_detail_lines(&chat).is_empty());
+        chat.context_tokens = Some(999);
+        chat.context_window = Some(1_048_576);
+        assert_eq!(
+            context_detail_lines(&chat),
+            ["Context 999 / 1,048,576 tokens"]
+        );
+        chat.turn_usage = Some(crate::chat::model::TurnUsage {
+            input_tokens: Some(11_000),
+            cached_read_tokens: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            context_detail_lines(&chat),
+            [
+                "Context 999 / 1,048,576 tokens",
+                "入力 11,000",
+                "キャッシュ読取 0"
+            ]
+        );
     }
 
     #[test]

@@ -62,32 +62,7 @@ impl CliProbe {
 
     async fn agy(&self) -> EngineUsage {
         let program = crate::conversation::acp_host::AcpEngine::Agy.cli_path();
-        let mut cmd = base_command(&program);
-        cmd.args(["-p", "/usage", "--output-format", "json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return EngineUsage::failed(UsageEngine::Agy, spawn_error("agy", &e)),
-        };
-        let _group = GroupKill(child.id());
-        let output = match tokio::time::timeout(QUICK_TIMEOUT, child.wait_with_output()).await {
-            Ok(Ok(o)) => o,
-            Ok(Err(e)) => {
-                return EngineUsage::failed(UsageEngine::Agy, format!("agy の待機に失敗: {e}"));
-            }
-            Err(_) => {
-                return EngineUsage::failed(UsageEngine::Agy, "agy /usage が時間内に返りません");
-            }
-        };
-        match serde_json::from_slice::<Value>(&output.stdout) {
-            Ok(v) => parse::agy_from_usage(&v),
-            Err(_) => EngineUsage::failed(
-                UsageEngine::Agy,
-                format!("agy /usage の出力を読めません（exit {}）", output.status),
-            ),
-        }
+        agy_with_command(agy_command(&program), QUICK_TIMEOUT).await
     }
 
     async fn codex(&self) -> EngineUsage {
@@ -458,9 +433,90 @@ async fn muse_with_command(mut cmd: tokio::process::Command, timeout: Duration) 
     usage
 }
 
+/// 会話を作らず、model も呼ばない専用 subcommand（agy 1.5.22 から）。
+fn agy_command(program: &str) -> tokio::process::Command {
+    let mut cmd = base_command(program);
+    cmd.args(["usage", "--json"]);
+    cmd
+}
+
+async fn agy_with_command(mut cmd: tokio::process::Command, timeout: Duration) -> EngineUsage {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return EngineUsage::failed(UsageEngine::Agy, spawn_error("agy", &e)),
+    };
+    let _group = GroupKill(child.id());
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return EngineUsage::failed(UsageEngine::Agy, format!("agy の待機に失敗: {e}"));
+        }
+        Err(_) => return EngineUsage::failed(UsageEngine::Agy, "agy usage が時間内に返りません"),
+    };
+    match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(v) => {
+            let usage = parse::agy_from_usage(&v);
+            // 読める形でも、終了コードが失敗なら値を信じない（parse の理由があればそちらを出す）。
+            if !output.status.success() && usage.error.is_none() {
+                return EngineUsage::failed(
+                    UsageEngine::Agy,
+                    format!("agy usage が失敗しました（exit {}）", output.status),
+                );
+            }
+            usage
+        }
+        Err(_) => EngineUsage::failed(
+            UsageEngine::Agy,
+            format!("agy usage の出力を読めません（exit {}）", output.status),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_command_uses_the_usage_subcommand_without_a_prompt() {
+        let cmd = agy_command("agy");
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args, ["usage", "--json"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_reports_unreadable_output_and_timeout() {
+        let sh = |script: &str| {
+            let mut cmd = base_command("/bin/sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let old = agy_with_command(sh("echo 'unknown command'; exit 2"), QUICK_TIMEOUT).await;
+        let error = old.error.expect("読めない出力");
+        assert!(error.starts_with("agy usage の出力を読めません"), "{error}");
+        let slow = agy_with_command(sh("sleep 30"), Duration::from_millis(100)).await;
+        assert_eq!(
+            slow.error.as_deref(),
+            Some("agy usage が時間内に返りません")
+        );
+        let ok = agy_with_command(
+            sh(r#"echo '{"command":{"data":{"groups":[]}}}'"#),
+            QUICK_TIMEOUT,
+        )
+        .await;
+        assert_eq!(ok.error, None);
+        let failed = agy_with_command(
+            sh(r#"echo '{"command":{"data":{"groups":[]}}}'; exit 1"#),
+            QUICK_TIMEOUT,
+        )
+        .await;
+        let error = failed.error.expect("失敗の終了コード");
+        assert!(error.starts_with("agy usage が失敗しました"), "{error}");
+    }
+
     #[test]
     fn claude_command_disables_hooks_and_session_persistence() {
         let cmd = claude_command("claude");

@@ -235,7 +235,7 @@ pub fn agy_from_usage(output: &Value) -> EngineUsage {
     let Some(groups) = output["command"]["data"]["groups"].as_array() else {
         let status = output["status"].as_str().unwrap_or("不明");
         usage.error = Some(format!(
-            "agy /usage の応答に usage がありません（status: {status}）"
+            "agy usage の応答に usage がありません（status: {status}）"
         ));
         return usage;
     };
@@ -270,6 +270,14 @@ pub fn agy_from_usage(output: &Value) -> EngineUsage {
         }
     }
     usage
+}
+
+/// ACP の `session/new` / `session/load` 応答の `_meta` から `(プラン名, tier id)` を読む。
+/// `agy usage --json` には契約の情報が無い（agy 1.6.4 の実測）。どちらも無ければ None。
+pub fn agy_tier_from_session_meta(meta: &Value) -> Option<(Option<String>, Option<String>)> {
+    let tier = meta.pointer("/antigravity/tier")?;
+    let (name, id) = (str_field(tier, "name"), str_field(tier, "id"));
+    (name.is_some() || id.is_some()).then_some((name, id))
 }
 
 fn grok_period_name(period_type: Option<&str>) -> String {
@@ -689,7 +697,10 @@ mod tests {
         let usage = agy_from_usage(&fixture("agy_usage.json"));
         assert_eq!(usage.engine, "agy");
         assert_eq!(usage.source, UsageSource::Poll);
-        assert_eq!(usage.plan, None, "agy は tier 名を出さない");
+        assert_eq!(
+            usage.plan, None,
+            "agy usage は tier 名を出さない（ACP の `_meta` から補う）"
+        );
         assert_eq!(usage.windows.len(), 4);
 
         let weekly = window(&usage, "gemini-weekly");
@@ -705,6 +716,22 @@ mod tests {
         assert_eq!(third_party.scope.as_deref(), Some("Claude/GPT"));
         assert_eq!(third_party.label, "Claude/GPT · 5h");
         assert_no_pii(&usage, &["conv-redacted-0000"]);
+    }
+
+    #[test]
+    fn agy_tier_is_read_from_the_session_meta_only_when_present() {
+        let read =
+            |tier| agy_tier_from_session_meta(&serde_json::json!({"antigravity": {"tier": tier}}));
+        assert_eq!(
+            read(
+                serde_json::json!({"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""})
+            ),
+            Some((Some("Google AI Ultra".into()), Some("g1-ultra-tier".into())))
+        );
+        // `initialize` の側は能力の宣言（true）で、名前ではない。
+        assert_eq!(read(serde_json::json!(true)), None);
+        assert_eq!(read(serde_json::json!({"id": "", "name": ""})), None);
+        assert_eq!(agy_tier_from_session_meta(&serde_json::json!({})), None);
     }
 
     #[test]

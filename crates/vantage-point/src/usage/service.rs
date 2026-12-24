@@ -101,8 +101,19 @@ pub fn merge_poll(current: &EngineUsage, incoming: EngineUsage, now_ms: u64) -> 
     {
         return current.clone();
     }
+    // agy の poll は契約の情報を運ばない（ACP の session から受動で届く）ので、前の値を消さない。
+    let (plan, tier) = if incoming.engine == UsageEngine::Agy.name() {
+        (
+            incoming.plan.or_else(|| current.plan.clone()),
+            incoming.tier.or_else(|| current.tier.clone()),
+        )
+    } else {
+        (incoming.plan, incoming.tier)
+    };
     EngineUsage {
         fetched_at_ms: incoming.fetched_at_ms.or(Some(now_ms)),
+        plan,
+        tier,
         ..incoming
     }
 }
@@ -273,6 +284,15 @@ impl UsageService {
             .expect("last_probe")
             .insert(engine, now);
         self.update(engine, |current| merge_partial(current, windows, plan, now));
+    }
+
+    /// 契約の情報だけを更新する。残枠の値・取得時刻・poll の時計は動かさない。
+    pub fn apply_plan(&self, engine: UsageEngine, plan: Option<String>, tier: Option<String>) {
+        self.update(engine, |current| EngineUsage {
+            plan,
+            tier,
+            ..current.clone()
+        });
     }
 
     pub fn expire(&self) {
@@ -486,6 +506,52 @@ mod tests {
         let merged = merge_poll(&current, incoming, 7_000);
         assert_eq!(merged.windows[0].used_pct, 20.0);
         assert_eq!(merged.fetched_at_ms, Some(7_000));
+    }
+
+    #[test]
+    fn agy_plan_from_the_session_survives_polls_without_touching_the_windows() {
+        let service = UsageService::inert();
+        service.apply_poll(usage_with(UsageEngine::Agy, 10.0, Some(1_000)));
+        let before = service
+            .subscribe()
+            .borrow()
+            .engine(UsageEngine::Agy)
+            .cloned()
+            .unwrap();
+        service.apply_plan(
+            UsageEngine::Agy,
+            Some("Google AI Ultra".into()),
+            Some("g1-ultra-tier".into()),
+        );
+        let after = service
+            .subscribe()
+            .borrow()
+            .engine(UsageEngine::Agy)
+            .cloned()
+            .unwrap();
+        assert_eq!(after.plan.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(
+            (&after.windows, after.fetched_at_ms, after.source),
+            (&before.windows, before.fetched_at_ms, before.source)
+        );
+
+        let polled = merge_poll(
+            &after,
+            usage_with(UsageEngine::Agy, 20.0, Some(2_000)),
+            3_000,
+        );
+        assert_eq!(polled.plan.as_deref(), Some("Google AI Ultra"));
+        assert_eq!(polled.tier.as_deref(), Some("g1-ultra-tier"));
+
+        // 契約の情報を poll が運ぶ engine は、今までどおり poll の値がそのまま正。
+        let mut codex = usage_with(UsageEngine::Codex, 1.0, Some(1_000));
+        codex.plan = Some("pro".into());
+        let polled = merge_poll(
+            &codex,
+            usage_with(UsageEngine::Codex, 2.0, Some(2_000)),
+            3_000,
+        );
+        assert_eq!(polled.plan, None);
     }
 
     #[test]

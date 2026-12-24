@@ -12,6 +12,7 @@ use super::acp_config::{AcpConfigOption, AcpConfigView};
 use super::event::ConversationEvent;
 use super::host::{ImageInput, InFlight};
 use super::replay_source::{AttachFuture, ReplayAttach, ReplayPort, ReplayRequester, ReplaySource};
+use crate::repo::session_title_watcher::TitleUpdateNotifier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpEngine {
@@ -155,8 +156,46 @@ fn auto_allow(request: &RequestPermissionRequest) -> PermissionDecision {
     }
 }
 
-fn host_options(config: &AcpHostConfig) -> HostOptions {
+/// agy が付けた題を session の自動タイトルに採用し、変わったら GUI に知らせる。
+fn adopt_engine_title(config: &AcpHostConfig, notify: Option<TitleUpdateNotifier>, title: &str) {
+    let saved = crate::lane::session_registry::set_engine_title_in(
+        &crate::config::vp_state_dir(),
+        &config.repo,
+        &config.lane_label,
+        config.engine.name(),
+        config.session_key,
+        title,
+    );
+    match saved {
+        Ok(true) => {
+            if let Some(notify) = notify {
+                notify();
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(
+            "{} の会話の題の registry 記録失敗（repo={}, lane={}）: {e}",
+            config.engine.name(),
+            config.repo,
+            config.lane
+        ),
+    }
+}
+
+fn host_options(config: &AcpHostConfig, title_notify: Option<TitleUpdateNotifier>) -> HostOptions {
     let engine = config.engine;
+    // 題と `_meta.antigravity` を確かめたのは agy だけ（opencode も題を流すが、中身は未確認）。
+    let on_session_title: agent_chat_acp::host::TitleCallback = if engine == AcpEngine::Agy {
+        let config = config.clone();
+        Arc::new(move |title| adopt_engine_title(&config, title_notify.clone(), title))
+    } else {
+        Arc::new(|_| {})
+    };
+    let on_session_meta: agent_chat_acp::host::SessionMetaCallback = if engine == AcpEngine::Agy {
+        Arc::new(crate::usage::passive::observe_agy_session_meta)
+    } else {
+        Arc::new(|_| {})
+    };
     let repo = config.repo.clone();
     let lane = config.lane.clone();
     HostOptions {
@@ -165,6 +204,9 @@ fn host_options(config: &AcpHostConfig) -> HostOptions {
         config_intent: config.config_intent.clone(),
         permission: Arc::new(auto_allow),
         steer: matches!(engine, AcpEngine::Agy | AcpEngine::Grok),
+        live_usage: true,
+        on_session_title,
+        on_session_meta,
         on_stderr: Arc::new(move |line| tracing::warn!("{} stderr: {line}", engine.name())),
         on_session: Arc::new(move |session_id| {
             let (lane_label, key) = crate::lane::session_registry::parse_session_label(&lane);
@@ -199,8 +241,17 @@ pub struct AcpAgentHost {
 
 impl AcpAgentHost {
     pub fn spawn(config: AcpHostConfig) -> anyhow::Result<Self> {
+        Self::spawn_with_title_notifier(config, None)
+    }
+
+    /// `title_notify` は、engine の題で session の表示名が変わった時に呼ぶ（GUI への再投影）。
+    pub fn spawn_with_title_notifier(
+        config: AcpHostConfig,
+        title_notify: Option<TitleUpdateNotifier>,
+    ) -> anyhow::Result<Self> {
         let engine = config.engine;
-        let host = AcpClientHost::spawn(launch_context(&config), host_options(&config))
+        let options = host_options(&config, title_notify);
+        let host = AcpClientHost::spawn(launch_context(&config), options)
             .map_err(|e| spawn_error(engine, e))?;
         tracing::info!(
             "AcpAgentHost spawn（常駐 {} ACP、repo={}, lane={}, resume={}）",
@@ -217,10 +268,19 @@ impl AcpAgentHost {
         config: AcpHostConfig,
         connector: C,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_connector(config, connector, None)
+    }
+
+    #[cfg(test)]
+    fn spawn_with_connector<C: agent_chat_acp::Connector>(
+        config: AcpHostConfig,
+        connector: C,
+        title_notify: Option<TitleUpdateNotifier>,
+    ) -> anyhow::Result<Self> {
         let engine = config.engine;
-        let host =
-            AcpClientHost::spawn_with(connector, PathBuf::from(&config.cwd), host_options(&config))
-                .map_err(|e| spawn_error(engine, e))?;
+        let options = host_options(&config, title_notify);
+        let host = AcpClientHost::spawn_with(connector, PathBuf::from(&config.cwd), options)
+            .map_err(|e| spawn_error(engine, e))?;
         Ok(Self::wrap(&config, host))
     }
 
@@ -407,8 +467,12 @@ impl ReplaySource for AcpReplaySource {
         Box::pin(async move {
             let (history, rx) = handle.host.attach().await.map_err(|e| e.to_string())?;
             let _ = handle.normalize_grok().await;
+            // 控えは会話の中身だけなので、ゲージの最新値を末尾に足す（`ReplayEnd` の直前に届く）。
+            // 控えと購読を取った後に読む: その間に進んだ分は `rx` にもあり、最後は同じ値になる。
+            let mut events = history.events;
+            events.extend(handle.host.context_usage());
             Ok(ReplayAttach {
-                events: history.events,
+                events,
                 in_flight: history.in_flight,
                 truncated: history.truncated,
                 rx,
@@ -530,7 +594,7 @@ mod tests {
 
     #[test]
     fn host_options_resume_fall_back_to_new_session_and_carry_intent() {
-        let options = host_options(&config(AcpEngine::Agy));
+        let options = host_options(&config(AcpEngine::Agy), None);
         assert_eq!(options.resume.as_deref(), Some("sess-1"));
         assert_eq!(options.on_load_failed, LoadFallback::NewSession);
         assert_eq!(
@@ -550,7 +614,7 @@ mod tests {
 
     #[test]
     fn permission_policy_allows_and_falls_back_to_the_first_option() {
-        let policy = host_options(&config(AcpEngine::OpenCode)).permission;
+        let policy = host_options(&config(AcpEngine::OpenCode), None).permission;
         assert_eq!(
             policy(&permission_request(serde_json::json!([
                 {"optionId": "rej", "name": "No", "kind": "reject_once"},
@@ -603,7 +667,7 @@ mod tests {
         assert_eq!(AcpEngine::Bokka.name(), "bokka");
         let launch = launch_context(&config(AcpEngine::Bokka));
         assert_eq!(launch.args, ["bokka", "acp"]);
-        assert!(!host_options(&config(AcpEngine::Bokka)).steer);
+        assert!(!host_options(&config(AcpEngine::Bokka), None).steer);
 
         let exe_name = if cfg!(windows) { "vp.exe" } else { "vp" };
         let env_bin = if cfg!(windows) {
@@ -796,8 +860,113 @@ mod tests {
             (AcpEngine::OpenCode, false),
             (AcpEngine::Muse, false),
         ] {
-            assert_eq!(host_options(&config(engine)).steer, steer, "{engine:?}");
+            assert_eq!(
+                host_options(&config(engine), None).steer,
+                steer,
+                "{engine:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn agy_title_and_usage_reach_the_registry_and_the_replay() {
+        use crate::lane::session_registry::{self as registry, TitleOrigin};
+        let _state = crate::test_env::state_dir_async().await;
+        let (title, usage) = (
+            serde_json::json!({"sessionUpdate": "session_info_update", "title": "engine の題"}),
+            serde_json::json!({"sessionUpdate": "usage_update", "used": 9786, "size": 1_048_576}),
+        );
+        let snapshot = ConversationEvent::ContextUsage {
+            context_tokens: 9786,
+            context_window: 1_048_576,
+            turn_usage: None,
+        };
+        for (engine, adopted) in [(AcpEngine::Agy, true), (AcpEngine::OpenCode, false)] {
+            let repo = format!("vptest-title-{}", engine.name());
+            let (agent, connector) = FakeAgent::new(Script {
+                replay: vec![
+                    user_text("q"),
+                    agent_text("a"),
+                    title.clone(),
+                    usage.clone(),
+                ],
+                ..Script::default()
+            });
+            let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&notified);
+            let mut host = AcpAgentHost::spawn_with_connector(
+                fake_config(engine, &repo, Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3")),
+                connector,
+                Some(Arc::new(move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+            .expect("起動");
+            let attached = host
+                .take_replay_port()
+                .expect("履歴の口")
+                .source
+                .attach()
+                .await
+                .expect("履歴");
+            assert_eq!(attached.events.last(), Some(&snapshot), "{engine:?}");
+            assert_eq!(attached.events.len(), 3, "再生に使用量は 1 件だけ");
+
+            let entry = registry::load(&repo, "lead", engine.name())
+                .sessions
+                .remove(0);
+            let expected = adopted.then(|| "engine の題".to_string());
+            assert_eq!(entry.title, expected, "{engine:?}");
+            assert_eq!(
+                entry.effective_title_origin(),
+                adopted.then_some(TitleOrigin::Auto)
+            );
+            assert_eq!(
+                notified.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(adopted)
+            );
+
+            // turn の終わりを待たずに届く（全 engine で有効）。
+            let mut rx = attached.rx;
+            host.submit("続き").await.expect("送信");
+            agent.wait_for("session/prompt").await;
+            agent.update(serde_json::json!({"sessionUpdate": "usage_update", "used": 9999, "size": 1_048_576}));
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("turn の途中の使用量")
+                    .expect("recv");
+                if matches!(
+                    event,
+                    ConversationEvent::ContextUsage {
+                        context_tokens: 9999,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            host.stop();
+        }
+    }
+
+    #[test]
+    fn only_agy_session_meta_reaches_the_usage_meter() {
+        use crate::usage::{model::UsageEngine, passive, service::UsageService};
+        // 受け口は process に 1 つ。test で入れるのはここだけ（本番は daemon の起動時）。
+        let service = Arc::new(UsageService::inert());
+        passive::install(&service);
+        let plan = || {
+            let snapshot = service.subscribe().borrow().clone();
+            snapshot
+                .engine(UsageEngine::Agy)
+                .and_then(|u| u.plan.clone())
+        };
+        let meta = serde_json::json!({"antigravity": {"tier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}}});
+        (host_options(&config(AcpEngine::OpenCode), None).on_session_meta)(&meta);
+        assert_eq!(plan(), None);
+        (host_options(&config(AcpEngine::Agy), None).on_session_meta)(&meta);
+        assert_eq!(plan().as_deref(), Some("Google AI Ultra"));
     }
 
     async fn events_until_turn_end(

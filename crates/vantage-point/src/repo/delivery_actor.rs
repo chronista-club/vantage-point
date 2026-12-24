@@ -1538,6 +1538,7 @@ mod tests {
                         last_response: None,
                         title: None,
                         title_origin: None,
+                        engine_title: None,
                     },
                     SessionEntry {
                         id: SessionId::from("ses_1Ci5sb4aPCk94yGqiK5os9"),
@@ -1549,6 +1550,7 @@ mod tests {
                         last_response: None,
                         title: None,
                         title_origin: None,
+                        engine_title: None,
                     },
                 ],
             },
@@ -1620,6 +1622,7 @@ mod tests {
                     last_response: None,
                     title: None,
                     title_origin: None,
+                    engine_title: None,
                 }],
             },
         )
