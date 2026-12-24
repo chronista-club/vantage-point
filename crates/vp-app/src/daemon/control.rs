@@ -87,7 +87,9 @@ impl DaemonControl {
             tokio::time::timeout(REPO_ASK_TIMEOUT, self.client.open_channel("repo-proxy"))
                 .await
                 .map_err(|_| anyhow!("repo-proxy channel open: timeout"))?
-                .map_err(|e| anyhow!("repo-proxy channel open: {e}"))?;
+                .map_err(|e| anyhow!("repo-proxy channel open: {e}"))?
+                // channel は既定で 30 秒の期限を持つ。外から長い期限で包んでも、先に切れてしまう。
+                .with_request_timeout(timeout);
         let result: Result<serde_json::Value> = async {
             tokio::time::timeout(
                 REPO_ASK_TIMEOUT,
@@ -99,14 +101,10 @@ impl DaemonControl {
             .await
             .map_err(|_| anyhow!("repo-proxy handshake: timeout"))?
             .map_err(|e| anyhow!("repo-proxy handshake: {e}"))?;
-            let resp = tokio::time::timeout(
-                timeout,
-                channel.request::<serde_json::Value, serde_json::Value>(method, &payload),
-            )
-            .await
-            .map_err(|_| anyhow!("repo-proxy {method}: timeout"))?
-            .map_err(|e| anyhow!("repo-proxy {method}: {e}"))?;
-            Ok(resp)
+            channel
+                .request::<serde_json::Value, serde_json::Value>(method, &payload)
+                .await
+                .map_err(|e| anyhow!("repo-proxy {method}: {e}"))
         }
         .await;
         let _ = channel.close().await;
@@ -347,6 +345,46 @@ mod tests {
                 control_response_error("daemon-control", "devices/midi-use", &failure).is_some()
             );
         }
+    }
+
+    /// 待つ上限は channel の期限そのもの。channel の既定（30 秒）が残っていると、長い指定は効かない。
+    #[tokio::test]
+    async fn repo_request_timeout_reaches_the_channel() {
+        use unison::network::MessageType;
+        use unison::network::channel::UnisonChannel;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = Arc::new(unison::ProtocolServer::with_identity("t", "1", "test"));
+        server
+            .register_channel("repo-proxy", |_ctx, stream| async move {
+                let ch: UnisonChannel = UnisonChannel::new(stream);
+                while let Ok(msg) = ch.recv().await {
+                    // 本題の要求には答えない。
+                    if msg.msg_type == MessageType::Request && msg.method == "subscribe" {
+                        ch.send_response(msg.id, &msg.method, &serde_json::json!({}))
+                            .await?;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        let handle = server.listener("[::1]:0").spawn().await.unwrap();
+        let transport = unison::network::quic::QuicClient::insecure_localhost().unwrap();
+        let client = Arc::new(unison::ProtocolClient::new(transport));
+        client
+            .connect(&handle.local_addr().to_string())
+            .await
+            .unwrap();
+        let control = DaemonControl::new(client);
+        let asked = control.repo_request_with_timeout(
+            "/repo",
+            "never",
+            serde_json::json!({}),
+            Duration::from_millis(100),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("指定した上限で戻る（channel の既定の 30 秒ではなく）");
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[tokio::test]
