@@ -75,3 +75,4 @@ rust_out
 /apps/vp-apple/*.xcodeproj
 /apps/vp-apple/.deps/
 /apps/vp-apple/DerivedData/
+/apps/vp-apple/build/
