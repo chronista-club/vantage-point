@@ -2,6 +2,7 @@ pub mod acp_config;
 pub mod acp_host;
 pub mod agy_settings;
 pub mod bokka_settings;
+pub mod claude_context;
 pub mod claude_settings;
 mod claude_title_sync;
 pub mod claude_translate;
@@ -30,10 +31,12 @@ pub mod vpcode_host;
 pub mod vpcode_transcript;
 
 pub use acp_host::{AcpAgentHost, AcpConfigHandle, AcpEngine, AcpHostConfig};
+pub use claude_context::{ClaudeContext, ContextCategory};
 pub use claude_translate::ClaudeTranslator;
 pub use codex_host::{CodexAgentHost, CodexRpcHostConfig};
 pub use engine::{ChatEngineSlot, ChatHost, EngineKind, SubmitOrigin};
 pub use event::{ConversationEvent, PlanEntry, QuestionOption, QuestionSpec};
+pub(crate) use host::ContextLink;
 pub use host::{
     ClaudeConfigHandle, ClaudeHost, ClaudeHostConfig, ImageInput, InFlight, PermissionDecision,
 };

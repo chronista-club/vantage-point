@@ -386,6 +386,7 @@ pub(crate) async fn handle_conversation_interrupt(
                 event: crate::conversation::ConversationEvent::EngineExited {
                     message: format!("停止の時に engine が動いていませんでした: {e}"),
                 },
+                context_breakdown: Vec::new(),
             })
             .await;
     }
@@ -925,6 +926,7 @@ pub(crate) async fn handle_session_now(
             event: crate::conversation::ConversationEvent::NowLine {
                 text: text.to_string(),
             },
+            context_breakdown: Vec::new(),
         })
         .await;
     Ok(serde_json::json!({ "ok": true, "lane": lane, "session": session }))
@@ -1074,6 +1076,7 @@ pub(crate) async fn handle_conversation_set_settings(
                         lane: addr.canonical(),
                         session,
                         event,
+                        context_breakdown: Vec::new(),
                     })
                     .await;
             }
@@ -1594,7 +1597,7 @@ mod tests {
                     .try_recv()
                     .unwrap_or_else(|e| panic!("{agent}/{method}: missing error event: {e}"));
                 assert!(matches!(message, RepoMessage::ConversationEvent {
-                    lane, session, event: ConversationEvent::Error { message },
+                    lane, session, event: ConversationEvent::Error { message }, ..
                 } if lane == addr.canonical() && session == key && !message.is_empty()));
                 assert!(
                     rx.try_recv().is_err(),
@@ -1719,7 +1722,7 @@ mod tests {
             }
             assert!(
                 matches!(rx.try_recv(), Ok((_, RepoMessage::ConversationEvent {
-                lane, session: 1, event: ConversationEvent::Error { message },
+                lane, session: 1, event: ConversationEvent::Error { message }, ..
             })) if lane == addr.canonical() && message.contains("headless claude の起動に失敗"))
             );
             assert!(rx.try_recv().is_err(), "respawn failure is reported once");
@@ -2395,6 +2398,7 @@ mod tests {
                 lane: routed,
                 session,
                 event,
+                ..
             } => {
                 assert_eq!(routed, lane, "pump と同じ canonical の lane");
                 assert_eq!(session, 1, "押された session に流す");
@@ -2625,6 +2629,7 @@ mod tests {
                 lane,
                 session,
                 event,
+                ..
             } => {
                 assert_eq!(lane, "vp/lane/lead", "route には canonical が流れる");
                 assert_eq!(session, 3);

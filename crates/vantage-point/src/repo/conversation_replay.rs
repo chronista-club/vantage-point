@@ -232,6 +232,7 @@ async fn replay_once(
                 .chat_session_init(addr, Some(resolved.key)),
         );
         route_conversation(state, lane, resolved.key, events).await;
+        route_context(state, addr, lane, resolved.key).await;
         tracing::info!(
             "conversation replay-log: {count} events を配送 (lane={lane}, session={})",
             resolved.key
@@ -264,6 +265,7 @@ async fn replay_once(
 
     let count = events.len();
     route_conversation(state, lane, resolved.key, events).await;
+    route_context(state, addr, lane, resolved.key).await;
     tracing::info!(
         "conversation transcript replay: {count} events を配送 (lane={lane}, session={}, in-flight tail={tail_len})",
         resolved.key
@@ -372,6 +374,28 @@ pub(crate) async fn handle_conversation_demand_stop(
     Ok(serde_json::json!({"status": "slept", "lane": lane, "sessions": dropped}))
 }
 
+/// transcript に無い Context の値を配り直す。会話の列を流し終えてから読む: `ReplayStart` が内訳を消すので、
+/// 先に読むと、その間に届いた live の値ごと失われる。
+async fn route_context(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+) {
+    let Some(context) = state.lane_pool.read().await.chat_context(addr, session) else {
+        return;
+    };
+    state
+        .topic_router
+        .route(crate::protocol::RepoMessage::ConversationEvent {
+            lane: lane.to_string(),
+            session,
+            event: context.event(),
+            context_breakdown: context.categories,
+        })
+        .await;
+}
+
 async fn route_conversation(
     state: &RepoState,
     lane: &str,
@@ -388,6 +412,7 @@ async fn route_conversation(
                 lane: lane.to_string(),
                 session,
                 event,
+                context_breakdown: Vec::new(),
             })
             .await;
     }
@@ -467,6 +492,7 @@ mod tests {
                     lane,
                     session,
                     event,
+                    ..
                 },
             )) = rx.try_recv()
             {

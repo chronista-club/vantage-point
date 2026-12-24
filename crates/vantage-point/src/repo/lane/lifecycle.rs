@@ -954,7 +954,7 @@ mod core_tests {
         converge_lane(&state, addr.clone()).await.unwrap();
         assert!(
             matches!(rx.try_recv(), Ok((_, RepoMessage::ConversationEvent {
-            lane, session: 1, event: ConversationEvent::Error { message },
+            lane, session: 1, event: ConversationEvent::Error { message }, ..
         })) if lane == addr.canonical() && !message.is_empty())
         );
         assert!(rx.try_recv().is_err());

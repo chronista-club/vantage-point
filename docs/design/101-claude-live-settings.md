@@ -1,8 +1,8 @@
-# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期
+# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳
 
 > **Status**: Draft
 > **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`
-> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/lane/`
+> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/lane/`
 
 ## Abstract
 
@@ -58,6 +58,27 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   - engine から受けた名前をきっかけに `rename_session` を送ることはない。
 - **揃わないもの**: CLI が拒否した名前は VP にだけ残る。VP での改名は engine の都合で取り消さず、自動でも再送しない（次の改名か host の起動時に改めて送る）。VP での解除は engine に伝わらない（CLI に名前を消す口が無い）。TUI で `/rename` した名前は、その会話を GUI で起こしても VP に取り込まない。engine 側で付いた 80 文字超の名前は、VP では先頭 80 文字になる（engine へは送り返さない）。
 
+### 4. Context メーターと内訳
+
+`control_request` `{"subtype":"get_context_usage"}` は turn を起こさずに今の使用量を返す（Claude Code 2.1.355 で実測。
+`--resume` の直後、turn の途中、turn の後のいずれでも 1 秒未満で応答した）。
+
+| 応答の項目 | 使い方 |
+|---|---|
+| `totalTokens` | ゲージの分子。turn 直後は `TurnCompleted.context_tokens`（input + cache）と一致した |
+| `rawMaxTokens` | ゲージの分母。CLI の `percentage` の分母で、圧縮の方針により model の上限より小さいことがある |
+| `categories[]` の `id` / `name` / `tokens` / `kind` | hover の内訳。`kind` は `used`（合計が `totalTokens`）/ `deferred`（未ロードで合計外）/ `buffer` / `free` |
+
+- **取り直す時**: `initialize` の応答、turn の終わり（`TurnCompleted` / `Error`）、`set_model` の成功。合図は容量 1 の
+  channel にまとめ、1 本の task が順に問い合わせる（応答の追い越しで古い値が勝たない）。
+- **運び方**: 値は既存の `ConversationEvent::ContextUsage`、内訳は `RepoMessage::ConversationEvent` の補助 field
+  `context_breakdown` に載せる。共有語彙（`vendor/agent-chat`）には Claude 固有の内訳を足さない。
+  vp-app は受信時に内訳を event の中へ移し、`ChatState` が合計と一緒に畳む。
+- **開き直し**: `ClaudeHost` が最新値を持ち、replay の列を流し終えた後に配り直す（`ReplayStart` が内訳を消すため）。
+- **分母を揃える**: `TurnCompleted.context_window`（`modelUsage.contextWindow`）は、最新値があればその分母に置き換える。
+  揃えないと turn のたびに針が動く。`set_model` の成功で最新値を捨て、前の model の分母を使わない。
+- **未対応の CLI / 失敗**: 応答待ちは 5 秒。取れなければ従来どおり `TurnCompleted` の値だけで動き、内訳は出ない。
+
 ## やってはいけない
 
 - `EngineKind::Claude` にモデルや effort の固定候補表を復活させない。
@@ -70,3 +91,4 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 
 - 2026-12-16: Claude Code 2.1.346 の `initialize` / `set_model` / `apply_flag_settings` 実測（`mem_1Ci4SZf1LzuvRDKGDLWnKq`）に基づき初版設計・実装を作成。次ターン API 要求への実反映と稼働中背景 subagent の継続は実機確認項目として分離。
 - 2026-12-24: §3 セッション名の双方向同期を追加（`mem_1Ci62rLYn5kbffxLjZVSGq`、2.1.355 で frame を実測）。GUI での反映は実機確認待ち。
+- 2026-12-24: §4 Context メーターと内訳を追加（`mem_1Ci62rQRBrARyuDGPAE4Ug`、2.1.355 で応答を実測）。GUI での表示は実機確認待ち。

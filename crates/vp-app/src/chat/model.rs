@@ -1347,6 +1347,18 @@ pub struct TurnUsage {
     pub cached_read_tokens: Option<u64>,
 }
 
+/// Context の内訳の 1 行（daemon の `ContextCategory`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ContextCategory {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub tokens: u64,
+    #[serde(default)]
+    pub kind: String,
+}
+
 #[derive(Debug, Clone)]
 struct QueuedCodexSubmission {
     client_id: String,
@@ -1375,6 +1387,8 @@ pub struct ChatState {
     pub context_window: Option<u64>,
     /// 直近の turn の token の内訳（engine が報告した時だけ）。
     pub turn_usage: Option<TurnUsage>,
+    /// Context の内訳（engine が報告した時だけ）。
+    pub context_breakdown: Vec<ContextCategory>,
     pub now_line: Option<String>,
     pub replaying: bool,
     /// Monotonic counter incremented each time a bulk history load completes
@@ -2140,6 +2154,10 @@ impl ChatState {
                     self.turn_usage = ev
                         .get("turn_usage")
                         .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    self.context_breakdown = ev
+                        .get("context_breakdown")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
                 }
                 return;
             }
@@ -2187,6 +2205,7 @@ impl ChatState {
                 self.followup_flush_armed = false;
                 self.cost_usd = None;
                 self.turn_usage = None;
+                self.context_breakdown.clear();
                 self.replaying = true;
                 self.replay_thumb_cursor = self
                     .thumb_cache
@@ -2572,6 +2591,10 @@ impl ChatState {
                     self.cost_usd = Some(cost);
                 }
                 if let Some(tok) = ev.get("context_tokens").and_then(Value::as_u64) {
+                    // 合計だけが進むと内訳と食い違う。次の `context_usage` が新しい内訳を運ぶ。
+                    if self.context_tokens != Some(tok) {
+                        self.context_breakdown.clear();
+                    }
                     self.context_tokens = Some(tok);
                 }
                 if let Some(win) = ev.get("context_window").and_then(Value::as_u64) {
@@ -3923,6 +3946,31 @@ mod tests {
         assert_eq!(state.context_pct(), Some(50));
         assert_eq!(state.turn_usage, None);
         assert!(!state.is_streaming);
+    }
+
+    #[test]
+    fn context_breakdown_never_outlives_its_total() {
+        let usage = |tokens: u64| {
+            json!({
+                "kind": "context_usage", "context_tokens": tokens, "context_window": 1_000,
+                "context_breakdown": [{"id": "messages", "name": "Messages", "tokens": tokens, "kind": "used"}]
+            })
+        };
+        let mut state = ChatState::new();
+        state.fold_event(&usage(100));
+        assert_eq!(state.context_breakdown[0].tokens, 100);
+        state.fold_event(&json!({"kind": "turn_completed", "context_tokens": 100}));
+        assert_eq!(state.context_breakdown.len(), 1, "合計が同じなら残す");
+        state.fold_event(&json!({"kind": "turn_completed", "context_tokens": 200}));
+        assert!(state.context_breakdown.is_empty());
+        state.fold_event(&usage(200));
+        state.fold_event(&json!({"kind": "replay_start"}));
+        assert!(state.context_breakdown.is_empty());
+        state.fold_event(&usage(200));
+        state.fold_event(
+            &json!({"kind": "context_usage", "context_tokens": 1, "context_window": 2}),
+        );
+        assert!(state.context_breakdown.is_empty(), "内訳の無い通知で消える");
     }
 
     #[test]

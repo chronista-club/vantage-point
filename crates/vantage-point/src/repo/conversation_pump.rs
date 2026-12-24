@@ -90,6 +90,7 @@ pub fn spawn_recovering_conversation_pump(
         recover,
         replay,
         None,
+        None,
     )
 }
 
@@ -106,6 +107,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     recover: Option<HistoryRecovery>,
     mut replay: Option<ReplayPort>,
     title_watcher: Option<Arc<SessionTitleHandle>>,
+    context: Option<crate::conversation::ContextLink>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     tokio::spawn(async move {
@@ -203,11 +205,19 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     if let Some(tap) = tap.as_mut() {
                         tap.on_event(&event);
                     }
+                    let context_breakdown = context
+                        .as_ref()
+                        .and_then(|link| link.snapshot())
+                        // 保持した値が先に進んでいたら添えない（その値の event が後から届く）。
+                        .filter(|latest| latest.event() == event)
+                        .map(|latest| latest.categories)
+                        .unwrap_or_default();
                     topic_router
                         .route(RepoMessage::ConversationEvent {
                             lane: lane.clone(),
                             session,
                             event,
+                            context_breakdown,
                         })
                         .await;
                 }
@@ -284,6 +294,7 @@ async fn deliver_replay(
                     lane: target.clone(),
                     session,
                     event,
+                    context_breakdown: Vec::new(),
                 })
                 .await;
         }
@@ -597,6 +608,7 @@ mod tests {
                 lane,
                 session,
                 event,
+                ..
             } => {
                 assert_eq!(lane, "vp/root");
                 assert_eq!(session, 2, "session は message の別 field で運ぶ");
@@ -1568,6 +1580,7 @@ mod tests {
             None,
             None,
             Some(watcher),
+            None,
         );
 
         // 1. Replay 中のイベントは完全に無視されること

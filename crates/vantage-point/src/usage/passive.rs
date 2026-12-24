@@ -26,8 +26,9 @@ pub fn observe_claude_line(line: &str) {
     let Ok(event) = serde_json::from_str::<Value>(line) else {
         return;
     };
-    if let Some(window) = parse::claude_rate_limit_window(&event) {
-        service.apply_partial(UsageEngine::Claude, vec![window], None);
+    let windows = parse::claude_rate_limit_windows(&event);
+    if !windows.is_empty() {
+        service.apply_partial(UsageEngine::Claude, windows, None);
     }
 }
 

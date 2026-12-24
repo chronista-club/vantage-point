@@ -279,10 +279,14 @@ impl UsageService {
         plan: Option<String>,
     ) {
         let now = now_ms();
-        self.last_probe
-            .lock()
-            .expect("last_probe")
-            .insert(engine, now);
+        // Claude の通知は turn のたびに全体枠だけを運ぶ。時計を進めると、会話が続く間 model 別の枠が
+        // 更新されない（通知が来る時は稼働中の host に聞けるので、poll も CLI を起こさない）。
+        if engine != UsageEngine::Claude {
+            self.last_probe
+                .lock()
+                .expect("last_probe")
+                .insert(engine, now);
+        }
         self.update(engine, |current| merge_partial(current, windows, plan, now));
     }
 
@@ -730,6 +734,24 @@ mod tests {
         assert!(
             !probe.calls.lock().unwrap().contains(&UsageEngine::Codex),
             "通知で足りている間は codex を spawn しない"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_passive_update_keeps_periodic_poll() {
+        let probe = Arc::new(CountingProbe {
+            calls: Mutex::new(Vec::new()),
+        });
+        let service = UsageService::new(probe.clone(), None);
+        service.apply_partial(
+            UsageEngine::Claude,
+            vec![UsageWindow::new("5h", "5h", 29.0, None)],
+            None,
+        );
+        service.refresh(Trigger::Periodic { watched: true }).await;
+        assert!(
+            probe.calls.lock().unwrap().contains(&UsageEngine::Claude),
+            "model 別の枠は通知に載らないので poll を止めない"
         );
     }
 

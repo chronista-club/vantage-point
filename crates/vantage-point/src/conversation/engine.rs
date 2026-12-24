@@ -254,6 +254,14 @@ impl ChatHost {
         }
     }
 
+    /// Context の内訳を持つのは Claude だけ。
+    pub(crate) fn context_link(&self) -> Option<super::ContextLink> {
+        match self {
+            ChatHost::Claude(h) => Some(h.context_link()),
+            _ => None,
+        }
+    }
+
     pub fn session_init(&self) -> Option<ConversationEvent> {
         match self {
             ChatHost::Claude(h) => h.session_init(),
