@@ -1985,6 +1985,7 @@ mod tests {
                         last_response: None,
                         title: None,
                         title_origin: None,
+                        engine_title: None,
                     },
                     SessionEntry {
                         id: SessionId::from("ses_1CXK2Q8WPAUUueD7jdRJCt"),
@@ -1996,6 +1997,7 @@ mod tests {
                         last_response: None,
                         title: None,
                         title_origin: None,
+                        engine_title: None,
                     },
                 ],
             },
@@ -2146,6 +2148,7 @@ mod tests {
                     last_response: None,
                     title: None,
                     title_origin: None,
+                    engine_title: None,
                 }],
             },
         )
@@ -2196,6 +2199,7 @@ mod tests {
                         last_response: None,
                         title: None,
                         title_origin: None,
+                        engine_title: None,
                     },
                     SessionEntry {
                         id: SessionId::from("ses_1CXK2Q8WPAUUueD7jdRJCt"),
@@ -2207,6 +2211,7 @@ mod tests {
                         last_response: None,
                         title: None,
                         title_origin: None,
+                        engine_title: None,
                     },
                 ],
             },

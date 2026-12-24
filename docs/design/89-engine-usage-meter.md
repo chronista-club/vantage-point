@@ -42,7 +42,7 @@ event loop が window へ振り分ける前に拾い、tray と全 window の `S
 |---|---|---|
 | claude | hook 無効の `control_request/get_usage` → kill。`~/.claude.json` の `oauthAccount` で plan / tier を補完、取得失敗時は `cachedUsageUtilization` に fallback（`CLAUDE_CONFIG_DIR` を尊重） | VP の chat（gui）の stream-json に流れる `rate_limit_event`（`conversation/host.rs` の stdout ポンプで translator の手前で覗く） |
 | codex | `codex app-server` → `initialize` → `account/rateLimits/read {excludeResetCreditDetails:true}` → kill | `account/rateLimits/updated`（`conversation/codex_host.rs` の notification 分岐。sparse なので窓 id で重ねる） |
-| agy | `agy -p "/usage" --output-format json` | — |
+| agy | `agy usage --json`（会話を作らない。契約の情報は入っていない） | plan / tier だけ: VP の chat の `session/new` / `session/load` 応答の `_meta.antigravity.tier`（`conversation/acp_host.rs` の `on_session_meta`） |
 | muse | `muse usage --json` の allowance（5h / weekly / tier / asOfMs） | — |
 | grok | `grok agent stdio` → ACP `initialize` → `_x.ai/billing` → kill（`subscription_tier` もこの応答に入るので、メールアドレスを含む `_x.ai/auth/check_subscription` は呼ばない） | — |
 
@@ -81,6 +81,8 @@ event loop が window へ振り分ける前に拾い、tray と全 window の `S
   返し続けるので、落とさないと毎 tick 復活してチラつく
 - Codex の `account/rateLimits/updated` は主 limit（`codex`）以外なら部分枠として重ねる（read 側の
   `rateLimitsByLimitId` と同じ id / scope）
+- agy の plan / tier は poll に入っていないので、受動で届いた値を poll で消さない。残枠・取得時刻・poll の
+  時計は動かさない。別の契約に替えた後は、次に agy の chat を開くまで前の名前が残る
 - 保存は lock の中で「その時点の最新」を書く（受動通知と poll は別 thread から同時に来る）
 
 ## 正規化（単位の罠）
@@ -90,7 +92,7 @@ event loop が window へ振り分ける前に拾い、tray と全 window の `S
 | Claude `get_usage` / `cachedUsageUtilization` | 0–100 | ISO 8601 |
 | Claude `rate_limit_event` | **0–1** | epoch **秒** |
 | Codex `account/rateLimits/*` | 0–100 | epoch **秒** |
-| agy `/usage` | **残量**の 0–1 | ISO 8601 |
+| agy `usage --json` | **残量**の 0–1 | ISO 8601 |
 | Grok `_x.ai/billing` | 0–100 | ISO 8601（期間の終わり） |
 | Muse `usage --json` | 0–100 | epoch ms |
 
@@ -133,3 +135,7 @@ tray 用）と TS（`webview/src/sidebar/usage.ts::summaryWindow`）の 2 か所
   Claude の窓が消える問題に対応。hook 無効の `get_usage` を主経路とし、cache は fallback に変更。
   `limits[]` の scope なし全体枠も拾い、名前付き窓との重複を避ける。Muse を同じ snapshot に加え、
   Tray / MachineStrip / AddSub の表示対象にする。実アプリへの反映・目視確認は lead 側で行う。
+- 2026-12-24: `mem_1Ci6437RRDetdHqQYvDsdR`。agy の probe を `agy -p "/usage"` から `agy usage --json` に替えた。
+  agy 1.6.4 の実測で `conversation_id` は空・`num_turns` は 0、`command.data.groups` の形は従来と同じ
+  （起動込みで 4 回とも 8 秒前後。timeout は 25 秒のまま）。プラン名は ACP の session から補う
+  （[design 88 §11](88-agy-acp-host.md)）。

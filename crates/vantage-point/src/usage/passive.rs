@@ -31,6 +31,15 @@ pub fn observe_claude_line(line: &str) {
     }
 }
 
+/// agy の契約は chat の session の応答にだけ載る。残枠には触らず、プラン名だけを足す。
+pub fn observe_agy_session_meta(meta: &Value) {
+    if let Some((plan, tier)) = parse::agy_tier_from_session_meta(meta)
+        && let Some(service) = sink()
+    {
+        service.apply_plan(UsageEngine::Agy, plan, tier);
+    }
+}
+
 pub fn observe_codex_notification(method: &str, params: &Value) {
     if method != "account/rateLimits/updated" {
         return;

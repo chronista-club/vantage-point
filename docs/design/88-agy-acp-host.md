@@ -6,6 +6,7 @@
 > `agent-chat-acp` の `AcpClientHost`（公式 SDK）に切り替えた（§8）。§1〜§6 の実測は当時の記録として
 > 残す。実装の置き場が変わった所（§0 の翻訳、§6.2 の表の当て直しの行と細部、§6.3）と、履歴の扱いが
 > 変わった所（§1-5、§5 の見出し）には、§8 への案内か今の置き場を書いてある
+> **2026-12-24 更新**: 題の採用・使用量の途中経過・tier を足した（§11、agy 1.6.4 の実測）
 > **関連 memory**: `mem_1Ch7Ka5RWFt8kdRtvyqprD`（指示書）/ `mem_1Ch7JP6WKoFk7BprEUzqrM`（事前調査）
 
 ## 0. 一言で
@@ -71,7 +72,7 @@ context usage / edit diff** を `AcpAgentHost`・`AcpTranslator` で接続する
    - `session/new`・`session/load` の `result` から `models.currentModelId`（fallback: `configOptions[id=="model"].currentValue`）と `modes.currentModeId` を抽出し、`SessionInit { model, permission_mode, .. }` に載せる。
    - `available_commands_update` 到着時に `slash_commands` と `command_docs` を更新して `SessionInit` を再送し（turn 中は終わりまで保留 — §6.3）、`AcpAgentHost::session_init()` に保持する（GUI 再接続時の `splice_session_init` で `/` 補完と実測 model 表示が復元される）。
 2. **Context ゲージ**:
-   - `usage_update` の `{used, size}` を `AcpState` に記録し、turn 完了時の `TurnCompleted { context_tokens, context_window, .. }` に渡す。
+   - `usage_update` の `{used, size}` を `AcpState` に記録し、turn 完了時の `TurnCompleted { context_tokens, context_window, .. }` に渡す（**2026-12-24 から**は turn の途中と load の直後にも届く → §11）。
    - 実測（Gemini 3.8 Flash、2026-11-17）: その turn の `usage_update`（`used: 9264`）は prompt の応答の
      **前**に届く → `TurnCompleted` にはその turn の値が載る。prompt の応答の result にも
      `usage`（inputTokens / outputTokens / thoughtTokens / totalTokens …）が入るが、VP は使っていない
@@ -549,3 +550,47 @@ VP は `conversation::acp_host::tests::steer_is_enabled_only_for_engines_that_ac
 grok は今伝えた後に停止も押す — 2 本が走っている時に `session/cancel` 1 回で両方が答えるかは未測定で、
 答えなければ 3 秒で engine が止まり「engine が中断に答えないため止めました」が出る。実測した version
 （`agy --version` / `grok --version`）も書き添える（このマシンの agy は 2026-11-28 の 17 時に 1.5.19 へ上がった）。
+
+## 11. Status log — 題・使用量の途中経過・tier（2026-12-24）
+
+Todo `mem_1Ci6437RRDetdHqQYvDsdR`、事前調査 `mem_1Ci63DVthAtf6kdCwBTuFA`。共有 host の設計の正本は
+agent-chat の `docs/design/01-acp-client-host.md`（「使用量の途中経過」「会話の題と tier」）。
+
+### 実測（agy 1.6.4、model は呼ばずに測った）
+
+- `session/load` は、応答の**後**に `available_commands_update` → `usage_update` → `session_info_update` を
+  1 件ずつ流す（3 つの会話で同じ）。`session/new` の後は前の 2 つだけ（`used: 0`）で、題は来ない
+- 契約の tier は `session/new` / `session/load` の**応答**の `_meta.antigravity.tier` にある（どちらも同じ形）:
+  `{"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""}`。`initialize` の
+  `agentCapabilities._meta.antigravity` は `{"tier": true, "turnUsage": true, …}` で、能力の宣言だけ
+- ACP の `/usage`（model を呼ばない）の `usage_update` に内訳は付かず、応答は `{"stopReason": "end_turn"}` だけ
+- `turnUsage` の形は binary の struct tag から取った: `usage_update` の `_meta.antigravity.turnUsage` に
+  `inputTokens` / `outputTokens` / `thoughtTokens` / `cachedReadTokens`（ほかに total と cachedWrite）。
+  **実際の turn の通知は見ていない**
+
+### VP の接続
+
+| 届くもの | 通り道 | 行き先 |
+|---|---|---|
+| 題 | `HostOptions::on_session_title` → `session_registry::set_engine_title_in` | session の自動タイトル。変わったら `LanesProjectionChanged` で GUI へ |
+| 使用量と内訳 | `ContextUsage` event（`HostOptions::live_usage`、ACP の全 engine で true） | `ChatState` → Context メーター。内訳は hover に、報告された項目だけ |
+| tier | `HostOptions::on_session_meta` → `usage::passive::observe_agy_session_meta` | usage meter の plan / tier（[design 89](89-engine-usage-meter.md)） |
+
+- **題を採用するのは agy だけ**。opencode も `session_info_update` を流すが、題の中身を確かめていない
+- **人が付けた名前（`Manual`）は上書きしない**。自動タイトルの枠は local SLM の命名（話題追従）と共用で、
+  後から来た方が入る。ただし agy は会話を開くたびに同じ題を送り直すので、最後に届いた題を
+  （手動名で採用しなかった分も）`SessionEntry::engine_title` に残し、同じ題では話題追従の名前を巻き戻さない
+  （無題に戻した時は採用する）。この欄の無い更新前からの session は、自動の名前が最初の 1 度だけ agy の題に替わる
+- GUI への知らせは `emit_lane_update` ではなく、話題追従の命名と同じ通知口（`projection_notify`）。どちらも
+  `server.rs` の同じ購読で `publish_lanes`（lane 一覧の再配信）になる。pool が通知口を agy の host に渡す
+  1 行（`repo/lane/pool.rs`）は、実 CLI を起動する経路なのでテストで固定していない。外れた時は 5 秒ごとの
+  再配信まで表示が遅れる
+- **開き直し**: 使用量は履歴の控えに入らないので、`AcpReplaySource::attach` が最新の 1 件を履歴の末尾
+  （`ReplayEnd` の直前）に足す
+- `ContextUsage` は会話の中身ではない。GUI は `content_rev`（自動スクロール）も「応答中」も動かさない
+
+**未確認（実機）**: 手順 — (1) agy の chat を開き直し、1 turn も送らないうちにメーターが出るか。
+(2) tool を何度も使う依頼を送り、turn の途中で % が動くか。(3) turn の後にメーターへ hover して内訳が
+出るか（出なければ `turnUsage` の形が上の推定と違う）。値が turn の累計として自然かも見る。
+(4) 新しい会話で、最初の turn の後にタブと sidebar の名前が付くか。手で付けた名前が残るか。
+(5) usage meter の agy の hover に `Google AI Ultra` 等が出るか（agy の chat を 1 度開いた後）。

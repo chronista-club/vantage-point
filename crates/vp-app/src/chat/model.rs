@@ -1338,6 +1338,15 @@ struct PendingClientThumbnails {
     thumbnails: Vec<Arc<gpui::Image>>,
 }
 
+/// turn の token の内訳。engine が報告した項目だけを持つ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub cached_read_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 struct QueuedCodexSubmission {
     client_id: String,
@@ -1364,6 +1373,8 @@ pub struct ChatState {
     pub cost_usd: Option<f64>,
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
+    /// 直近の turn の token の内訳（engine が報告した時だけ）。
+    pub turn_usage: Option<TurnUsage>,
     pub now_line: Option<String>,
     pub replaying: bool,
     /// Monotonic counter incremented each time a bulk history load completes
@@ -2117,6 +2128,21 @@ impl ChatState {
                 }
                 return;
             }
+            // ゲージだけの状態。会話の中身ではないので、content_rev（自動スクロール）も
+            // 応答中の表示も動かさない。
+            "context_usage" => {
+                if let (Some(tokens), Some(window)) = (
+                    ev.get("context_tokens").and_then(Value::as_u64),
+                    ev.get("context_window").and_then(Value::as_u64),
+                ) {
+                    self.context_tokens = Some(tokens);
+                    self.context_window = Some(window);
+                    self.turn_usage = ev
+                        .get("turn_usage")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                }
+                return;
+            }
             "mcp_status" => {
                 if let (Some(server), Some(status)) = (
                     ev.get("server").and_then(Value::as_str),
@@ -2160,6 +2186,7 @@ impl ChatState {
                 self.is_streaming = false;
                 self.followup_flush_armed = false;
                 self.cost_usd = None;
+                self.turn_usage = None;
                 self.replaying = true;
                 self.replay_thumb_cursor = self
                     .thumb_cache
@@ -3857,6 +3884,45 @@ mod tests {
             matches!(segments[0], ActivitySegment::Group { ref indices } if indices.len() == 2)
         );
         assert!(matches!(segments[1], ActivitySegment::Single(2)));
+    }
+
+    #[test]
+    fn context_usage_moves_the_gauge_without_touching_the_conversation() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({"kind": "message_chunk", "text": "作業中"}));
+        let (rev, last) = (state.content_rev, state.last_event.clone());
+
+        state.fold_event(&json!({
+            "kind": "context_usage",
+            "context_tokens": 262_144,
+            "context_window": 1_048_576,
+            "turn_usage": {"input_tokens": 11_000, "cached_read_tokens": 8_000}
+        }));
+        assert_eq!(state.context_pct(), Some(25));
+        assert_eq!(
+            state.turn_usage,
+            Some(TurnUsage {
+                input_tokens: Some(11_000),
+                cached_read_tokens: Some(8_000),
+                ..TurnUsage::default()
+            })
+        );
+        assert!(state.is_streaming, "turn はまだ続いている");
+        assert_eq!((state.content_rev, state.last_event.clone()), (rev, last));
+
+        // turn の終わりは内訳を残し、内訳の無い次の通知で消える。
+        state.fold_event(&json!({"kind": "turn_completed", "context_tokens": 262_144, "context_window": 1_048_576}));
+        assert!(state.turn_usage.is_some());
+        state.fold_event(&json!({"kind": "replay_start"}));
+        assert_eq!(
+            state.turn_usage, None,
+            "内訳を出さない engine に替わっても残さない"
+        );
+        state.fold_event(&json!({"kind": "context_usage", "context_tokens": 524_288, "context_window": 1_048_576}));
+        state.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        assert_eq!(state.context_pct(), Some(50));
+        assert_eq!(state.turn_usage, None);
+        assert!(!state.is_streaming);
     }
 
     #[test]

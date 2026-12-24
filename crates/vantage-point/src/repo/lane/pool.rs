@@ -1282,21 +1282,24 @@ impl LanePool {
                 .map_err(spawn_error)?,
             ),
             Some(EngineKind::Agy) => ChatHost::Agy(
-                crate::conversation::AcpAgentHost::spawn(crate::conversation::AcpHostConfig {
-                    engine: crate::conversation::AcpEngine::Agy,
-                    cwd: cwd.clone(),
-                    repo: addr.repo.clone(),
-                    lane: label.clone(),
-                    lane_label: lane_label.clone(),
-                    session_key: resolved.key,
-                    session_id: resolved.conversation.clone(),
-                    config_intent: resolved
-                        .settings
-                        .as_ref()
-                        .and_then(crate::conversation::EngineSettings::agy)
-                        .map(crate::conversation::agy_settings::AgySettings::config_pairs)
-                        .unwrap_or_default(),
-                })
+                crate::conversation::AcpAgentHost::spawn_with_title_notifier(
+                    crate::conversation::AcpHostConfig {
+                        engine: crate::conversation::AcpEngine::Agy,
+                        cwd: cwd.clone(),
+                        repo: addr.repo.clone(),
+                        lane: label.clone(),
+                        lane_label: lane_label.clone(),
+                        session_key: resolved.key,
+                        session_id: resolved.conversation.clone(),
+                        config_intent: resolved
+                            .settings
+                            .as_ref()
+                            .and_then(crate::conversation::EngineSettings::agy)
+                            .map(crate::conversation::agy_settings::AgySettings::config_pairs)
+                            .unwrap_or_default(),
+                    },
+                    self.projection_notify.clone(),
+                )
                 .map_err(spawn_error)?,
             ),
             Some(EngineKind::Muse) => ChatHost::Muse(
