@@ -645,6 +645,42 @@ pub fn create_in(
     mode: SessionMode,
     focus: bool,
 ) -> std::io::Result<SessionKey> {
+    create_with_conversation_in(
+        base,
+        repo,
+        lane,
+        default_agent,
+        agent,
+        mode,
+        focus,
+        None,
+        None,
+    )
+}
+
+/// 会話 id と設定を持った session を 1 回の保存で作る。
+///
+/// 作ってから会話 id を書くと、その間に engine が起きて新規の会話を始め、id を上書きし得る。
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_conversation_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    agent: &str,
+    mode: SessionMode,
+    focus: bool,
+    conversation: Option<&str>,
+    settings: Option<EngineSettings>,
+) -> std::io::Result<SessionKey> {
+    if let Some(id) = conversation
+        && !is_valid_conversation(agent, id)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("会話 id の形式が違います（agent={agent}, id={id}）"),
+        ));
+    }
     let _guard = mutation_guard();
     let mut reg = load_in_locked(base, repo, lane, default_agent);
     let id = mint_unique_session_id_in(base, &reg);
@@ -655,8 +691,8 @@ pub fn create_in(
         key,
         agent: agent.to_string(),
         mode,
-        conversation: None,
-        settings: None,
+        conversation: conversation.map(str::to_string),
+        settings,
         last_response: None,
         title: None,
         title_origin: None,
@@ -1995,6 +2031,35 @@ mod tests {
         assert!(
             raw.contains("\"settings\""),
             "新 key で書かれていない: {raw}"
+        );
+    }
+
+    #[test]
+    fn create_with_conversation_saves_both_at_once_and_rejects_a_bad_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let create = |id: &str| {
+            create_with_conversation_in(
+                tmp.path(),
+                "vp",
+                "lead",
+                "claude",
+                "agy",
+                SessionMode::Gui,
+                true,
+                Some(id),
+                None,
+            )
+        };
+        let key = create("fork-1").expect("作れる");
+        let reg = load_in(tmp.path(), "vp", "lead", "claude");
+        let entry = reg.sessions.iter().find(|s| s.key == key).unwrap();
+        assert_eq!(entry.conversation.as_deref(), Some("fork-1"));
+        assert_eq!((reg.focused, entry.agent.as_str()), (key, "agy"));
+        assert!(create("../x").is_err());
+        assert_eq!(
+            load_in(tmp.path(), "vp", "lead", "claude").sessions.len(),
+            reg.sessions.len(),
+            "形の違う id では session を作らない"
         );
     }
 

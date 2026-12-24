@@ -34,6 +34,12 @@ pub fn supports_steer(agent: &str) -> bool {
     STEER_AGENTS.contains(&agent)
 }
 
+/// 会話の分岐（`conversation_session_fork`）に対応する engine。daemon 側の判定と揃える。
+#[must_use]
+pub fn supports_fork(agent: &str) -> bool {
+    agent == "agy"
+}
+
 /// Event kinds that close a turn and allow flushing the next queued follow-up message.
 /// Intentionally excludes `question`, `permission_request`, `replay_start`, and `error`.
 #[must_use]
@@ -977,6 +983,8 @@ pub enum ChatItem {
         id: u64,
         text: String,
         sealed: bool,
+        /// engine 側の応答の id（`message_anchor`）。会話を分岐する起点に使う。
+        anchor: Option<String>,
         codex_item_id: Option<String>,
         codex_questions: Vec<CodexQuestion>,
     },
@@ -1373,6 +1381,8 @@ struct QueuedCodexSubmission {
 pub struct ChatState {
     pub items: Vec<ChatItem>,
     next_item_id: u64,
+    /// 次に来る応答の id（`message_anchor` は本文の前に届く）。
+    pending_anchor: Option<String>,
     /// 前のターンで結果が届かなかったツールを、新しい活動として拾わないための境界。
     last_closed_item: u64,
     pub header_model: Option<String>,
@@ -2063,6 +2073,30 @@ impl ChatState {
         }
     }
 
+    /// 分岐の起点にできる応答の `item_id`。turn（次の発話まで）ごとに、id を持つ最後の応答 1 つ。
+    /// engine は「その応答を含む turn の直後」で分岐するので、同じ turn の途中の応答には出さない。
+    #[must_use]
+    pub fn fork_points(&self) -> HashSet<u64> {
+        let mut points = HashSet::new();
+        if self.is_streaming || self.replaying {
+            return points;
+        }
+        let mut last = None;
+        for item in &self.items {
+            match item {
+                ChatItem::User { .. } => points.extend(last.take()),
+                ChatItem::Assistant {
+                    id,
+                    anchor: Some(_),
+                    ..
+                } => last = Some(*id),
+                _ => {}
+            }
+        }
+        points.extend(last);
+        points
+    }
+
     /// Context window usage percentage (`0..=100`) if both tokens and window are known.
     #[must_use]
     pub fn context_pct(&self) -> Option<u8> {
@@ -2197,6 +2231,7 @@ impl ChatState {
             }
             "replay_start" => {
                 self.items.clear();
+                self.pending_anchor = None;
                 self.history_truncated = false;
                 self.replay_notices.clear();
                 self.notice_replay_active = true;
@@ -2348,6 +2383,7 @@ impl ChatState {
                         id,
                         text: text.to_string(),
                         sealed: !append,
+                        anchor: None,
                         codex_item_id: Some(item_id),
                         codex_questions: questions,
                     });
@@ -2360,13 +2396,18 @@ impl ChatState {
                 let is_complete_msg = kind == "assistant_message";
                 self.is_streaming = !is_complete_msg || self.is_streaming;
                 self.followup_flush_armed = false;
+                let next_anchor = self.pending_anchor.take();
                 if let Some(ChatItem::Assistant {
                     text: existing,
                     sealed: false,
+                    anchor,
                     ..
                 }) = self.items.last_mut()
                 {
                     existing.push_str(&text);
+                    if next_anchor.is_some() {
+                        *anchor = next_anchor;
+                    }
                     if is_complete_msg {
                         self.seal_last_assistant();
                     }
@@ -2376,10 +2417,18 @@ impl ChatState {
                         id,
                         text,
                         sealed: is_complete_msg,
+                        anchor: next_anchor,
                         codex_item_id: None,
                         codex_questions: Vec::new(),
                     });
                 }
+            }
+            "message_anchor" => {
+                self.pending_anchor = ev
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
             }
             "thought_chunk" | "thinking" | "thinking_delta" => {
                 let Some(text) = pick_text_raw(ev, &["text", "delta", "content"]) else {
@@ -2609,6 +2658,7 @@ impl ChatState {
                         id,
                         text: "_停止しました_".to_string(),
                         sealed: true,
+                        anchor: None,
                         codex_item_id: None,
                         codex_questions: Vec::new(),
                     });
@@ -2654,6 +2704,7 @@ impl ChatState {
                         id,
                         text: "_停止しました_".to_string(),
                         sealed: true,
+                        anchor: None,
                         codex_item_id: None,
                         codex_questions: Vec::new(),
                     });
@@ -5360,5 +5411,57 @@ mod tests {
                 &**att_q1.thumb_png.as_ref().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn message_anchor_marks_the_reply_and_only_the_last_reply_of_a_turn_is_a_fork_point() {
+        let mut st = ChatState::new();
+        for ev in [
+            serde_json::json!({"kind": "replay_start"}),
+            serde_json::json!({"kind": "user_message", "text": "q1"}),
+            serde_json::json!({"kind": "message_anchor", "message_id": "step-1"}),
+            serde_json::json!({"kind": "message_chunk", "text": "a"}),
+            serde_json::json!({"kind": "tool_call", "id": "t", "name": "Bash", "input": {}}),
+            serde_json::json!({"kind": "message_anchor", "message_id": "step-3"}),
+            serde_json::json!({"kind": "message_chunk", "text": "b"}),
+            serde_json::json!({"kind": "message_chunk", "text": "c"}),
+            serde_json::json!({"kind": "user_message", "text": "q2"}),
+            serde_json::json!({"kind": "message_chunk", "text": "id なし"}),
+            serde_json::json!({"kind": "replay_end", "in_flight": false}),
+        ] {
+            st.fold_event(&ev);
+        }
+        let anchors: Vec<_> = st
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ChatItem::Assistant { text, anchor, .. } => {
+                    Some((text.as_str(), anchor.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            anchors,
+            [
+                ("a", Some("step-1")),
+                ("bc", Some("step-3")),
+                ("id なし", None)
+            ]
+        );
+        let id_of = |wanted: &str| {
+            st.items
+                .iter()
+                .find(|i| matches!(i, ChatItem::Assistant { text, .. } if text == wanted))
+                .map(ChatItem::item_id)
+                .unwrap()
+        };
+        assert_eq!(st.fork_points(), HashSet::from([id_of("bc")]));
+
+        // 応答の途中は、どこからも分岐させない。
+        st.fold_event(&serde_json::json!({"kind": "message_chunk", "text": "続き"}));
+        assert!(st.is_streaming);
+        assert!(st.fork_points().is_empty());
+        assert!(supports_fork("agy") && !supports_fork("claude"));
     }
 }

@@ -5,7 +5,9 @@ use agent_chat_acp::{
     AcpClientHost, HostError, HostOptions, LaunchContext, LoadFallback, PermissionDecision,
     PromptImage,
 };
-use agent_client_protocol::v1::schema::RequestPermissionRequest;
+use agent_client_protocol::v1::schema::{
+    EnvVariable, McpServer, McpServerStdio, RequestPermissionRequest,
+};
 use tokio::sync::broadcast;
 
 use super::acp_config::{AcpConfigOption, AcpConfigView};
@@ -36,11 +38,7 @@ impl AcpEngine {
 
     pub(crate) fn cli_path(self) -> String {
         match self {
-            Self::Bokka => resolve_vp_binary_with(
-                |k| std::env::var(k).ok(),
-                std::env::current_exe().ok(),
-                |p| p.is_file(),
-            ),
+            Self::Bokka => vp_binary(),
             Self::Muse => {
                 let home = std::env::var("HOME").unwrap_or_default();
                 crate::lane::session_store::resolve_cli(
@@ -79,6 +77,14 @@ impl AcpEngine {
             Self::Bokka => &["bokka", "acp"],
         }
     }
+}
+
+fn vp_binary() -> String {
+    resolve_vp_binary_with(
+        |k| std::env::var(k).ok(),
+        std::env::current_exe().ok(),
+        |p| p.is_file(),
+    )
 }
 
 fn resolve_vp_binary_with<F, E>(env_get: F, current_exe: Option<PathBuf>, is_file: E) -> String
@@ -123,6 +129,73 @@ pub struct AcpHostConfig {
     pub session_id: Option<String>,
     // agy は session/load 後に設定値を保たないため、session 確定後に保存した意図を当て直す。
     pub config_intent: Vec<(String, String)>,
+    /// cwd のほかに作業 root にする directory（`lane::config::additional_directories`）。agy だけが使う。
+    pub additional_directories: Vec<PathBuf>,
+}
+
+impl AcpHostConfig {
+    /// この session の身元。engine の process と、engine がつなぐ VP の MCP server の両方に渡す。
+    fn identity_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("VP_REPO".to_string(), self.repo.clone()),
+            ("VP_LANE".to_string(), self.lane_label.clone()),
+            ("VP_SESSION_KEY".to_string(), self.session_key.to_string()),
+        ]
+    }
+}
+
+/// agy の system prompt の末尾に足す、VP の session の身元（doc 88 §12）。
+///
+/// agy は `session/new` で受けた文を会話に保存し、分岐した会話にも引き継ぐ。`session/load` で渡した文は
+/// それに足されるだけなので、分岐した会話や別の lane で開いた会話には、古い身元の文も並ぶ。
+/// どれが今のものかを、起動ごとに必ず正しい環境変数で決められるようにしておく。
+fn identity_prompt(config: &AcpHostConfig) -> String {
+    format!(
+        "<vantage_point_session>\n\
+         You are running inside Vantage Point (VP): repo={repo}, lane={lane}, session_key={key}.\n\
+         If this block appears more than once (forked or moved conversations), the environment variables \
+         VP_REPO, VP_LANE and VP_SESSION_KEY are authoritative.\n\
+         Other lanes reach you through VP wire messages: read them with the `wire_recv` tool, answer with \
+         `wire_send` using `reply_to`, and call `wire_ack` only after handling a command.\n\
+         </vantage_point_session>",
+        repo = config.repo,
+        lane = config.lane_label,
+        key = config.session_key,
+    )
+}
+
+/// この session の身元を持った VP の MCP server（stdio）。`VP_PROFILE` などほかの env は、agy の process から
+/// 継承される（実測）。
+fn vp_mcp_server(config: &AcpHostConfig) -> McpServer {
+    let env = config
+        .identity_env()
+        .into_iter()
+        .map(|(name, value)| EnvVariable::new(name, value))
+        .collect();
+    McpServer::Stdio(
+        McpServerStdio::new("vantage-point", vp_binary())
+            .args(vec!["mcp".to_string()])
+            .env(env),
+    )
+}
+
+/// agy の会話 `source` を、`config.cwd` を作業 directory とする新しい会話に分岐する。
+///
+/// 使い捨ての process で行う。生きている元の process に別の directory への分岐を頼むと、両方の会話の
+/// 作業 root に相手の directory が残る（doc 88 §12）。
+pub(crate) async fn fork_into(
+    config: AcpHostConfig,
+    source: String,
+    message_id: Option<String>,
+) -> Result<String, String> {
+    agent_chat_acp::fork_session_at(
+        launch_context(&config),
+        &source,
+        message_id.as_deref(),
+        HostOptions::default().establish_timeout,
+    )
+    .await
+    .map_err(|e| format!("{} の会話を分岐できません: {e}", config.engine.name()))
 }
 
 fn launch_context(config: &AcpHostConfig) -> LaunchContext {
@@ -135,11 +208,7 @@ fn launch_context(config: &AcpHostConfig) -> LaunchContext {
             .map(|arg| (*arg).to_string())
             .collect(),
         cwd: PathBuf::from(&config.cwd),
-        env: vec![
-            ("VP_REPO".to_string(), config.repo.clone()),
-            ("VP_LANE".to_string(), config.lane_label.clone()),
-            ("VP_SESSION_KEY".to_string(), config.session_key.to_string()),
-        ],
+        env: config.identity_env(),
         env_remove: crate::spawn_env::inherited_agent_host_env_to_strip(),
     }
 }
@@ -198,7 +267,21 @@ fn host_options(config: &AcpHostConfig, title_notify: Option<TitleUpdateNotifier
     };
     let repo = config.repo.clone();
     let lane = config.lane.clone();
+    // 身元の追記・追加の作業 root・MCP・応答の id は、受け取り方を実測した agy だけ。
+    let is_agy = engine == AcpEngine::Agy;
     HostOptions {
+        system_prompt_append: is_agy.then(|| identity_prompt(config)),
+        additional_directories: if is_agy {
+            config.additional_directories.clone()
+        } else {
+            Vec::new()
+        },
+        mcp_servers: if is_agy {
+            vec![vp_mcp_server(config)]
+        } else {
+            Vec::new()
+        },
+        message_anchors: is_agy,
         resume: config.session_id.clone(),
         on_load_failed: LoadFallback::NewSession,
         config_intent: config.config_intent.clone(),
@@ -517,6 +600,35 @@ impl AcpConfigHandle {
         self.grok.apply(self, desired).await
     }
 
+    /// 今の会話を、同じ作業 directory の新しい会話に分岐して、その id を返す。
+    pub(crate) async fn fork(&self, message_id: Option<&str>) -> Result<String, String> {
+        self.host.fork_session(message_id).await.map_err(|e| {
+            let reason = match e {
+                HostError::Busy => "応答の途中です。終わってから分岐してください".to_string(),
+                other => other.to_string(),
+            };
+            format!("{} の会話を分岐できません: {reason}", self.engine.name())
+        })
+    }
+
+    /// 最後の turn の、最後の応答の id。その turn に本文の応答が無ければ None。会話の確定まで待つ。
+    pub(crate) async fn latest_reply_id(&self) -> Result<Option<String>, String> {
+        let history = self.host.history().await.map_err(|e| e.to_string())?;
+        Ok(history
+            .events
+            .into_iter()
+            .rev()
+            .take_while(|e| !matches!(e, ConversationEvent::UserMessage { .. }))
+            .find_map(|e| match e {
+                ConversationEvent::MessageAnchor { message_id } => Some(message_id),
+                _ => None,
+            }))
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.host.is_busy()
+    }
+
     pub async fn set(&self, config_id: &str, value: &str) -> Result<Vec<AcpConfigOption>, String> {
         self.host
             .set_config(config_id, value)
@@ -543,6 +655,7 @@ mod tests {
             session_key: 2,
             session_id: Some("sess-1".into()),
             config_intent: vec![("model".into(), "gemini-3.8-flash".into())],
+            additional_directories: Vec::new(),
         }
     }
 
@@ -603,6 +716,74 @@ mod tests {
         );
     }
 
+    /// agy の new / load に、身元の追記・追加の作業 root・VP の MCP が載る。
+    #[tokio::test]
+    async fn agy_session_carries_identity_directories_and_vp_mcp() {
+        let _state = crate::test_env::state_dir_async().await;
+        for (method, resume) in [("session/new", None), ("session/load", Some("sess-1"))] {
+            let (agent, connector) = FakeAgent::new(Script {
+                agy: true,
+                ..Script::default()
+            });
+            let mut cfg = fake_config(AcpEngine::Agy, "vptest-agy-context", resume);
+            cfg.session_key = 3;
+            cfg.additional_directories = vec![PathBuf::from("/other/repo")];
+            let host = AcpAgentHost::spawn_with(cfg, connector).unwrap();
+            let port = host.take_replay_port().unwrap();
+            port.source.attach().await.unwrap();
+
+            let sent = &agent.params_of(method)[0];
+            let append = sent["_meta"]["antigravity"]["systemPrompt"]["append"]
+                .as_str()
+                .expect("追記は文字列");
+            assert!(
+                append.contains("repo=vptest-agy-context, lane=lead, session_key=3"),
+                "{append}"
+            );
+            assert!(
+                append.contains("VP_REPO, VP_LANE and VP_SESSION_KEY are authoritative"),
+                "分岐した会話には古い身元も並ぶ: {append}"
+            );
+            assert_eq!(
+                sent["additionalDirectories"],
+                serde_json::json!(["/other/repo"])
+            );
+            let mcp = &sent["mcpServers"][0];
+            assert_eq!(mcp["name"], "vantage-point");
+            assert_eq!(mcp["args"], serde_json::json!(["mcp"]));
+            let env = mcp["env"].as_array().expect("env は name / value の配列");
+            for (name, value) in [
+                ("VP_REPO", "vptest-agy-context"),
+                ("VP_LANE", "lead"),
+                ("VP_SESSION_KEY", "3"),
+            ] {
+                assert!(
+                    env.contains(&serde_json::json!({"name": name, "value": value})),
+                    "{name}: {env:?}"
+                );
+            }
+        }
+    }
+
+    /// 受け取り方を確かめていない engine には、何も足さない。
+    #[test]
+    fn session_context_is_only_for_agy() {
+        for engine in [
+            AcpEngine::Grok,
+            AcpEngine::OpenCode,
+            AcpEngine::Muse,
+            AcpEngine::Bokka,
+        ] {
+            let mut cfg = config(engine);
+            cfg.additional_directories = vec![PathBuf::from("/other")];
+            let options = host_options(&cfg, None);
+            assert_eq!(options.system_prompt_append, None, "{engine:?}");
+            assert!(options.additional_directories.is_empty(), "{engine:?}");
+            assert!(options.mcp_servers.is_empty(), "{engine:?}");
+            assert!(!options.message_anchors, "{engine:?}");
+        }
+    }
+
     fn permission_request(options: serde_json::Value) -> RequestPermissionRequest {
         serde_json::from_value(serde_json::json!({
             "sessionId": "s",
@@ -646,6 +827,7 @@ mod tests {
             session_key: 1,
             session_id: resume.map(str::to_string),
             config_intent: Vec::new(),
+            additional_directories: Vec::new(),
         }
     }
 
@@ -1456,6 +1638,7 @@ mod tests {
             session_key: 1,
             session_id: resume,
             config_intent: intent.clone(),
+            additional_directories: Vec::new(),
         };
 
         let mut host = AcpAgentHost::spawn(config(None)).expect("spawn");
@@ -1573,6 +1756,7 @@ mod tests {
             session_key: 1,
             session_id: resume,
             config_intent: intent.clone(),
+            additional_directories: Vec::new(),
         };
         async fn until_turn_end(rx: &mut broadcast::Receiver<ConversationEvent>) -> String {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
@@ -1691,6 +1875,7 @@ mod tests {
             session_key: 1,
             session_id: None,
             config_intent: e2e_intent("VP_GROK_E2E_MODEL"),
+            additional_directories: Vec::new(),
         })
         .expect("spawn");
         let mut rx = adapter.subscribe();

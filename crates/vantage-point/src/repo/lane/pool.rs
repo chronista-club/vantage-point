@@ -894,6 +894,36 @@ impl LanePool {
         Ok(key)
     }
 
+    /// 分岐した会話を開く chat session を作り、注視を移す。設定は分岐元から引き継ぐ。
+    pub(crate) fn create_forked_session(
+        &self,
+        addr: &LaneAddress,
+        source: &ResolvedSession,
+        conversation: &str,
+    ) -> anyhow::Result<SessionKey> {
+        let info = self
+            .lanes
+            .get(addr)
+            .ok_or_else(|| anyhow::anyhow!("Lane not found: {}", addr))?;
+        let key = session_registry::create_with_conversation_in(
+            &crate::config::vp_state_dir(),
+            &addr.repo,
+            crate::repo::agent_spawner::lane_label(addr),
+            &info.agent,
+            &source.agent,
+            SessionMode::Gui,
+            true,
+            Some(conversation),
+            source.settings.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("分岐した session の作成に失敗（addr={addr}）: {e}"))?;
+        tracing::info!(
+            "chat session fork: addr={addr} source={} session={key}",
+            source.key
+        );
+        Ok(key)
+    }
+
     pub fn create_root_session(
         &self,
         addr: &LaneAddress,
@@ -1254,6 +1284,18 @@ impl LanePool {
             None => {}
         }
 
+        // `.vp.kdl` は本体の checkout のものを読む（worktree からの相対 path にしない）。
+        let additional_directories = if resolved.agent == EngineKind::Agy.agent_name() {
+            self.lanes
+                .iter()
+                .find(|(a, _)| a.is_root() && a.repo == addr.repo)
+                .map(|(_, root)| {
+                    crate::lane::config::additional_directories(std::path::Path::new(&root.cwd))
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let lane_label = crate::repo::agent_spawner::lane_label(addr).to_string();
         let label = session_registry::session_label(&lane_label, resolved.key);
         let spawn_error = |error| ChatEngineSpawnError {
@@ -1285,6 +1327,7 @@ impl LanePool {
                     session_key: resolved.key,
                     session_id: resolved.conversation.clone(),
                     config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1298,6 +1341,7 @@ impl LanePool {
                     session_key: resolved.key,
                     session_id: resolved.conversation.clone(),
                     config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1317,6 +1361,7 @@ impl LanePool {
                             .and_then(crate::conversation::EngineSettings::agy)
                             .map(crate::conversation::agy_settings::AgySettings::config_pairs)
                             .unwrap_or_default(),
+                        additional_directories,
                     },
                     self.projection_notify.clone(),
                 )
@@ -1337,6 +1382,7 @@ impl LanePool {
                         .and_then(crate::conversation::EngineSettings::muse)
                         .map(crate::conversation::muse_settings::MuseSettings::config_pairs)
                         .unwrap_or_default(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1355,6 +1401,7 @@ impl LanePool {
                         .and_then(crate::conversation::EngineSettings::bokka)
                         .map(crate::conversation::bokka_settings::BokkaSettings::config_pairs)
                         .unwrap_or_default(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1902,6 +1949,7 @@ mod tests {
                 session_key: session,
                 session_id: None,
                 config_intent: vec![],
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -3368,6 +3416,7 @@ mod tests {
                 session_key: 1,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )

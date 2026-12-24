@@ -190,6 +190,34 @@ pub fn load_config(repo_root: &Path) -> Result<SubConfig, String> {
     }))
 }
 
+/// `.vp.kdl` の `additional-directory` を、実在する directory の絶対 path にする。
+///
+/// 相対 path は `repo_root`（worktree lane ではなく本体の checkout）が起点。無い path と directory でない
+/// path は warn を出して落とす — agy はどちらもエラーにせず受け取り、存在しない作業 root を prompt に載せる。
+pub fn additional_directories(repo_root: &Path) -> Vec<PathBuf> {
+    let Some(manifest) = vp_paths::manifest::load_manifest_lenient(repo_root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for raw in manifest.additional_directories {
+        let path = match raw.strip_prefix("~/") {
+            Some(rest) => match dirs::home_dir() {
+                Some(home) => home.join(rest),
+                None => continue,
+            },
+            None => repo_root.join(&raw),
+        };
+        // `..` を畳んだ形にそろえる（Windows の `\\\\?\\` 付きにしないため、共通の正規化を通す）。
+        let path = PathBuf::from(crate::config::Config::normalize_path(&path));
+        if !path.is_dir() {
+            tracing::warn!(".vp.kdl: additional-directory \"{raw}\" を無視: directory がない");
+        } else if !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// `.vp.kdl` の worktree 設定を `SubConfig` にする。`.vp.kdl` は clone した他人の repo から来るので、
 /// repo の外を指す `symlink` / `copy` / `symlink-pattern`（絶対 path・`..`）はここで落とす。
 fn manifest_to_sub_config(m: vp_paths::manifest::RepoManifest) -> SubConfig {
@@ -376,6 +404,28 @@ pub fn get_remote_url() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_directories_resolve_from_the_repo_root_and_skip_missing_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, other) = (tmp.path().join("repo"), tmp.path().join("other"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(additional_directories(&repo).is_empty(), "manifest 無し");
+        std::fs::write(
+            repo.join(".vp.kdl"),
+            "additional-directory \"../other\"\n\
+             additional-directory \"../missing\"\n\
+             additional-directory \"../repo/../other\"\n\
+             additional-directory \".vp.kdl\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            additional_directories(&repo),
+            [PathBuf::from(crate::config::Config::normalize_path(&other))],
+            "重複・無い path・file は落とす"
+        );
+    }
 
     #[test]
     fn valid_sub_names() {

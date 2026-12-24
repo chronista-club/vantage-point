@@ -943,6 +943,7 @@ mod tests {
                 session_key: 1,
                 session_id: Some("sess-1".into()),
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -1046,6 +1047,7 @@ mod tests {
                 session_key: 1,
                 session_id: Some("sess-1".into()),
                 config_intent: vec![("mode".into(), "plan".into())],
+                additional_directories: Vec::new(),
             },
             connector,
         )

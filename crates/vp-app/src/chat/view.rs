@@ -649,6 +649,8 @@ pub struct ChatUiState {
     pub voice_phase: VoiceUiPhase,
     pub voice_error: Option<String>,
     pub new_pane_menu_open: bool,
+    /// 分岐先の選択を開いている所（lane・session・起点の応答。応答が無ければヘッダの Fork）。
+    pub fork_menu: Option<(String, u32, Option<String>)>,
     pub pending_codex_full_access: Option<(String, u32, String)>,
     /// Slash Commands 補完の選択行と Esc 閉鎖（ペインごと。並列表示で連動させない）。
     pub slash_panes: HashMap<ChatPaneKey, SlashPaneState>,
@@ -699,6 +701,7 @@ impl Default for ChatUiState {
             voice_phase: VoiceUiPhase::Idle,
             voice_error: None,
             new_pane_menu_open: false,
+            fork_menu: None,
             pending_codex_full_access: None,
             slash_panes: HashMap::new(),
             slash_fallback: HashMap::new(),
@@ -901,6 +904,7 @@ impl ChatUiState {
         self.expanded_activity_groups
             .retain(|(l, s, _)| keep(l, *s));
         self.plan_collapsed.retain(|(l, s)| keep(l, *s));
+        self.fork_menu.take_if(|(l, s, _)| !keep(l, *s));
         self.slash_panes.retain(|(l, s), _| keep(l, *s));
         self.slash_fallback.retain(|(l, s), _| keep(l, *s));
         self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
@@ -1463,6 +1467,82 @@ pub(crate) fn observe_status_pill(
     observe_pill(shell, lane, session_key, PillId::Status, active, cx)
 }
 
+/// 会話の分岐の操作。閉じている時はチップ 1 つで、押すと分岐先（新タブ / 新 Sub-lane）を並べる。
+fn render_fork_chips(
+    shell: &VpShell,
+    lane: &str,
+    session_key: u32,
+    message_id: Option<&str>,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    use crate::ui::workspace::render_ground_chip;
+    use gpui::prelude::FluentBuilder as _;
+    let target = (
+        lane.to_string(),
+        session_key,
+        message_id.map(str::to_string),
+    );
+    let id = format!(
+        "chat-fork-{lane}-{session_key}-{}",
+        message_id.unwrap_or("latest")
+    );
+    let busy = shell
+        .ui
+        .forks_in_flight
+        .contains(&(lane.to_string(), session_key));
+    let open = !busy && shell.chat_ui.fork_menu.as_ref() == Some(&target);
+    let label = match (busy, message_id) {
+        (true, None) => "Fork 中…",
+        (_, None) => "Fork",
+        (_, Some(_)) => "ここから Fork",
+    };
+    let toggle_target = target.clone();
+    let mut row = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            render_ground_chip(
+                SharedString::from(id.clone()),
+                label,
+                Some(CreoIconName::GitBranch),
+                open,
+                busy,
+                theme,
+            )
+            .when(!busy, |chip| {
+                chip.on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    let menu = &mut shell.chat_ui.fork_menu;
+                    *menu = (menu.as_ref() != Some(&toggle_target)).then(|| toggle_target.clone());
+                    cx.notify();
+                }))
+            }),
+        );
+    if open {
+        for (suffix, label, to_lane) in
+            [("tab", "新タブへ", false), ("lane", "新 Sub-lane へ", true)]
+        {
+            let (lane, session, message_id) = target.clone();
+            row = row.child(
+                render_ground_chip(
+                    SharedString::from(format!("{id}-{suffix}")),
+                    label,
+                    None,
+                    true,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.fork_conversation(lane.clone(), session, message_id.clone(), to_lane, cx);
+                })),
+            );
+        }
+    }
+    row.into_any_element()
+}
+
 /// 軽量 1 行の Status Header: `[working / implementing / you / idle …]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
 /// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
 #[allow(clippy::too_many_arguments)]
@@ -1550,6 +1630,20 @@ fn render_status_header(
             short_addr,
             mono_font,
             &theme,
+        ));
+    }
+
+    if super::model::supports_fork(&shell.session_agent(lane, session_key))
+        && !chat.items.is_empty()
+        && !chat.is_streaming
+    {
+        right_row = right_row.child(render_fork_chips(
+            shell,
+            lane,
+            session_key,
+            None,
+            &theme,
+            cx,
         ));
     }
 
@@ -2123,11 +2217,17 @@ fn render_timeline_items(
         newest_first_shelves.iter().map(|r| r.as_slice()),
         super::media_view::MAX_SHELF_THUMB_CACHE,
     );
+    let fork_points = if super::model::supports_fork(&shell.session_agent(lane, session_key)) {
+        chat.fork_points()
+    } else {
+        HashSet::new()
+    };
     let item_ctx = TimelineItemCtx {
         lane,
         session_key,
         chat,
         hydrated_images: &hydrated_images,
+        fork_points: &fork_points,
         editor_metrics,
     };
     let mut elements = Vec::with_capacity(segments.len() + 3);
@@ -2438,6 +2538,8 @@ struct TimelineItemCtx<'a> {
     session_key: u32,
     chat: &'a ChatState,
     hydrated_images: &'a HashSet<PathBuf>,
+    /// 「ここから Fork」を出す応答（[`ChatState::fork_points`]）。
+    fork_points: &'a HashSet<u64>,
     editor_metrics: crate::ui::editor_host::EditorMetrics,
 }
 
@@ -2452,6 +2554,7 @@ fn render_single_item(
         session_key,
         chat,
         hydrated_images,
+        fork_points,
         editor_metrics,
     } = *item_ctx;
     let theme = shell.creo_theme(cx);
@@ -2533,6 +2636,7 @@ fn render_single_item(
         ChatItem::Assistant {
             id,
             text,
+            anchor,
             codex_item_id,
             codex_questions,
             ..
@@ -2556,16 +2660,29 @@ fn render_single_item(
             let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
 
             // Engine に連動した Agent バッジ（User バッジの対）。文字は添えずアイコンだけ
-            let header = div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(super::user_icon::render_agent_chat_badge(
-                    &agent,
-                    agent_model.as_deref(),
-                    super::user_icon::agent_chat_badge_id(lane, session_key, *id),
-                    &theme,
-                ));
+            let header =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .child(super::user_icon::render_agent_chat_badge(
+                        &agent,
+                        agent_model.as_deref(),
+                        super::user_icon::agent_chat_badge_id(lane, session_key, *id),
+                        &theme,
+                    ))
+                    .children(anchor.as_deref().filter(|_| fork_points.contains(id)).map(
+                        |anchor| {
+                            div().ml_auto().child(render_fork_chips(
+                                shell,
+                                lane,
+                                session_key,
+                                Some(anchor),
+                                &theme,
+                                cx,
+                            ))
+                        },
+                    ));
 
             let shelf_refs = super::media_view::shelf_refs_for(
                 &mut shell.chat_ui.media_shelf_cache,
@@ -6259,6 +6376,28 @@ impl VpShell {
     pub(crate) fn remove_session(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
         crate::app::dispatch_window_event(
             crate::events::AppEvent::ConversationSessionRemove { lane, session },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn fork_conversation(
+        &mut self,
+        lane: String,
+        session: u32,
+        message_id: Option<String>,
+        to_lane: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_ui.fork_menu = None;
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::ConversationFork {
+                lane,
+                session,
+                message_id,
+                to_lane,
+            },
             &mut self.ui,
             &self.runtime,
         );
