@@ -106,6 +106,14 @@ impl EngineKind {
         )
     }
 
+    /// 画像のほかに受け付けるファイル（PDF・音声・動画）。None なら画像だけ、または添付なし。
+    ///
+    /// roster で広告するための静的な表。動いている agy が古くて受け付けない時は、送る直前に
+    /// `promptCapabilities` を見て断る（[`super::AcpConfigHandle::check_media`]）。
+    pub fn attachment_support(self) -> Option<super::AttachmentSupport> {
+        (self == Self::Agy).then(super::AttachmentSupport::agy)
+    }
+
     // Codex の model は effort と組で扱い、Grok / OpenCode / Bokka の model は engine 側で選ぶ。
     pub fn takes_model_intent(self) -> bool {
         matches!(self, Self::Claude | Self::Vpcode | Self::Agy | Self::Muse)
@@ -376,16 +384,28 @@ impl ChatHost {
         prompt: &str,
         images: &[super::host::ImageInput],
     ) -> anyhow::Result<()> {
-        self.submit_from(SubmitOrigin::HUMAN, prompt, images).await
+        self.submit_from(
+            SubmitOrigin::HUMAN,
+            prompt,
+            super::SubmitMedia::images(images),
+        )
+        .await
     }
 
     pub async fn submit_from(
         &self,
         origin: SubmitOrigin<'_>,
         prompt: &str,
-        images: &[super::host::ImageInput],
+        media: super::SubmitMedia<'_>,
     ) -> anyhow::Result<()> {
+        let super::SubmitMedia { images, files } = media;
+        // 画像と違い、捨てて text だけを送ることはしない（利用者には届いたように見える）。
+        anyhow::ensure!(
+            files.is_empty() || matches!(self, ChatHost::Agy(_)),
+            "このエンジンはファイルの添付に対応していません"
+        );
         match self {
+            ChatHost::Agy(h) if !files.is_empty() => h.submit_with_files(prompt, images, files),
             ChatHost::Claude(h) => {
                 h.submit_with_images(prompt, images, origin.is_synthetic())
                     .await
@@ -502,6 +522,18 @@ mod tests {
             serde_json::to_value(settings).unwrap(),
             serde_json::json!({"muse": {"model": "muse-wonder-1.0"}})
         );
+    }
+    #[test]
+    fn only_agy_advertises_file_attachments() {
+        for engine in EngineKind::ALL {
+            let support = engine.attachment_support();
+            assert_eq!(support.is_some(), engine == EngineKind::Agy, "{engine:?}");
+        }
+        // agy 1.6.4 の実測。24 MiB は断られる。
+        let agy = EngineKind::Agy.attachment_support().unwrap();
+        assert_eq!(agy.max_bytes, 20 * 1024 * 1024);
+        assert_eq!(agy.max_total_bytes, 30 * 1024 * 1024);
+        assert!(!agy.media_types.iter().any(|m| m.starts_with("image/")));
     }
     #[test]
     fn image_input_capability_table() {

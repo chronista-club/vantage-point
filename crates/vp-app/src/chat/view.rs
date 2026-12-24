@@ -22,11 +22,12 @@ use creo_ui_gpui::{
 };
 use gpui::{
     AnyElement, App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity,
-    EntityInputHandler, Focusable, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Window, div, img,
+    EntityInputHandler, ExternalPaths, Focusable, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
 };
 
+use super::attachments::{AttachCaps, chip_icon, join_errors, pending_label, sent_label};
 use super::guided_button::{GuidedButton, GuidedVariant};
 use super::interaction_cards::{
     ChoiceDisplay, ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col,
@@ -40,9 +41,9 @@ use super::model::{
     QuestionSpec, SubmitIntent, build_codex_queue_add_payload, build_codex_queue_refresh_payload,
     build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
     build_codex_queue_update_payload, clamp_display_text, decide_composer_dispatch,
-    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line, media_type_for_path,
-    read_attached_image, read_attached_image_from_bytes, resolve_answer, resolve_composer_mode,
-    segment_timeline, summarize_activity_group_with_max, tool_one_liner_with_max,
+    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line,
+    read_attached_image_from_bytes, resolve_answer, resolve_composer_mode, segment_timeline,
+    summarize_activity_group_with_max, tool_one_liner_with_max,
 };
 use super::slash::{
     MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
@@ -238,18 +239,19 @@ fn is_external_paths_mirror_text(text: &str, external_paths: &[PathBuf]) -> bool
 
 /// Extract image attachments (and any non-mirror explicit text) from a GPUI [`ClipboardItem`].
 ///
-/// When the clipboard has no image entries and no image-extension `ExternalPaths`, returns
+/// When the clipboard has no image entries and no path the session can attach
+/// ([`AttachCaps::claims_path`]), returns
 /// `should_stop_propagation: false` so `CreoTextarea`'s standard text paste runs untouched.
 #[must_use]
 pub(crate) fn extract_clipboard_paste(
     item: &ClipboardItem,
     start_id: u64,
     existing_count: usize,
-    image_capable: bool,
+    caps: &AttachCaps,
 ) -> ClipboardPasteExtraction {
     let mut raw_images = Vec::new();
     let mut all_external_paths: Vec<PathBuf> = Vec::new();
-    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut has_attachable_path = false;
     let mut explicit_text = String::new();
 
     for entry in item.entries() {
@@ -258,9 +260,7 @@ pub(crate) fn extract_clipboard_paste(
             ClipboardEntry::ExternalPaths(paths) => {
                 for p in paths.paths() {
                     all_external_paths.push(p.clone());
-                    if media_type_for_path(p).is_some() {
-                        image_paths.push(p.clone());
-                    }
+                    has_attachable_path |= caps.claims_path(p);
                 }
             }
             ClipboardEntry::String(s) => {
@@ -269,7 +269,7 @@ pub(crate) fn extract_clipboard_paste(
         }
     }
 
-    let has_image_content = !raw_images.is_empty() || !image_paths.is_empty();
+    let has_image_content = !raw_images.is_empty() || has_attachable_path;
     if !has_image_content {
         return ClipboardPasteExtraction {
             has_image_content: false,
@@ -280,7 +280,7 @@ pub(crate) fn extract_clipboard_paste(
         };
     }
 
-    if !image_capable {
+    if !caps.any() {
         return ClipboardPasteExtraction {
             has_image_content: true,
             images: Vec::new(),
@@ -301,9 +301,7 @@ pub(crate) fn extract_clipboard_paste(
             continue;
         }
         if remaining == 0 {
-            error.get_or_insert_with(|| {
-                format!("画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます")
-            });
+            error.get_or_insert_with(|| format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
             break;
         }
         match img.format {
@@ -336,14 +334,13 @@ pub(crate) fn extract_clipboard_paste(
         }
     }
 
-    for path in &image_paths {
+    // 1 つでも添付できるなら全部を読み、受け付けないファイルの理由を出す（黙って落とさない）。
+    for path in &all_external_paths {
         if remaining == 0 {
-            error.get_or_insert_with(|| {
-                format!("画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます")
-            });
+            error.get_or_insert_with(|| format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
             break;
         }
-        match read_attached_image(next_id, path) {
+        match caps.read(next_id, path) {
             Ok(att) => {
                 images.push(att);
                 next_id += 1;
@@ -843,21 +840,58 @@ impl ChatUiState {
             .unwrap_or_default()
     }
 
-    pub fn push_attached_image(
+    /// Composer に添付を足す唯一の口。件数と合計の上限に収まるものだけを足し、足せなかったものがあれば
+    /// その理由を返す（1 件が収まらなくても、後ろの収まるものは足す）。
+    pub fn add_attachments(
         &mut self,
         lane: &str,
         session_key: u32,
+        caps: &AttachCaps,
+        attachments: impl IntoIterator<Item = AttachedImage>,
+    ) -> Option<String> {
+        let mut first_error = None;
+        let mut refused = 0;
+        for attached in attachments {
+            if let Err(err) = self.push_attached_image(lane, session_key, caps, attached) {
+                first_error.get_or_insert(err);
+                refused += 1;
+            }
+        }
+        first_error.map(|err| match refused {
+            1 => err,
+            n => format!("{err}（ほか {} 件も添付していません）", n - 1),
+        })
+    }
+
+    /// 失敗した発話を Composer へ戻してよいか。戻す側と今の Composer の両方に添付がある時は、上限で入りきらない
+    /// 分の行き場が無くなるので断り、案内を出す（失敗した発話は残るので、添付を外してから戻せる）。
+    fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
+        let ok = restoring == 0 || self.attached_images_for(lane, session_key).is_empty();
+        if !ok {
+            self.set_attachment_error(
+                lane,
+                session_key,
+                Some("入力欄の添付を外すと、送れなかった発話を戻せます".to_string()),
+            );
+        }
+        ok
+    }
+
+    fn push_attached_image(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        caps: &AttachCaps,
         mut img: AttachedImage,
     ) -> Result<(), String> {
+        caps.check_total(self.attached_images_for(lane, session_key), &img)?;
         let key = (lane.to_string(), session_key);
         let current_len = self
             .attached_images_by_session
             .get(&key)
             .map_or(0, Vec::len);
         if current_len >= MAX_ATTACHED_IMAGES {
-            return Err(format!(
-                "画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます"
-            ));
+            return Err(format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
         }
         let id = self.next_image_id;
         self.next_image_id += 1;
@@ -1036,7 +1070,7 @@ pub(crate) fn render_chat_view(
         .unwrap_or_default();
 
     let is_attached = shell.ui.sessions.conversation_sessions.contains_key(lane);
-    let image_capable = session_entry.is_none_or(|s| s.image_capable);
+    let attach_caps = AttachCaps::of(session_entry);
 
     let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
     let chat_scroll = shell.chat_scroll_for(lane, session_key);
@@ -1148,7 +1182,7 @@ pub(crate) fn render_chat_view(
         session_key,
         session_entry,
         &chat,
-        image_capable,
+        &attach_caps,
         window,
         cx,
     );
@@ -2596,9 +2630,12 @@ fn render_single_item(
                 ));
             if *image_count > 0 {
                 header = header.child(
-                    CreoPill::new(SharedString::from(format!("画像 {image_count} 枚")))
-                        .variant(CreoPillVariant::Info)
-                        .size(CreoPillSize::S),
+                    CreoPill::new(SharedString::from(sent_label(
+                        *image_count,
+                        thumbnails.len(),
+                    )))
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
                 );
             }
             if submission_id.is_some() {
@@ -4637,7 +4674,7 @@ fn render_pending_followup_dock(
         if !item.images.is_empty() {
             summary = summary.child(
                 fixed_slot(div()).child(
-                    CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
+                    CreoPill::new(SharedString::from(pending_label(&item.images)))
                         .variant(CreoPillVariant::Info)
                         .size(CreoPillSize::S),
                 ),
@@ -4887,10 +4924,12 @@ fn render_composer(
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
     chat: &ChatState,
-    image_capable: bool,
+    caps: &AttachCaps,
     window: &Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    use gpui::prelude::FluentBuilder as _;
+
     let theme = cx.creo_theme_for_window(window);
     let is_composing = chat_input.read(cx).is_composing();
     let prompt_empty = chat_input.read(cx).text().trim().is_empty();
@@ -4948,7 +4987,7 @@ fn render_composer(
                 render_thumbnail_tile(thumb, COMPOSER_THUMB_SIZE_PX, tokens::RADIUS_XS, &theme)
                     .into_any_element()
             } else {
-                CreoIcon::new(CreoIconName::File)
+                CreoIcon::new(chip_icon(&att.media_type))
                     .size(CreoIconSize::Xs)
                     .rgb(theme.brand_primary)
                     .into_any_element()
@@ -5017,21 +5056,22 @@ fn render_composer(
     // 入力を続ける操作なので、処理の後に入力欄へフォーカスを戻す（戻さないと、続けて押した
     // Enter / Space がボタンをキーボードで押し直し、録音停止やファイル選択の再表示が起きる）。
 
-    let attach_disabled = !image_capable || is_transcribing;
+    let (attach_label, attach_aria) = caps.button_label();
+    let attach_disabled = !caps.any() || is_transcribing;
     let lane_pick = lane.to_string();
     let attach_btn = GuidedButton::new(
         "chat-attach-image",
-        "画像を添付",
+        attach_aria,
         GuidedVariant::Secondary,
         &theme,
     )
     .icon(CreoIconName::Plus)
-    .label("画像")
+    .label(attach_label)
     .disabled(attach_disabled)
     .on_click({
         let input = chat_input.clone();
         cx.listener(move |shell, _ev, window, cx| {
-            shell.pick_chat_images(lane_pick.clone(), session_key, cx);
+            shell.pick_chat_attachments(lane_pick.clone(), session_key, cx);
             refocus_composer_input(&input, window, cx);
         })
     });
@@ -5239,13 +5279,7 @@ fn render_composer(
                 if input_paste_action.read(cx).is_composing() {
                     return;
                 }
-                if shell.handle_composer_paste(
-                    &lane_paste_action,
-                    session_key,
-                    image_capable,
-                    window,
-                    cx,
-                ) {
+                if shell.handle_composer_paste(&lane_paste_action, session_key, window, cx) {
                     cx.stop_propagation();
                 }
             },
@@ -5289,13 +5323,7 @@ fn render_composer(
                 return;
             }
             if is_paste_keystroke(&ev.keystroke, cfg!(target_os = "macos")) {
-                if shell.handle_composer_paste(
-                    &lane_paste_key,
-                    session_key,
-                    image_capable,
-                    window,
-                    cx,
-                ) {
+                if shell.handle_composer_paste(&lane_paste_key, session_key, window, cx) {
                     cx.stop_propagation();
                 }
                 return;
@@ -5342,6 +5370,16 @@ fn render_composer(
         .bg(to_rgba(theme.surface_bg_base))
         .border_1()
         .border_color(deck_border)
+        .when(caps.any() && !is_transcribing, |deck| {
+            let lane = lane.to_string();
+            let highlight = to_rgba(theme.focus_ring_color);
+            deck.drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(highlight))
+                .on_drop(
+                    cx.listener(move |shell, paths: &ExternalPaths, _window, cx| {
+                        shell.drop_chat_attachments(lane.clone(), session_key, paths, cx);
+                    }),
+                )
+        })
         .child(input_wrapper)
         .child(
             div()
@@ -5427,7 +5465,12 @@ impl VpShell {
         Some((lane, session))
     }
 
-    pub(crate) fn session_agent(&self, lane: &str, session: u32) -> String {
+    /// session が受け付ける添付（表示側の `AttachCaps::of(session_entry)` と同じ元から引く）。
+    fn session_attach_caps(&self, lane: &str, session: u32) -> AttachCaps {
+        AttachCaps::of(self.session_entry(lane, session))
+    }
+
+    fn session_entry(&self, lane: &str, session: u32) -> Option<&LaneSessionEntryWire> {
         self.ui
             .sidebar_state
             .lanes_by_repo
@@ -5436,6 +5479,10 @@ impl VpShell {
             .find(|l| l.address.key() == lane)
             .and_then(|l| l.sessions.as_ref())
             .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
+    }
+
+    pub(crate) fn session_agent(&self, lane: &str, session: u32) -> String {
+        self.session_entry(lane, session)
             .map(|s| s.agent.clone())
             .unwrap_or_default()
     }
@@ -5666,30 +5713,23 @@ impl VpShell {
         &mut self,
         lane: &str,
         session: u32,
-        image_capable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        let caps = self.session_attach_caps(lane, session);
         let existing_count = self.chat_ui.attached_images_for(lane, session).len();
-        let extraction = extract_clipboard_paste(
-            &item,
-            self.chat_ui.next_image_id,
-            existing_count,
-            image_capable,
-        );
+        let extraction =
+            extract_clipboard_paste(&item, self.chat_ui.next_image_id, existing_count, &caps);
         if !extraction.should_stop_propagation {
             return false;
         }
-        let mut final_error = extraction.error;
-        for img in extraction.images {
-            if let Err(err) = self.chat_ui.push_attached_image(lane, session, img) {
-                final_error.get_or_insert(err);
-                break;
-            }
-        }
+        let refused = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, extraction.images);
+        let final_error = join_errors(extraction.error, refused);
         self.chat_ui
             .set_attachment_error(lane, session, final_error);
         if let Some(text) = extraction.text_to_insert {
@@ -5720,7 +5760,7 @@ impl VpShell {
                 self.chat_ui.set_attachment_error(
                     &lane,
                     session,
-                    Some("画像とあわせてメッセージを入力してください".to_string()),
+                    Some("添付とあわせてメッセージを入力してください".to_string()),
                 );
                 cx.notify();
             }
@@ -6019,21 +6059,48 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn pick_chat_images(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
+    pub(crate) fn pick_chat_attachments(
+        &mut self,
+        lane: String,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let caps = self.session_attach_caps(&lane, session);
+        let picker = caps.clone();
+        self.load_attachments(lane, session, caps, cx, move || {
+            rfd::FileDialog::new()
+                .set_title(picker.picker_title())
+                .add_filter("Attachments", &picker.picker_extensions())
+                .pick_files()
+                .unwrap_or_default()
+        });
+    }
+
+    /// Composer に落としたファイルを添付する。
+    fn drop_chat_attachments(
+        &mut self,
+        lane: String,
+        session: u32,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        let caps = self.session_attach_caps(&lane, session);
+        let paths = paths.paths().to_vec();
+        self.load_attachments(lane, session, caps, cx, move || paths);
+    }
+
+    /// `paths` を blocking スレッドで求めて読み、Composer に足す。
+    fn load_attachments(
+        &self,
+        lane: String,
+        session: u32,
+        caps: AttachCaps,
+        cx: &Context<Self>,
+        paths: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+    ) {
         let (tx, rx) = async_channel::bounded::<Vec<Result<AttachedImage, String>>>(1);
         self.runtime.rt_handle.spawn_blocking(move || {
-            let picked = rfd::FileDialog::new()
-                .set_title("添付する画像を選択（PNG / JPEG / WebP / GIF、各 5MB まで）")
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                .pick_files();
-            let Some(paths) = picked else {
-                let _ = tx.send_blocking(Vec::new());
-                return;
-            };
-            let mut results = Vec::with_capacity(paths.len());
-            for path in paths {
-                results.push(super::model::read_attached_image(0, &path));
-            }
+            let results = caps.read_all(&paths(), MAX_ATTACHED_IMAGES);
             let _ = tx.send_blocking(results);
         });
         cx.spawn(async move |this, cx| {
@@ -6056,20 +6123,14 @@ impl VpShell {
         if results.is_empty() {
             return;
         }
-        let mut last_error: Option<String> = None;
-        for res in results {
-            match res {
-                Ok(img) => {
-                    if let Err(err) = self.chat_ui.push_attached_image(lane, session, img) {
-                        last_error = Some(err);
-                        break;
-                    }
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
+        let caps = self.session_attach_caps(lane, session);
+        let mut read_error = None;
+        let readable: Vec<_> = results
+            .into_iter()
+            .filter_map(|result| result.map_err(|err| read_error = Some(err)).ok())
+            .collect();
+        let refused = self.chat_ui.add_attachments(lane, session, &caps, readable);
+        let last_error = join_errors(read_error, refused);
         self.chat_ui.set_attachment_error(lane, session, last_error);
         cx.notify();
     }
@@ -6537,6 +6598,17 @@ impl VpShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let restoring = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|m| m.get(&session))
+            .and_then(|st| st.submission.as_ref().map(|s| s.images.len()))
+            .unwrap_or(0);
+        if !self.chat_ui.may_restore(lane, session, restoring) {
+            cx.notify();
+            return;
+        }
         let Some(failed) = self
             .ui
             .chat_models
@@ -6550,14 +6622,14 @@ impl VpShell {
             .update(cx, |textarea, cx| {
                 textarea.set_text(failed.text, window, cx);
             });
-        for img in failed.images {
-            let preview_id = self.chat_ui.next_image_id;
-            let _ = self.chat_ui.push_attached_image(
-                lane,
-                session,
-                AttachedImage::from_wire_image(preview_id, format!("image-{preview_id}"), img),
-            );
-        }
+        let caps = self.session_attach_caps(lane, session);
+        let images = failed
+            .images
+            .into_iter()
+            .zip(self.chat_ui.next_image_id..)
+            .map(|(img, id)| AttachedImage::from_wire_image(id, format!("image-{id}"), img));
+        let error = self.chat_ui.add_attachments(lane, session, &caps, images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         cx.notify();
     }
 
@@ -6587,10 +6659,11 @@ impl VpShell {
         input.update(cx, |textarea, cx| {
             textarea.set_text(item.text, window, cx);
         });
-        for img in item.images {
-            let _ = self.chat_ui.push_attached_image(lane, session, img);
-        }
-        self.chat_ui.set_attachment_error(lane, session, None);
+        let caps = self.session_attach_caps(lane, session);
+        let error = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, item.images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -6681,6 +6754,17 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let restoring = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|m| m.get(&session))
+            .and_then(|st| st.failed_codex_input.as_ref().map(|s| s.images.len()))
+            .unwrap_or(0);
+        if !self.chat_ui.may_restore(lane, session, restoring) {
+            cx.notify();
+            return;
+        }
         let Some(failed) = self
             .ui
             .chat_models
@@ -6694,10 +6778,11 @@ impl VpShell {
         input.update(cx, |textarea, cx| {
             textarea.set_text(failed.text, window, cx);
         });
-        for img in failed.images {
-            let _ = self.chat_ui.push_attached_image(lane, session, img);
-        }
-        self.chat_ui.set_attachment_error(lane, session, None);
+        let caps = self.session_attach_caps(lane, session);
+        let error = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, failed.images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -7118,6 +7203,77 @@ mod tests {
         assert!(st.scroll_states_are_empty_for_test());
     }
 
+    /// 貼り付け・選択・ドロップ・復元のどの経路も、同じ上限を通る。
+    #[test]
+    fn add_attachments_enforces_total_and_count_and_reports_what_was_left_out() {
+        const MIB: usize = 1024 * 1024;
+        let caps = AttachCaps {
+            images: true,
+            files: Some(crate::daemon_wire::AttachmentSupportWire {
+                media_types: vec!["application/pdf".into()],
+                max_bytes: 20 * MIB as u64,
+                max_total_bytes: 30 * MIB as u64,
+            }),
+        };
+        let pdf = |name: &str, mib: usize| {
+            super::super::attachments::file_attachment(
+                0,
+                &PathBuf::from("/").join(name),
+                "application/pdf".into(),
+                mib * MIB,
+            )
+        };
+        let mut st = ChatUiState::default();
+        assert!(
+            st.add_attachments("a", 1, &caps, [pdf("a.pdf", 18)])
+                .is_none()
+        );
+        // 収まらない b を飛ばして、後ろの c は付く。
+        let error = st
+            .add_attachments("a", 1, &caps, [pdf("b.pdf", 15), pdf("c.pdf", 1)])
+            .unwrap();
+        assert!(
+            error.contains("b.pdf") && !error.contains("ほか"),
+            "{error}"
+        );
+        let names: Vec<_> = st
+            .attached_images_for("a", 1)
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(names, ["a.pdf", "c.pdf"]);
+
+        let many = (0..MAX_ATTACHED_IMAGES).map(|_| pdf("s.pdf", 0));
+        let error = st.add_attachments("a", 1, &caps, many).unwrap();
+        assert!(error.contains("ほか 1 件"), "{error}");
+        assert_eq!(st.attached_images_for("a", 1).len(), MAX_ATTACHED_IMAGES);
+    }
+
+    /// 送れなかった発話は、添付の残る Composer へは戻さない（入りきらない添付を失わない）。
+    #[test]
+    fn restore_waits_until_the_composer_has_no_attachments() {
+        let mut st = ChatUiState::default();
+        let image = AttachedImage::new(
+            0,
+            "a.png".into(),
+            "image/png".into(),
+            "AAAA".into(),
+            3,
+            None,
+        );
+        assert!(st.may_restore("a", 1, 2));
+        st.add_attachments("a", 1, &AttachCaps::images_only(), [image]);
+        assert!(!st.may_restore("a", 1, 2));
+        assert!(st.attachment_error_for("a", 1).is_some());
+        assert!(
+            st.may_restore("a", 1, 0),
+            "本文だけの発話は今までどおり戻せる"
+        );
+        let id = st.attached_images_for("a", 1)[0].id;
+        st.remove_attached_image_for("a", 1, id);
+        assert!(st.may_restore("a", 1, 2));
+    }
+
     #[test]
     fn chat_ui_state_isolates_attachments_and_errors_per_lane_and_session() {
         let mut st = ChatUiState::default();
@@ -7125,8 +7281,10 @@ mod tests {
             AttachedImage::new(0, name.into(), "image/png".into(), "AAAA".into(), 3, None)
         };
 
-        st.push_attached_image("lane-a", 1, make_img("a.png"))
-            .unwrap();
+        assert!(
+            st.add_attachments("lane-a", 1, &AttachCaps::images_only(), [make_img("a.png")])
+                .is_none()
+        );
         st.set_attachment_error("lane-a", 1, Some("err-a".into()));
 
         assert_eq!(st.attached_images_for("lane-a", 1).len(), 1);
@@ -7136,8 +7294,10 @@ mod tests {
         assert!(st.attached_images_for("lane-a", 2).is_empty());
 
         // Pushing another image allocates a strictly distinct ID even if input id was 0.
-        st.push_attached_image("lane-b", 1, make_img("b.png"))
-            .unwrap();
+        assert!(
+            st.add_attachments("lane-b", 1, &AttachCaps::images_only(), [make_img("b.png")])
+                .is_none()
+        );
         assert_ne!(
             st.attached_images_for("lane-a", 1)[0].id,
             st.attached_images_for("lane-b", 1)[0].id
@@ -7920,7 +8080,7 @@ mod tests {
                 bytes: vec![1, 2, 3, 4],
                 id: 100,
             });
-            let out = extract_clipboard_paste(&item, 1, 0, true);
+            let out = extract_clipboard_paste(&item, 1, 0, &AttachCaps::images_only());
             assert!(out.has_image_content);
             assert!(out.should_stop_propagation);
             assert!(out.error.is_none());
@@ -7940,7 +8100,7 @@ mod tests {
             bytes: vec![1, 2, 3],
             id: 200,
         });
-        let tiff_out = extract_clipboard_paste(&tiff_item, 1, 0, true);
+        let tiff_out = extract_clipboard_paste(&tiff_item, 1, 0, &AttachCaps::images_only());
         assert!(tiff_out.has_image_content);
         assert!(tiff_out.should_stop_propagation);
         assert!(tiff_out.images.is_empty());
@@ -7957,7 +8117,7 @@ mod tests {
             bytes: vec![0u8; super::super::model::MAX_IMAGE_BYTES + 1],
             id: 300,
         });
-        let big_out = extract_clipboard_paste(&big_item, 1, 0, true);
+        let big_out = extract_clipboard_paste(&big_item, 1, 0, &AttachCaps::images_only());
         assert!(big_out.should_stop_propagation);
         assert!(big_out.images.is_empty());
         assert!(big_out.error.as_deref().is_some_and(|e| e.contains("5 MB")));
@@ -7968,7 +8128,7 @@ mod tests {
             bytes: vec![0x89, b'P', b'N', b'G'],
             id: 400,
         });
-        let no_cap = extract_clipboard_paste(&png_item, 1, 0, false);
+        let no_cap = extract_clipboard_paste(&png_item, 1, 0, &AttachCaps::default());
         assert!(no_cap.has_image_content);
         assert!(no_cap.should_stop_propagation);
         assert!(no_cap.images.is_empty());
@@ -7978,7 +8138,12 @@ mod tests {
         );
 
         // Exceeding MAX_ATTACHED_IMAGES rejects cleanly.
-        let full_out = extract_clipboard_paste(&png_item, 1, MAX_ATTACHED_IMAGES, true);
+        let full_out = extract_clipboard_paste(
+            &png_item,
+            1,
+            MAX_ATTACHED_IMAGES,
+            &AttachCaps::images_only(),
+        );
         assert!(full_out.should_stop_propagation);
         assert!(full_out.images.is_empty());
         assert!(
@@ -8004,7 +8169,7 @@ mod tests {
                 ClipboardEntry::String(gpui::ClipboardString::new("screenshot.png".to_string())),
             ],
         };
-        let out = extract_clipboard_paste(&finder_item, 10, 0, true);
+        let out = extract_clipboard_paste(&finder_item, 10, 0, &AttachCaps::images_only());
         assert!(out.has_image_content);
         assert!(out.should_stop_propagation);
         assert!(out.error.is_none());
@@ -8025,7 +8190,8 @@ mod tests {
                 ClipboardEntry::String(gpui::ClipboardString::new(png_path.display().to_string())),
             ],
         };
-        let out_full = extract_clipboard_paste(&full_path_mirror, 10, 0, true);
+        let out_full =
+            extract_clipboard_paste(&full_path_mirror, 10, 0, &AttachCaps::images_only());
         assert!(out_full.should_stop_propagation);
         assert!(out_full.text_to_insert.is_none());
 
@@ -8042,18 +8208,37 @@ mod tests {
                 )),
             ],
         };
-        let mixed = extract_clipboard_paste(&mixed_item, 20, 0, true);
+        let mixed = extract_clipboard_paste(&mixed_item, 20, 0, &AttachCaps::images_only());
         assert!(mixed.should_stop_propagation);
         assert_eq!(mixed.images.len(), 1);
         assert_eq!(mixed.text_to_insert.as_deref(), Some("この画面を確認して"));
 
         // Plain text clipboard passes straight through untouched.
         let plain = ClipboardItem::new_string("hello world".to_string());
-        let plain_out = extract_clipboard_paste(&plain, 1, 0, true);
+        let plain_out = extract_clipboard_paste(&plain, 1, 0, &AttachCaps::images_only());
         assert!(!plain_out.has_image_content);
         assert!(!plain_out.should_stop_propagation);
         assert!(plain_out.images.is_empty());
         assert!(plain_out.text_to_insert.is_none());
+
+        // 添付できるものと一緒に貼った、受け付けないファイルは、黙って落とさずに知らせる。
+        let zip_path = dir.path().join("b.zip");
+        std::fs::write(&zip_path, b"PK").unwrap();
+        let partly = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [zip_path, png_path.clone()].into_iter().collect(),
+            ))],
+        };
+        let partly_out = extract_clipboard_paste(&partly, 1, 0, &AttachCaps::images_only());
+        assert_eq!(partly_out.images.len(), 1);
+        assert!(
+            partly_out
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("b.zip")),
+            "{:?}",
+            partly_out.error
+        );
 
         // Non-image ExternalPaths also passes through untouched.
         let txt_path = dir.path().join("readme.txt");
@@ -8063,7 +8248,7 @@ mod tests {
                 [txt_path].into_iter().collect(),
             ))],
         };
-        let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, true);
+        let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, &AttachCaps::images_only());
         assert!(!non_img_out.has_image_content);
         assert!(!non_img_out.should_stop_propagation);
     }
@@ -8235,7 +8420,7 @@ mod tests {
             bytes: png_bytes,
             id: 901,
         });
-        let extracted = extract_clipboard_paste(&item, 1, 0, true);
+        let extracted = extract_clipboard_paste(&item, 1, 0, &AttachCaps::images_only());
         assert_eq!(extracted.images.len(), 1);
         let thumb = extracted.images[0]
             .thumbnail()

@@ -5,7 +5,7 @@
 //! timeline, interactive request queue, subagent dock, step plan, and engine config view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -63,10 +63,15 @@ pub const AGENT_TOOL_NAMES: &[&str] = &["Agent", "Task", "invoke_subagent", "Run
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireImage {
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    /// 画像以外のファイル。中身（`data`）は空で、送信の時に daemon が読む。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
-/// Composer image attachment awaiting submission.
+/// Composer attachment awaiting submission. Images carry their bytes; other files carry `path`
+/// (see [`super::attachments`]).
 #[derive(Debug, Clone)]
 pub struct AttachedImage {
     pub id: u64,
@@ -75,6 +80,7 @@ pub struct AttachedImage {
     pub data_base64: String,
     pub bytes: usize,
     pub thumb_png: Option<Arc<[u8]>>,
+    pub path: Option<PathBuf>,
     thumb_image: Option<Arc<gpui::Image>>,
 }
 
@@ -85,6 +91,7 @@ impl PartialEq for AttachedImage {
             && self.media_type == other.media_type
             && self.data_base64 == other.data_base64
             && self.bytes == other.bytes
+            && self.path == other.path
     }
 }
 
@@ -108,12 +115,17 @@ impl AttachedImage {
             data_base64,
             bytes,
             thumb_png,
+            path: None,
             thumb_image,
         }
     }
 
     #[must_use]
     pub fn from_wire_image(id: u64, filename: String, wire: WireImage) -> Self {
+        if let Some(path) = wire.path {
+            let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len() as usize);
+            return super::attachments::file_attachment(id, &path, wire.media_type, bytes);
+        }
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(&wire.data)
             .ok();
@@ -134,15 +146,13 @@ impl AttachedImage {
         WireImage {
             media_type: self.media_type.clone(),
             data: self.data_base64.clone(),
+            path: self.path.clone(),
         }
     }
 
     #[must_use]
     pub fn to_wire_json(&self) -> Value {
-        serde_json::json!({
-            "media_type": self.media_type,
-            "data": self.data_base64,
-        })
+        serde_json::to_value(self.to_wire()).unwrap_or_default()
     }
 }
 

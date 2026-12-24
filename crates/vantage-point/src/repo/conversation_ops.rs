@@ -42,7 +42,7 @@ pub(crate) async fn handle_conversation_codex_input(
             lane,
             Some(session),
             &effective_text,
-            &images,
+            crate::conversation::SubmitMedia::images(&images),
             crate::conversation::SubmitOrigin::Human {
                 client_id: action["client_id"].as_str(),
             },
@@ -91,13 +91,17 @@ pub(crate) async fn handle_conversation_submit(
         }
         None => prompt.to_string(),
     };
+    let files = load_files(state, lane, session, &images, payload.get("files")).await?;
     ensure_and_submit_chat(
         state,
         "conversation_submit",
         lane,
         session,
         &effective_prompt,
-        &images,
+        crate::conversation::SubmitMedia {
+            images: &images,
+            files: &files,
+        },
         crate::conversation::SubmitOrigin::Human { client_id },
     )
     .await?;
@@ -300,7 +304,7 @@ pub(crate) async fn handle_conversation_nudge(
         lane,
         session,
         text,
-        &[],
+        crate::conversation::SubmitMedia::default(),
         crate::conversation::SubmitOrigin::Synthetic,
     )
     .await?;
@@ -976,13 +980,70 @@ fn parse_image_inputs(raw: Option<&serde_json::Value>) -> Vec<crate::conversatio
         .collect()
 }
 
+/// payload の `files`（`[{path, media_type}]`）を、session の engine の決まりで確かめて読む。
+async fn load_files(
+    state: &RepoState,
+    lane: &str,
+    session: Option<crate::lane::session_registry::SessionKey>,
+    images: &[crate::conversation::ImageInput],
+    raw: Option<&serde_json::Value>,
+) -> Result<Vec<crate::conversation::LoadedFile>, String> {
+    let files: Vec<crate::conversation::FileInput> = match raw {
+        None | Some(serde_json::Value::Null) => return Ok(Vec::new()),
+        Some(raw) => serde_json::from_value(raw.clone())
+            .map_err(|e| format!("conversation_submit: files が不正です: {e}"))?,
+    };
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let addr = crate::repo::lane::parse_address(lane)
+        .ok_or_else(|| format!("conversation_submit: lane パース失敗: {lane}"))?;
+    let agent = state
+        .lane_pool
+        .read()
+        .await
+        .resolve_chat_session(&addr, session)
+        .map_err(|e| format!("conversation_submit: {e}"))?
+        .agent;
+    let support = crate::conversation::EngineKind::from_agent(&agent)
+        .and_then(crate::conversation::EngineKind::attachment_support)
+        .ok_or_else(|| format!("{agent} はファイルの添付に対応していません"))?;
+    let images = images.to_vec();
+    tokio::task::spawn_blocking(move || support.load(&images, &files))
+        .await
+        .map_err(|e| format!("conversation_submit: 添付の読み込みに失敗: {e}"))?
+}
+
+/// 動いている engine がファイルつきの発話の添付を受け付けるかを、送る前に確かめる（画像だけの発話は見ない）。
+///
+/// 送ってからの失敗は engine の作り直しにつながり（[`ensure_and_submit_chat`]）、走っている turn を
+/// 巻き込む。起動の途中なら確定を待つので、pool の lock は持たない。
+async fn check_media(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    session: Option<crate::lane::session_registry::SessionKey>,
+    media: crate::conversation::SubmitMedia<'_>,
+) -> Result<(), String> {
+    if media.files.is_empty() {
+        return Ok(());
+    }
+    let handle = {
+        let pool = state.lane_pool.read().await;
+        let resolved = pool
+            .resolve_chat_session(addr, session)
+            .map_err(|e| e.to_string())?;
+        pool.intent_config_handle(crate::conversation::EngineKind::Agy, addr, resolved.key)?
+    };
+    handle.check_media(media).await
+}
+
 pub(crate) async fn ensure_and_submit_chat(
     state: &RepoState,
     ctx: &str,
     lane: &str,
     session: Option<crate::lane::session_registry::SessionKey>,
     prompt: &str,
-    images: &[crate::conversation::ImageInput],
+    media: crate::conversation::SubmitMedia<'_>,
     origin: crate::conversation::SubmitOrigin<'_>,
 ) -> Result<(), String> {
     let addr = crate::repo::lane::parse_address(lane)
@@ -995,12 +1056,13 @@ pub(crate) async fn ensure_and_submit_chat(
         .ensure_chat_engine_reported(&addr, session, &state.topic_router)
         .await
         .map_err(|e| format!("{ctx}: {e}"))?;
+    check_media(state, &addr, session, media).await?;
 
     let submit_result = state
         .lane_pool
         .read()
         .await
-        .submit_identified_chat(&addr, session, prompt, images, origin)
+        .submit_identified_chat(&addr, session, prompt, media, origin)
         .await;
     if let Err(e) = submit_result {
         if e.downcast_ref::<crate::conversation::codex_host::CodexSelectionRejected>()
@@ -1016,11 +1078,12 @@ pub(crate) async fn ensure_and_submit_chat(
                 .await
                 .map_err(|e| format!("{ctx}: engine 再起動失敗: {e}"))?;
         }
+        check_media(state, &addr, session, media).await?;
         state
             .lane_pool
             .read()
             .await
-            .submit_identified_chat(&addr, session, prompt, images, origin)
+            .submit_identified_chat(&addr, session, prompt, media, origin)
             .await
             .map_err(|e| format!("{ctx} 失敗（retry 後）: {e}"))?;
     }
@@ -2636,6 +2699,223 @@ mod tests {
             srx.try_recv().is_err(),
             "存在しない session には何も流さない"
         );
+    }
+
+    mod files {
+        use std::sync::Arc;
+
+        use crate::conversation::acp_host::testing::{FakeAgent, Script};
+        use crate::conversation::{
+            AcpAgentHost, AcpEngine, AcpHostConfig, ChatEngineSlot, ChatHost,
+        };
+        use crate::repo::lane::{LaneAddress, LaneInfo, LaneState};
+        use crate::repo::state::{RepoState, build_test_app_state};
+        use crate::repo::unison_server::dispatch_repo_method;
+
+        /// `agent` の chat の session を 1 つ持つ state。engine は居ない。
+        async fn chat_state(name: &str, agent: &str) -> (Arc<RepoState>, LaneAddress) {
+            let state = build_test_app_state().await;
+            let address = LaneAddress::sub("vp", name);
+            state.lane_pool.write().await.insert(LaneInfo {
+                id: Default::default(),
+                address: address.clone(),
+                state: LaneState::Running,
+                agent: agent.to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                pid: None,
+                cwd: std::env::temp_dir().to_string_lossy().to_string(),
+                sub_status: None,
+                branch: None,
+                cc_session_id: None,
+                sessions: None,
+                engine_session_id: None,
+                agent_name: None,
+                flow_state: None,
+            });
+            state
+                .lane_pool
+                .read()
+                .await
+                .set_session_mode(&address, 1, crate::lane::session_registry::SessionMode::Gui)
+                .unwrap();
+            (state, address)
+        }
+
+        /// agy の session を 1 つ持つ state。engine は偽の agent。
+        async fn agy_chat_state(
+            name: &str,
+            script: Script,
+        ) -> (Arc<RepoState>, LaneAddress, FakeAgent) {
+            let (state, address) = chat_state(name, "agy").await;
+            let (agent, connector) = FakeAgent::new(script);
+            let host = AcpAgentHost::spawn_with(
+                AcpHostConfig {
+                    engine: AcpEngine::Agy,
+                    cwd: "/tmp/vp-acp".into(),
+                    repo: "vp".into(),
+                    lane: name.into(),
+                    lane_label: name.into(),
+                    session_key: 1,
+                    session_id: None,
+                    config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
+                },
+                connector,
+            )
+            .expect("起動");
+            state.lane_pool.write().await.insert_chat_engine_for_test(
+                &address,
+                1,
+                ChatEngineSlot {
+                    host: ChatHost::Agy(host),
+                    pump: tokio::spawn(async {}),
+                    last_event_at: Default::default(),
+                    turn_active: Default::default(),
+                },
+            );
+            (state, address, agent)
+        }
+
+        #[tokio::test]
+        async fn conversation_submit_reads_files_and_sends_them_as_acp_blocks() {
+            let _state_dir = crate::test_env::state_dir_async().await;
+            let script = Script {
+                agy: true,
+                ..Script::default()
+            };
+            let (state, address, agent) = agy_chat_state("files", script).await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = |name: &str, media_type: &str| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, b"\0\0\0").unwrap();
+                serde_json::json!({"path": path, "media_type": media_type})
+            };
+            dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                serde_json::json!({
+                    "lane": address.to_string(), "session": 1, "prompt": "読んで",
+                    "images": [{"media_type": "image/png", "data": "BBBB"}],
+                    "files": [file("a.pdf", "application/pdf"), file("b.wav", "audio/wav")],
+                }),
+            )
+            .await
+            .expect("起動の途中でも、確定を待って送る");
+            agent.wait_for("session/prompt").await;
+            let log = agent.log.lock().unwrap();
+            let (_, params) = log.iter().find(|(m, _)| m == "session/prompt").unwrap();
+            let blocks = params["prompt"].as_array().unwrap();
+            let kinds: Vec<_> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+            assert_eq!(kinds, ["text", "image", "resource", "audio"]);
+            let resource = &blocks[2]["resource"];
+            assert_eq!(resource["mimeType"], "application/pdf");
+            assert_eq!(resource["blob"], "AAAA");
+            let uri = resource["uri"].as_str().unwrap();
+            assert!(
+                uri.starts_with("file:///") && uri.ends_with("/a.pdf"),
+                "{uri}"
+            );
+            assert_eq!(blocks[3]["data"], "AAAA");
+        }
+
+        /// agy 以外の engine へのファイルは、捨てて本文だけを送ることも、engine を起こすこともせずに断る。
+        #[tokio::test]
+        async fn conversation_submit_refuses_files_for_other_engines() {
+            let _state_dir = crate::test_env::state_dir_async().await;
+            let (state, address) = chat_state("codexfiles", "codex").await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.pdf");
+            std::fs::write(&path, b"x").unwrap();
+            let error = dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                serde_json::json!({
+                    "lane": address.to_string(), "session": 1, "prompt": "読んで",
+                    "files": [{"path": path, "media_type": "application/pdf"}],
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("codex はファイルの添付に対応していません"),
+                "{error}"
+            );
+            let pool = state.lane_pool.read().await;
+            assert!(pool.chat_engine_sessions(&address).is_empty());
+        }
+
+        /// ファイルと一緒の画像も、送る前に能力を見る（送ってから断られると engine の作り直しになる）。
+        #[tokio::test]
+        async fn conversation_submit_checks_images_sent_with_files() {
+            let _state_dir = crate::test_env::state_dir_async().await;
+            let script = Script {
+                agy: true,
+                no_image: true,
+                ..Script::default()
+            };
+            let (state, address, agent) = agy_chat_state("noimage", script).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.pdf");
+            std::fs::write(&path, b"x").unwrap();
+            let error = dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                serde_json::json!({
+                    "lane": address.to_string(), "session": 1, "prompt": "読んで",
+                    "images": [{"media_type": "image/png", "data": "BBBB"}],
+                    "files": [{"path": path, "media_type": "application/pdf"}],
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("image/png") && error.contains("CLI を更新"),
+                "{error}"
+            );
+            assert_eq!(agent.methods(), ["initialize", "session/new"]);
+        }
+
+        /// 送れない添付は、発話ごと断る。engine は作り直さない（走っている turn を巻き込まない）。
+        #[tokio::test]
+        async fn conversation_submit_refuses_bad_files_without_touching_the_engine() {
+            let _state_dir = crate::test_env::state_dir_async().await;
+            // promptCapabilities を名乗らない（古い）engine。
+            let (state, address, agent) = agy_chat_state("nofiles", Script::default()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.pdf");
+            std::fs::write(&path, b"x").unwrap();
+            for (files, expected) in [
+                (
+                    serde_json::json!([{"path": path, "media_type": "application/pdf"}]),
+                    "CLI を更新",
+                ),
+                (
+                    serde_json::json!([{"path": path, "media_type": "application/zip"}]),
+                    "application/zip",
+                ),
+                (
+                    serde_json::json!([{"path": dir.path().join("none.pdf"), "media_type": "application/pdf"}]),
+                    "none.pdf",
+                ),
+                (serde_json::json!([{"path": path}]), "files が不正"),
+            ] {
+                let error = dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                serde_json::json!({
+                    "lane": address.to_string(), "session": 1, "prompt": "読んで", "files": files,
+                }),
+            )
+            .await
+            .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            }
+            assert_eq!(
+                agent.methods(),
+                ["initialize", "session/new"],
+                "発話も作り直しも届かない"
+            );
+        }
     }
 
     #[tokio::test]

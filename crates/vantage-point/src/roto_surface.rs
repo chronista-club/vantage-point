@@ -97,6 +97,7 @@ mod tests {
                     conversation: None,
                     chat_capable: true,
                     image_capable: false,
+                    attachment_support: None,
                     model_choices: vec![],
                     effort_choices: vec![],
                     output_style_choices: vec![],

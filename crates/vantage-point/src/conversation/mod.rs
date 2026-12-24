@@ -1,6 +1,7 @@
 pub mod acp_config;
 pub mod acp_host;
 pub mod agy_settings;
+pub mod attachments;
 pub mod bokka_settings;
 pub mod claude_context;
 mod claude_queries;
@@ -32,6 +33,7 @@ pub mod vpcode_host;
 pub mod vpcode_transcript;
 
 pub use acp_host::{AcpAgentHost, AcpConfigHandle, AcpEngine, AcpHostConfig};
+pub use attachments::{AttachmentSupport, FileInput, LoadedFile, SubmitMedia};
 pub use claude_context::{ClaudeContext, ContextCategory};
 pub use claude_translate::ClaudeTranslator;
 pub use codex_host::{CodexAgentHost, CodexRpcHostConfig};

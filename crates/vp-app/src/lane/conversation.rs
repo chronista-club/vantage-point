@@ -184,11 +184,9 @@ async fn run_conversation_session(
                         let result = channel
                             .request::<serde_json::Value, serde_json::Value>(
                                 "conversation_submit",
-                                &serde_json::json!({
-                                    "lane": lane_key, "prompt": prompt, "session": session,
-                                    "images": images,
-                                    "client_user_message_id": client_user_message_id,
-                                }),
+                                &crate::chat::attachments::submit_payload(
+                                    lane_key, session, &prompt, &client_user_message_id, images,
+                                ),
                             )
                             .await;
                         let _ = reply.send(result);
