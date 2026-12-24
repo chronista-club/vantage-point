@@ -88,7 +88,9 @@ pub struct McpPaneState {
     reload: bool,
     /// 操作中の server。終わるまで次の操作を受けない。
     busy: Option<String>,
-    error: Option<String>,
+    /// 直近の操作の失敗。取り直しでは消さない。
+    action_error: Option<String>,
+    load_error: Option<String>,
 }
 
 impl McpPaneState {
@@ -105,11 +107,12 @@ impl McpPaneState {
             Ok(mut servers) => {
                 servers.sort_by(|a, b| (a.rank(), &a.name).cmp(&(b.rank(), &b.name)));
                 self.servers = Some(servers);
+                self.load_error = None;
             }
             Err(e) => {
                 // 取れなかった一覧を今の状態として見せない。
                 self.servers = None;
-                self.error = Some(e);
+                self.load_error = Some(e);
             }
         }
         std::mem::take(&mut self.reload)
@@ -121,19 +124,19 @@ impl McpPaneState {
             return false;
         }
         self.busy = Some(server.to_string());
-        self.error = None;
+        self.action_error = None;
         true
     }
 
     pub fn finish_action(&mut self, result: Result<(), String>) {
         let server = self.busy.take().unwrap_or_default();
         if let Err(e) = result {
-            self.error = Some(format!("{server}: {e}"));
+            self.action_error = Some(format!("{server}: {e}"));
         }
     }
 
     pub fn clear_error(&mut self) {
-        self.error = None;
+        self.action_error = None;
     }
 
     /// チップに出す要約（接続中 / 有効な server の数）。
@@ -197,7 +200,10 @@ pub(crate) fn render_mcp_panel(
         .flex_col()
         .gap(logical_px(4.0))
         .child(header);
-    if let Some(error) = &state.error {
+    for error in [&state.action_error, &state.load_error]
+        .into_iter()
+        .flatten()
+    {
         panel = panel.child(small(error.clone(), theme.semantic_error));
     }
     let servers = state.servers.as_deref().unwrap_or_default();
@@ -236,12 +242,14 @@ pub(crate) fn render_mcp_panel(
                     .truncate(),
             );
         let running = state.busy.as_deref() == Some(server.name.as_str());
-        for action in server.actions() {
-            let (label, action) = match action {
-                McpAction::Reconnect if running => ("処理中…", McpAction::Reconnect),
-                McpAction::Reconnect => ("再接続", McpAction::Reconnect),
-                McpAction::Enable => ("有効にする", McpAction::Enable),
-                McpAction::Disable => ("無効にする", McpAction::Disable),
+        if running {
+            row = row.child(small("処理中…".into(), theme.text_tertiary).flex_shrink_0());
+        }
+        for &action in server.actions() {
+            let label = match action {
+                McpAction::Reconnect => "再接続",
+                McpAction::Enable => "有効にする",
+                McpAction::Disable => "無効にする",
             };
             let lane = lane.to_string();
             let name = server.name.clone();
@@ -315,9 +323,9 @@ mod tests {
         st.finish_action(Err("ENOENT".into()));
         st.begin_load();
         st.finish_load(Ok(vec![server("db", "failed")]));
-        assert_eq!(st.error.as_deref(), Some("db: ENOENT"));
+        assert_eq!(st.action_error.as_deref(), Some("db: ENOENT"));
         assert!(st.begin_action("db"));
-        assert_eq!(st.error, None);
+        assert_eq!(st.action_error, None);
     }
 
     #[test]
@@ -326,7 +334,9 @@ mod tests {
         st.finish_load(Ok(vec![server("db", "connected")]));
         st.finish_load(Err("眠っています".into()));
         assert_eq!(st.summary(), "—");
-        assert_eq!(st.error.as_deref(), Some("眠っています"));
+        assert_eq!(st.load_error.as_deref(), Some("眠っています"));
+        st.finish_load(Ok(Vec::new()));
+        assert_eq!(st.load_error, None);
     }
 
     #[test]

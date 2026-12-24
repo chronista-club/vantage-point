@@ -13,7 +13,7 @@ pub const MAX_VISIBLE_AT_ITEMS: usize = 12;
 /// caret の位置で入力中の `@` の語。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtToken {
-    /// 確定時に置き換える範囲（byte）。caret の後ろに続く語の残りも含む。
+    /// 確定時に置き換える範囲（byte）。caret の後ろに続く path の残りも含む。
     pub range: Range<usize>,
     pub query: String,
 }
@@ -35,12 +35,13 @@ fn closing_quote_end(text: &str, open: usize, caret: usize) -> Option<usize> {
 }
 
 /// caret 直前の `@` の語を取り出す。`@` は文頭か空白の直後だけ（メールアドレスでは開かない）。
-/// 空白を含む path は CLI と同じく `@"…"` と書く。閉じ引用符があればそこまで、無ければ空白までを置き換える。
+/// 空白を含む path は CLI と同じく `@"…"` と書く。閉じ引用符があればそこまで、無ければ path の
+/// 続きと言える ASCII の連なりまでを置き換える（分かち書きしない日本語の本文を消さない）。
 #[must_use]
 pub fn at_token(text: &str, caret: usize) -> Option<AtToken> {
     let before = text.get(..caret)?;
     let word_end = text[caret..]
-        .find(char::is_whitespace)
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "/._-+".contains(c)))
         .map_or(text.len(), |i| caret + i);
     let starts_word = |at: usize| {
         text[..at]
@@ -96,12 +97,15 @@ pub fn completion_text(text: &str, token: &AtToken, path: &str) -> (String, bool
 /// 問い合わせは同時に 1 つだけ。待つ間に進んだ打鍵は、応答の後に最後の語だけを問い合わせる。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AtMentionState {
-    /// 直近に見た入力欄の文字列。caret だけの移動と編集を見分ける。
+    /// 入力欄の今の文字列と、直前の変更の前の文字列。
     text: String,
+    before: String,
+    /// 前の `sync` の後に文字列が変わったか。
+    changed: bool,
     token: Option<AtToken>,
     hits: Vec<String>,
     selected: usize,
-    /// この `@` で文字を打ったか。書き終えた語へ caret を移しただけでは開かない。
+    /// この `@` を打ったか。書き終えた語へ caret を移した時や、文ごと差し込まれた時は開かない。
     edited: bool,
     /// Esc か確定で終えた。この `@` を離れるまで開かない。
     dismissed: bool,
@@ -112,23 +116,43 @@ pub struct AtMentionState {
 }
 
 impl AtMentionState {
+    /// 入力欄が変わるたびに呼ぶ。
+    pub fn observe_text(&mut self, text: &str) {
+        if self.text != text {
+            self.before = std::mem::replace(&mut self.text, text.to_string());
+            self.changed = true;
+        }
+    }
+
+    /// 直前の変更が、この語の中だけで起きたか。
+    fn typed_in(&self, token: &AtToken) -> bool {
+        let (Some(head), Some(tail)) = (
+            self.text.get(..token.range.start),
+            self.text.get(token.range.end..),
+        ) else {
+            return false;
+        };
+        self.before.len() >= head.len() + tail.len()
+            && self.before.starts_with(head)
+            && self.before.ends_with(tail)
+    }
+
     /// 今の語を反映し、engine に問い合わせるべき語があれば返す（返したら問い合わせ中になる）。
-    pub fn sync(&mut self, text: &str, token: Option<AtToken>) -> Option<String> {
-        let edited = self.text != text;
+    pub fn sync(&mut self, token: Option<AtToken>) -> Option<String> {
+        let typed = std::mem::take(&mut self.changed)
+            && token.as_ref().is_some_and(|token| self.typed_in(token));
         let start = |t: &Option<AtToken>| t.as_ref().map(|t| t.range.start);
         if start(&token) != start(&self.token) {
             *self = Self {
                 in_flight: self.in_flight,
                 text: std::mem::take(&mut self.text),
+                before: std::mem::take(&mut self.before),
                 ..Self::default()
             };
         } else if token.as_ref().map(|t| &t.query) != self.token.as_ref().map(|t| &t.query) {
             self.selected = 0;
         }
-        if edited {
-            self.text = text.to_string();
-            self.edited = true;
-        }
+        self.edited |= typed;
         self.token = token;
         let query = &self.token.as_ref()?.query;
         if self.in_flight || !self.is_active() || self.answered.as_ref() == Some(query) {
@@ -171,10 +195,14 @@ impl AtMentionState {
         self.is_active() && !self.hits.is_empty()
     }
 
-    /// 出ている候補が今の語への答えか。打鍵に追いつくまでの間は、確定させない。
+    /// 確定する候補。`now` は確定の瞬間に入力欄から読んだ語で、出ている候補がその語への答えでなければ
+    /// （打鍵に候補が追いついていなければ）`None`。
     #[must_use]
-    pub fn is_current(&self) -> bool {
-        self.answered.as_ref() == self.token.as_ref().map(|t| &t.query)
+    pub fn confirm(&self, now: &AtToken, index: Option<usize>) -> Option<&str> {
+        self.visible()
+            .get(index.unwrap_or(self.selected))
+            .filter(|_| self.answered.as_ref() == Some(&now.query))
+            .map(String::as_str)
     }
 
     /// 候補を出せない理由（engine が眠っているなど）。
@@ -238,6 +266,11 @@ mod tests {
     #[test]
     fn token_covers_the_rest_of_the_word_after_the_caret() {
         assert_eq!(token("@src/m|ain.rs を"), some("@src/main.rs", "src/m"));
+        assert_eq!(
+            token("@ma|を直して"),
+            some("@ma", "ma"),
+            "続く本文は語に入れない"
+        );
         assert_eq!(token("@a| @b"), some("@a", "a"));
         assert_eq!(token("@a @b|"), some("@b", "b"));
     }
@@ -303,7 +336,8 @@ mod tests {
         let text = token.as_ref().map_or_else(String::new, |t| {
             format!("{}@{}", " ".repeat(t.range.start), t.query)
         });
-        st.sync(&text, token)
+        st.observe_text(&text);
+        st.sync(token)
     }
 
     fn paths(names: &[&str]) -> Result<Vec<String>, String> {
@@ -380,37 +414,59 @@ mod tests {
         assert_eq!(st.note(), None);
     }
 
-    /// 確定後の描画（sync）まで通す。CLI は完全一致の語にも同じ path を返すので、放っておくと開き直す。
+    /// 入力欄を `|` つきの文字列に変えて、描画（sync）まで通す。
+    fn show(st: &mut AtMentionState, marked: &str) -> Option<String> {
+        let caret = marked.find('|').expect("caret");
+        let text = marked.replacen('|', "", 1);
+        st.observe_text(&text);
+        st.sync(at_token(&text, caret))
+    }
+
+    /// CLI は完全一致の語にも同じ path を返すので、放っておくと確定後に開き直す。
     #[test]
     fn finished_mention_does_not_reopen_and_steal_enter() {
-        let text = "見て @ma を直す";
-        let caret = text.find(" を").unwrap();
-        let token = at_token(text, caret).unwrap();
-        let start = token.range.start;
         let mut st = AtMentionState::default();
-        st.sync(text, Some(token.clone()));
+        show(&mut st, "見て @m| を直す");
+        show(&mut st, "見て @ma| を直す");
+        let start = "見て ".len();
+        st.finish(start, "m".into(), paths(&[]));
+        show(&mut st, "見て @ma| を直す");
         st.finish(start, "ma".into(), paths(&["main.rs", "src/main.rs"]));
-        let (done, closes) = completion_text(text, &token, "src/main.rs");
-        assert!(closes);
+        assert!(st.is_open());
         st.dismiss();
-        let after = format!("{}{done}{}", &text[..start], &text[token.range.end..]);
-        assert_eq!(st.sync(&after, at_token(&after, start + done.len())), None);
+        assert_eq!(show(&mut st, "見て @src/main.rs| を直す"), None);
         assert!(!st.is_open());
 
-        let dir = at_token("@src/ x", 5).unwrap();
-        assert!(completion_text("@src/ x", &dir, "src/").1);
-        assert!(!completion_text("@sr x", &at_token("@sr x", 3).unwrap(), "src/").1);
+        let closes = |marked: &str, path| {
+            let caret = marked.find('|').unwrap();
+            let text = marked.replacen('|', "", 1);
+            completion_text(&text, &at_token(&text, caret).unwrap(), path).1
+        };
+        assert!(closes("@ma| を", "src/main.rs"));
+        assert!(closes("@src/| x", "src/"));
+        assert!(!closes("@sr| x", "src/"));
     }
 
     #[test]
-    fn moving_the_caret_onto_a_written_mention_does_not_open() {
-        let text = "@a.rs と";
+    fn typing_the_at_sign_opens_even_inside_existing_text() {
         let mut st = AtMentionState::default();
-        st.sync(text, None);
-        assert_eq!(st.sync(text, at_token(text, 3)), None);
-        assert!(!st.is_open());
-        let edited = "@a.r と";
-        assert_eq!(st.sync(edited, at_token(edited, 4)).as_deref(), Some("a.r"));
+        assert_eq!(show(&mut st, "見て |を直して"), None);
+        assert_eq!(show(&mut st, "見て @|を直して").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn text_put_in_as_a_whole_does_not_open() {
+        for (first, moved) in [
+            ("@src/main.rs を直して|", "@src/m|ain.rs を直して"),
+            ("見て @src/main.rs|", "見て @src/m|ain.rs"),
+        ] {
+            let mut st = AtMentionState::default();
+            assert_eq!(show(&mut st, first), None, "差し込み: {first}");
+            assert_eq!(show(&mut st, moved), None, "caret の移動: {moved}");
+        }
+        let mut st = AtMentionState::default();
+        show(&mut st, "@a.rs と|");
+        assert_eq!(show(&mut st, "@a.r| と").as_deref(), Some("a.r"));
     }
 
     #[test]
@@ -423,12 +479,19 @@ mod tests {
     }
 
     #[test]
-    fn stale_rows_are_visible_but_not_current() {
+    fn rows_for_an_older_word_cannot_be_confirmed() {
         let mut st = AtMentionState::default();
-        typed(&mut st, at(0, ""));
-        st.finish(0, String::new(), paths(&["README.md"]));
-        assert!(st.is_current());
-        typed(&mut st, at(0, "mod"));
-        assert!(st.is_open() && !st.is_current());
+        typed(&mut st, at(0, "a"));
+        st.finish(0, "a".into(), paths(&["a.rs", "b.rs"]));
+        assert_eq!(st.confirm(&at(0, "a").unwrap(), None), Some("a.rs"));
+        assert_eq!(st.confirm(&at(0, "a").unwrap(), Some(1)), Some("b.rs"));
+        assert_eq!(
+            st.confirm(&at(0, "ab").unwrap(), None),
+            None,
+            "描画より先に打鍵が進んだ"
+        );
+        typed(&mut st, at(0, "ab"));
+        assert!(st.is_open(), "次の応答までは見せておく");
+        assert_eq!(st.confirm(&at(0, "ab").unwrap(), None), None);
     }
 }

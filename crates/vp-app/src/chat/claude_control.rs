@@ -109,11 +109,8 @@ impl VpShell {
         } else {
             None
         };
-        if token.is_none() && !self.chat_ui.at_mentions.contains_key(&key) {
-            return;
-        }
         let state = self.chat_ui.at_mentions.entry(key.clone()).or_default();
-        let Some(query) = state.sync(input.read(cx).text(), token) else {
+        let Some(query) = state.sync(token) else {
             return;
         };
         let start = state.token_start().unwrap_or_default();
@@ -165,29 +162,19 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(state) = self.open_at_mention(lane, session) else {
-            return false;
-        };
-        // 打鍵に候補が追いつくまでは、古い行を確定させず、書きかけの送信もさせない。
-        if !state.is_current() {
-            return true;
-        }
-        let start = state.token_start();
-        let Some(path) = state
-            .visible()
-            .get(index.unwrap_or(state.selected()))
-            .cloned()
-        else {
-            return false;
-        };
         let Some(input) = self.chat_inputs.get(&(lane.to_string(), session)).cloned() else {
             return false;
         };
-        // 最後の描画より後に動いた caret で、別の語を書き換えない。
-        let Some(token) =
-            current_at_token(&input, window, cx).filter(|token| Some(token.range.start) == start)
-        else {
+        let token = current_at_token(&input, window, cx);
+        let Some(state) = self.open_at_mention(lane, session) else {
             return false;
+        };
+        let Some(token) = token.filter(|t| Some(t.range.start) == state.token_start()) else {
+            return false;
+        };
+        let Some(path) = state.confirm(&token, index).map(str::to_string) else {
+            // 候補が追いつくまでは、古い行を確定させず、書きかけの送信もさせない。
+            return true;
         };
         let closes = input.update(cx, |ta, cx| {
             let text = ta.text();
@@ -223,16 +210,14 @@ impl VpShell {
             QUERY_TIMEOUT,
             cx,
             move |shell, result, cx| {
-                let commands = result.map(|v| parse_engine_commands(&v["commands"]));
-                match commands {
-                    Ok(commands) if !commands.is_empty() => {
-                        shell.chat_ui.engine_commands.insert(key, commands);
-                    }
-                    _ => {
-                        shell.chat_ui.engine_commands.remove(&key);
-                        shell.ensure_slash_fallback_scan(&key.0, session, cx);
-                    }
+                let commands = result
+                    .map(|v| parse_engine_commands(&v["commands"]))
+                    .unwrap_or_default();
+                if commands.is_empty() {
+                    shell.ensure_slash_fallback_scan(&key.0, session, cx);
                 }
+                // 空も覚え、開いている間の打鍵ごとに聞き直さない。
+                shell.chat_ui.engine_commands.insert(key, commands);
             },
         );
     }

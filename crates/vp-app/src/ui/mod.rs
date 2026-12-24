@@ -1743,6 +1743,12 @@ impl VpShell {
             let ta = textarea.read(cx);
             let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
             let next_query = crate::chat::slash::slash_query(ta.text()).map(str::to_owned);
+            shell
+                .chat_ui
+                .at_mentions
+                .entry((observe_lane.clone(), session))
+                .or_default()
+                .observe_text(ta.text());
             // `@` 補完は caret の移動でも語が変わる（語の抽出は描画時に行う）。
             // 消した直後にも 1 回描き直し、閉じたことを反映する。
             let has_at = ta.text().contains('@');
