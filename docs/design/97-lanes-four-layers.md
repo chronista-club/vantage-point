@@ -68,7 +68,7 @@ Repo の中は Lead → sub-lane（名前順）。
 - **滑らせないコマ**: reduced motion、選択が変わったコマ、塊の行の構成が変わったコマ（`BlockShape`:
   見えている行数・`+ Sub` フォームと、選択中の lane の詳細の行構成 `DetailShape`）。測った高さが古く、跳ぶため
 - **視界外だけ寄せる**: 選択が別の lane へ移ったら、次のコマで**選択中の行そのもの**の位置（`selected_row_probe`）を測り、
-  見出しが見えていなければ寄せる（`reveal_scroll_offset`）。sub-lane の多い Repo の下の方の行でも届く。
+  その行の 1 行目が見えていなければ寄せる（`reveal_scroll_offset`）。sub-lane の多い Repo の下の方の行でも届く。
   最初の描画では寄せない。測れないまま 8 コマ続いたら諦める
 
 ## 行 — 選択中の 1 lane だけ詳しく
