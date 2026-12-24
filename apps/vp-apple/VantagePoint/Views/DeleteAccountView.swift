@@ -19,7 +19,7 @@ struct DeleteAccountView: View {
                 Section("削除されるもの") {
                     Text("Creo ID は、Vantage Point と Creo Memories で共通のアカウントです。申請すると Creo Memories は使えなくなり、この端末の Vantage Point からはサインアウトします。")
                     Text("Creo Memories で所有している Atlas と、その中のあなたの記憶・添付ファイルも削除の対象です。申請するとすぐ、ほかの人はあなたの記憶を見られなくなります。")
-                    Text("ほかの人の Atlas にあるあなたの記憶と添付ファイルは、Atlas の所有者のもとに残ります。")
+                    Text("ほかの人の Atlas にあるあなたの記憶と添付ファイルは、削除の後も Atlas の所有者のもとに残ります。")
                     Text("Mac の Vantage Point にある repo や会話は削除されません。")
                 }
                 Section("削除の時期と取り消し") {

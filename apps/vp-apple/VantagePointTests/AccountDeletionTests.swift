@@ -75,6 +75,9 @@ private func known(_ sub: String) -> CreoAccount {
     /// 同じ人の保存済みの token を、1 回だけの token で上書きしない。
     @Test func oneShotTokenIsNeverStored() async throws {
         let keychain = KeychainStore(), id = FakeCreoID(), keys = [CreoAuth.indexKey, CreoAuth.tokenKey("a")]
+        // 試す端末に本物のサインインがあれば、元に戻す。
+        let saved = try keys.map { try keychain.load($0) }
+        defer { for (key, data) in zip(keys, saved) { if let data { try? keychain.save(data, for: key) } else { try? keychain.remove(key) } } }
         for key in keys { try keychain.remove(key) }
         let result = try await OneShotAuthResult.exchange(config: .creoAccountAPI, code: "a", verifier: "v", post: { try await id.post($0) })
         #expect(result.sub == "a" && !result.accessToken.isEmpty)
