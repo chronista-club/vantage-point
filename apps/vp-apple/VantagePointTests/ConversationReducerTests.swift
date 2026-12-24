@@ -1,0 +1,162 @@
+import Testing
+@testable import VantagePoint
+
+private func state(_ events: [String]) -> ConversationState {
+    var s = ConversationState()
+    for e in events { s.apply(json(e)) }
+    return s
+}
+
+@Suite struct ConversationReducerTests {
+    @Test func chunksAppendToOneAssistantItemUntilTheTurnCloses() {
+        let s = state([
+            #"{"kind":"message_chunk","text":"こん"}"#, #"{"kind":"message_chunk","text":"にちは"}"#,
+            #"{"kind":"turn_completed","session_id":"s","context_tokens":50000,"context_window":200000}"#,
+            #"{"kind":"message_chunk","text":"次"}"#,
+        ])
+        #expect(s.assistantTexts == ["こんにちは", "次"])
+        #expect(s.contextPercent == 25)
+        #expect(s.isStreaming)
+    }
+
+    @Test func thoughtDoesNotMergeAcrossTurns() {
+        let s = state([
+            #"{"kind":"thought_chunk","text":"a"}"#, #"{"kind":"thought_chunk","text":"b"}"#,
+            #"{"kind":"turn_completed","session_id":"s"}"#, #"{"kind":"thought_chunk","text":"c"}"#,
+        ])
+        #expect(s.items.compactMap { if case .thinking(let t) = $0.kind { t } else { nil } } == ["ab", "c"])
+        #expect(s.contextPercent == nil)
+    }
+
+    @Test func toolResultMatchesByID() {
+        let s = state([
+            #"{"kind":"tool_call","id":"t1","name":"Bash","input":{"command":"ls -la"}}"#,
+            #"{"kind":"tool_call","id":"t2","name":"Read","input":{"file_path":"/a/b.md"}}"#,
+            #"{"kind":"tool_call_update","tool_use_id":"t1","content":"boom","is_error":true}"#,
+        ])
+        let tools = s.items.compactMap { if case .tool(let t) = $0.kind { t } else { nil } }
+        #expect(tools[0].status == .failed && tools[0].result == "boom" && tools[0].summary == "ls -la")
+        #expect(tools[1].status == .running && tools[1].summary == "/a/b.md")
+    }
+
+    @Test func replayIsIdempotentAndEndsWithTheDeclaredInFlight() {
+        let replay = [
+            #"{"kind":"replay_start"}"#, #"{"kind":"user_message","text":"質問"}"#,
+            #"{"kind":"message_chunk","text":"答え"}"#, #"{"kind":"replay_end","in_flight":false}"#,
+        ]
+        let once = state(replay), twice = state(replay + replay)
+        #expect(once.items.count == 2 && twice.items.count == 2)
+        #expect(!twice.isStreaming)
+    }
+
+    @Test func newChunkAfterFinishedReplayStartsANewBubble() {
+        let s = state([
+            #"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"過去"}"#,
+            #"{"kind":"replay_end","in_flight":false}"#, #"{"kind":"message_chunk","text":"今"}"#,
+        ])
+        #expect(s.assistantTexts == ["過去", "今"])
+    }
+
+    @Test func optimisticMessageIsNotDuplicatedByTheEcho() {
+        var s = ConversationState()
+        let ok1 = s.beginSubmission(id: "c1", text: "やあ")
+        #expect(ok1)
+        let ok2 = s.beginSubmission(id: "c2", text: "二重")
+        #expect(!ok2)
+        s.apply(json(#"{"kind":"user_message","text":"やあ"}"#))
+        #expect(s.userTexts == ["やあ"])
+        s.finishSubmission(id: "c1", error: nil)
+        #expect(s.submission == nil && s.userTexts == ["やあ"])
+    }
+
+    @Test func failedSubmissionRemovesTheBubbleAndKeepsTheText() {
+        var s = ConversationState()
+        _ = s.beginSubmission(id: "c1", text: "消えては困る")
+        s.finishSubmission(id: "c1", error: "切断")
+        #expect(s.userTexts.isEmpty)
+        let failed = s.takeFailedSubmission()
+        #expect(failed?.text == "消えては困る")
+        #expect(s.submission == nil)
+    }
+
+    @Test func replayDuringSubmissionKeepsTheUnsentBubble() {
+        var s = ConversationState()
+        _ = s.beginSubmission(id: "c1", text: "送信中")
+        s.apply(json(#"{"kind":"replay_start"}"#))
+        s.apply(json(#"{"kind":"replay_end","in_flight":false}"#))
+        #expect(s.userTexts == ["送信中"])
+        s.apply(json(#"{"kind":"replay_start"}"#))
+        s.apply(json(#"{"kind":"user_message","text":"送信中"}"#))
+        s.apply(json(#"{"kind":"replay_end","in_flight":true}"#))
+        #expect(s.userTexts == ["送信中"])
+    }
+
+    @Test func questionStopsStreamingAndCancelExpiresOnlyThatCard() {
+        var s = state([
+            #"{"kind":"message_chunk","text":"x"}"#,
+            #"{"kind":"question","request_id":"q1","questions":[{"question":"どれ?","header":"色","options":[{"label":"赤","description":""},{"label":"青"}],"multi_select":true}]}"#,
+            #"{"kind":"permission_request","request_id":"p1","tool_name":"Bash","input":{"command":"rm x"},"description":"消す"}"#,
+        ])
+        #expect(!s.isStreaming)
+        #expect(s.prompt("q1")?.questions.first?.multiSelect == true)
+        #expect(s.prompt("q1")?.questions.first?.options.map(\.label) == ["赤", "青"])
+        s.apply(json(#"{"kind":"permission_cancelled","request_id":"p1"}"#))
+        #expect(s.prompt("p1")?.phase == .expired)
+        #expect(s.prompt("q1")?.phase == .open)
+        s.apply(json(#"{"kind":"engine_exited","message":"bye"}"#))
+        #expect(s.prompt("q1")?.phase == .expired)
+    }
+
+    @Test func respondingTwiceIsRejectedAndFailureReopens() {
+        var s = state([#"{"kind":"permission_request","request_id":"p1","tool_name":"Bash","input":{}}"#])
+        let ok3 = s.beginResponse("p1", summary: "許可")
+        #expect(ok3)
+        let ok4 = s.beginResponse("p1", summary: "拒否")
+        #expect(!ok4)
+        s.failResponse("p1", error: "切断")
+        #expect(s.prompt("p1")?.phase == .open && s.prompt("p1")?.error == "切断")
+        let ok5 = s.beginResponse("p1", summary: "許可")
+        #expect(ok5)
+        s.apply(json(#"{"kind":"permission_cancelled","request_id":"p1"}"#))
+        s.failResponse("p1", error: "遅い失敗")
+        #expect(s.prompt("p1")?.phase == .expired)
+    }
+
+    @Test func planIsReplacedNotAppended() {
+        let s = state([
+            #"{"kind":"plan","entries":[{"content":"a","status":"pending"},{"content":"b","status":"pending"}]}"#,
+            #"{"kind":"plan","entries":[{"content":"a","status":"completed"}]}"#,
+        ])
+        #expect(s.plan == [PlanEntry(content: "a", status: "completed")])
+    }
+
+    @Test func codexHistoryReplacesAndCodexMessageUpdatesInPlace() {
+        let s = state([
+            #"{"kind":"message_chunk","text":"古い"}"#,
+            #"{"kind":"codex_history","thread_id":"t","events":[{"kind":"user_message","text":"u"},{"kind":"codex_message","item_id":"i1","text":"全文","questions":[],"append":false}],"user_message_ids":["x"],"in_flight":false,"truncated":false}"#,
+            #"{"kind":"codex_message","item_id":"i2","text":"a","questions":[],"append":true}"#,
+            #"{"kind":"codex_message","item_id":"i2","text":"b","questions":[],"append":true}"#,
+            #"{"kind":"codex_message","item_id":"i2","text":"確定","questions":[],"append":false}"#,
+        ])
+        #expect(s.userTexts == ["u"])
+        #expect(s.assistantTexts == ["全文", "確定"])
+    }
+
+    @Test func codexInteractionsAreASnapshot() {
+        var s = state([
+            #"{"kind":"codex_interactions","requests":[{"request_id":"codex:1","kind":"question","title":"T","details":"D","questions":[{"id":"0","header":"h","question":"q","options":[{"label":"A","description":""}],"is_secret":false}],"blocking":true,"can_accept":true}]}"#
+        ])
+        #expect(s.codexInteractions.map(\.requestID) == ["codex:1"])
+        let ok6 = s.beginResponse("codex:1", summary: "A")
+        #expect(ok6)
+        let ok7 = s.beginResponse("codex:1", summary: "A")
+        #expect(!ok7)
+        s.apply(json(#"{"kind":"codex_interactions","requests":[]}"#))
+        #expect(s.codexInteractions.isEmpty)
+    }
+
+    @Test func unknownAndMalformedEventsAreIgnored() {
+        let s = state([#"{"kind":"future_thing","x":1}"#, #"{"text":"no kind"}"#, #"[]"#, #"{"kind":"codex_queue","queue":null}"#])
+        #expect(s.items.isEmpty && !s.isStreaming)
+    }
+}

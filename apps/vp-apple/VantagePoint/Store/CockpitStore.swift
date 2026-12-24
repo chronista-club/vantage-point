@@ -1,0 +1,418 @@
+import Foundation
+import Observation
+
+/// 画面の状態と操作の入口。通信は WorldSession、会話の意味は ConversationState に任せる。
+@MainActor
+@Observable
+final class CockpitStore {
+    // MARK: World
+    private(set) var isSignedIn = false
+    private(set) var isSigningIn = false
+    private(set) var isDiscovering = false
+    private(set) var hubWorlds: [World] = []
+    private(set) var savedWorlds: [World]
+    var worldsError: String?
+    var pendingPair: PairLink?
+    /// 接続中の World。Demo では nil ではなく demo の World が入る。
+    private(set) var world: World?
+    private(set) var link: LinkState = .connecting
+
+    // MARK: Lane
+    private(set) var repos: [RepoInfo] = []
+    private(set) var lanes: [LaneInfo] = []
+    private(set) var chatAgents: [String] = []
+    private(set) var slots = FocusSlots()
+    private(set) var selectedLaneKey: String?
+    private(set) var target: ConversationTarget?
+
+    // MARK: 会話
+    private var conversations: [ConversationTarget: ConversationState] = [:]
+    private var drafts: [ConversationTarget: String] = [:]
+    private var boards: [String: [BoardItem]] = [:]
+    /// 画面の上に短く出す失敗。
+    var banner: String?
+
+    @ObservationIgnored private let secrets: any SecretStore
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let auth: CreoAuth
+    @ObservationIgnored private let signInFlow = WebSignIn()
+    @ObservationIgnored private var session: (any WorldSession)?
+    @ObservationIgnored private var pump: Task<Void, Never>?
+    @ObservationIgnored private var signInTask: Task<Void, Never>?
+    /// 接続を替えるたびに進める。前の World から遅れて戻った結果を捨てる。
+    @ObservationIgnored private var epoch = 0
+    /// lane ごとに最後に開いた session。
+    @ObservationIgnored private var lastSession: [String: Int] = [:]
+    /// 作ったばかりで、まだ lane の一覧に出ていない session。
+    @ObservationIgnored private var justCreated: ConversationTarget?
+
+    static let demoWorld = World(id: "demo", name: "Demo World", endpoints: [], credential: .creoID)
+    private static let savedWorldsKey = "saved-worlds"
+    private static let hubAddressKey = "hub-address"
+
+    init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard) {
+        self.secrets = secrets
+        self.defaults = defaults
+        auth = CreoAuth(config: .creoID, secrets: secrets)
+        savedWorlds = defaults.data(forKey: Self.savedWorldsKey).flatMap { try? JSONDecoder().decode([World].self, from: $0) } ?? []
+    }
+
+    // MARK: - 表示用
+
+    var isDemo: Bool { world?.id == Self.demoWorld.id }
+    var selectedLane: LaneInfo? { lanes.first { $0.key == selectedLaneKey } }
+    var conversation: ConversationState? { target.flatMap { conversations[$0] } }
+    var boardItems: [BoardItem] { selectedLaneKey.flatMap { boards[$0] } ?? [] }
+    var focusLanes: [LaneInfo?] { slots.keys.map { key in key.flatMap { k in lanes.first { $0.key == k } } } }
+    var hubAddress: String { defaults.string(forKey: Self.hubAddressKey) ?? HubDirectory.defaultAddress.description }
+
+    var openPrompts: [PromptCard] {
+        (conversation?.items ?? []).compactMap { if case .prompt(let card) = $0.kind, card.phase == .open { card } else { nil } }
+    }
+
+    var draft: String {
+        get { target.flatMap { drafts[$0] } ?? "" }
+        set { if let target { drafts[target] = newValue } }
+    }
+
+    var canSend: Bool {
+        guard let conversation else { return false }
+        return link == .online && !conversation.isStreaming && conversation.submission == nil
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // MARK: - サインインと World の発見
+
+    func bootstrap() async {
+        isSignedIn = await auth.isSignedIn
+        if isSignedIn { await discover() }
+    }
+
+    func signIn() {
+        guard signInTask == nil else { return }
+        isSigningIn = true
+        worldsError = nil
+        signInTask = Task {
+            do {
+                try await signInFlow.run(config: .creoID, auth: auth)
+                isSignedIn = true
+            } catch is CancellationError {
+                // 本人が閉じただけなので、何も言わない。
+            } catch {
+                worldsError = error.localizedDescription
+            }
+            isSigningIn = false
+            signInTask = nil
+            if isSignedIn { await discover() }
+        }
+    }
+
+    func signOut() async {
+        if world?.credential == .creoID, !isDemo { disconnect() }
+        do { try await auth.signOut() } catch { worldsError = error.localizedDescription }
+        isSignedIn = false
+        hubWorlds = []
+    }
+
+    func discover() async {
+        guard !isDiscovering, let hub = HostPort(hubAddress) else { return }
+        isDiscovering = true
+        defer { isDiscovering = false }
+        do {
+            let found = try await HubDirectory.discover(hub: hub, accessToken: auth.accessToken())
+            guard await auth.isSignedIn else { return }
+            hubWorlds = found
+            worldsError = nil
+        } catch CreoAuth.Failure.signInRequired {
+            isSignedIn = false
+            hubWorlds = []
+            worldsError = CreoAuth.Failure.signInRequired.localizedDescription
+        } catch {
+            worldsError = error.localizedDescription
+        }
+    }
+
+    /// 空なら既定へ戻す。形が不正なら false。
+    func setHubAddress(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty {
+            defaults.removeObject(forKey: Self.hubAddressKey)
+        } else {
+            guard let address = HostPort(text) else { return false }
+            defaults.set(address.description, forKey: Self.hubAddressKey)
+        }
+        return true
+    }
+
+    // MARK: - World の追加
+
+    func open(url: URL) {
+        do { pendingPair = try PairLink(url: url) } catch { worldsError = "ペアリング URL を読めませんでした。Mac でもう一度作ってください。" }
+    }
+
+    /// リンクは誰でも作れるので、本人が確かめた後にだけ保存する。
+    func confirmPair(_ link: PairLink) {
+        pendingPair = nil
+        let world = link.world
+        do {
+            try secrets.save(Data(link.credential.utf8), for: world.pairSecretKey)
+            save(world)
+            connect(world)
+        } catch {
+            worldsError = error.localizedDescription
+        }
+    }
+
+    func addManual(address: String) -> Bool {
+        guard let endpoint = HostPort(address) else { return false }
+        let world = World(id: "manual:\(endpoint)", name: endpoint.host, endpoints: [endpoint], credential: .creoID)
+        save(world)
+        connect(world)
+        return true
+    }
+
+    func forget(_ world: World) {
+        savedWorlds.removeAll { $0.id == world.id }
+        persistWorlds()
+        try? secrets.remove(world.pairSecretKey)
+        forgetPin(world)
+    }
+
+    func forgetPin(_ world: World) { try? secrets.remove(world.pinKey) }
+
+    private func save(_ world: World) {
+        savedWorlds.removeAll { $0.id == world.id }
+        savedWorlds.append(world)
+        persistWorlds()
+    }
+
+    private func persistWorlds() {
+        defaults.set(try? JSONEncoder().encode(savedWorlds), forKey: Self.savedWorldsKey)
+    }
+
+    // MARK: - 接続
+
+    func connect(_ world: World) {
+        let auth = auth, secrets = secrets
+        let pin = (try? secrets.load(world.pinKey)).flatMap { $0 }.flatMap { CertFingerprint(String(decoding: $0, as: UTF8.self)) }
+        begin(world, LiveWorldSession(world: world, savedPin: pin) {
+            switch world.credential {
+            case .creoID: return try await auth.accessToken()
+            case .pairing:
+                guard let secret = try secrets.load(world.pairSecretKey) else { throw SessionError.refused("ペアリングの情報がありません。") }
+                return String(decoding: secret, as: UTF8.self)
+            }
+        })
+    }
+
+    func openDemo(pace: Duration = .milliseconds(28)) { begin(Self.demoWorld, DemoWorldSession(pace: pace)) }
+
+    /// 画面に出した指紋を、本人が Mac の表示と見比べて承認した。
+    func trust(_ fingerprint: CertFingerprint) {
+        guard let world, case .needsTrust(let shown, _) = link, shown == fingerprint else { return }
+        do {
+            try secrets.save(Data(fingerprint.hex.utf8), for: world.pinKey)
+            connect(world)
+        } catch {
+            banner = error.localizedDescription
+        }
+    }
+
+    func reconnect() { if let world, !isDemo { connect(world) } }
+
+    func disconnect() {
+        epoch += 1
+        pump?.cancel()
+        pump = nil
+        if let old = session { Task { await old.stop() } }
+        session = nil
+        world = nil
+        link = .connecting
+        (repos, lanes, chatAgents, slots) = ([], [], [], FocusSlots())
+        (selectedLaneKey, target, justCreated, banner) = (nil, nil, nil, nil)
+        (conversations, drafts, boards, lastSession) = ([:], [:], [:], [:])
+    }
+
+    func resume() { if let session { Task { await session.resume() } } }
+
+    private func begin(_ world: World, _ next: any WorldSession) {
+        disconnect()
+        self.world = world
+        session = next
+        let saved = defaults.stringArray(forKey: slotsKey(world)) ?? []
+        slots = FocusSlots(keys: saved.map { $0.isEmpty ? nil : $0 })
+        let mine = epoch
+        pump = Task { [weak self] in
+            for await update in next.updates {
+                guard let self, self.epoch == mine else { return }
+                self.apply(update)
+            }
+        }
+        Task { await next.start() }
+    }
+
+    private func apply(_ update: WorldUpdate) {
+        switch update {
+        case .link(let state): link = state
+        case .repos(let list): repos = list
+        case .chatAgents(let list): chatAgents = list
+        case .allLanes(let list):
+            lanes = list
+            slots.fill(candidates: list.map(\.key), replacingMissing: true)
+            persistSlots()
+            settleSelection()
+        case .lanes(let path, let list):
+            lanes = lanes.filter { $0.repoPath != path } + list
+            lanes.sort { ($0.repo, $0.name == "lead" ? 0 : 1) < ($1.repo, $1.name == "lead" ? 0 : 1) }
+            settleSelection()
+        case .conversation(let target, let event):
+            conversations[target, default: ConversationState()].apply(event)
+            if event["kind"]?.string == "turn_completed", target == self.target { Task { await refreshBoard() } }
+        case .notChat(let target):
+            if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
+        }
+    }
+
+    // MARK: - Lane と session
+
+    func select(lane: LaneInfo) {
+        selectedLaneKey = lane.key
+        let remembered = lane.chatSessions.first { $0.key == lastSession[lane.key] }
+        openTarget((remembered ?? lane.preferredChatSession).map { ConversationTarget(repoPath: lane.repoPath, laneKey: lane.key, session: $0.key) })
+        Task { await refreshBoard() }
+    }
+
+    func select(session: ChatSession, in lane: LaneInfo) {
+        selectedLaneKey = lane.key
+        openTarget(ConversationTarget(repoPath: lane.repoPath, laneKey: lane.key, session: session.key))
+    }
+
+    func createChat(in lane: LaneInfo, agent: String?) {
+        run { store, session in
+            let mine = store.epoch
+            let key = try await session.createChat(repoPath: lane.repoPath, laneKey: lane.key, agent: agent)
+            guard store.epoch == mine else { return }
+            let target = ConversationTarget(repoPath: lane.repoPath, laneKey: lane.key, session: key)
+            store.justCreated = target
+            store.selectedLaneKey = lane.key
+            store.openTarget(target)
+            await store.refreshBoard()
+        }
+    }
+
+    func start(repo: RepoInfo) { run { _, session in try await session.startRepo(name: repo.name) } }
+
+    func pinSelected(at index: Int) {
+        guard let selectedLaneKey else { return }
+        slots.pin(selectedLaneKey, at: index)
+        persistSlots()
+    }
+
+    func moveSlot(from: Int, to: Int) {
+        slots.move(from: from, to: to)
+        persistSlots()
+    }
+
+    private func openTarget(_ next: ConversationTarget?) {
+        guard next != target else { return }
+        target = next
+        banner = nil
+        if let next {
+            lastSession[next.laneKey] = next.session
+            if conversations[next] == nil { conversations[next] = ConversationState() }
+        }
+        // 切り替えを続けて行っても、最後に選んだものが最後に届くよう直列に並べる。
+        guard let session else { return }
+        let previous = openQueue
+        openQueue = Task {
+            await previous?.value
+            await session.open(next)
+        }
+    }
+    @ObservationIgnored private var openQueue: Task<Void, Never>?
+
+    /// 一覧が変わった後も、開いている会話が実在するものを指すようにする。
+    private func settleSelection() {
+        if let justCreated, let lane = lanes.first(where: { $0.key == justCreated.laneKey }),
+           lane.chatSessions.contains(where: { $0.key == justCreated.session }) { self.justCreated = nil }
+        guard let lane = selectedLane else {
+            if let first = focusLanes.compactMap(\.self).first ?? lanes.first { select(lane: first) }
+            else if selectedLaneKey != nil {
+                selectedLaneKey = nil
+                openTarget(nil)
+            }
+            return
+        }
+        if let target, target == justCreated || lane.chatSessions.contains(where: { $0.key == target.session }) { return }
+        if target != nil || !lane.chatSessions.isEmpty { select(lane: lane) }
+    }
+
+    private func slotsKey(_ world: World) -> String { "focus-slots.\(world.id)" }
+
+    private func persistSlots() {
+        guard let world else { return }
+        defaults.set(slots.keys.map { $0 ?? "" }, forKey: slotsKey(world))
+    }
+
+    // MARK: - 会話の操作
+
+    func send() {
+        guard canSend, let target, let session else { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines), id = UUID().uuidString.lowercased(), mine = epoch
+        guard conversations[target]?.beginSubmission(id: id, text: text) == true else { return }
+        drafts[target] = nil
+        Task {
+            var failure: String?
+            do { try await session.submit(target, prompt: text, clientID: id) } catch { failure = error.localizedDescription }
+            guard epoch == mine else { return }
+            conversations[target]?.finishSubmission(id: id, error: failure)
+            guard let failure, let failed = conversations[target]?.takeFailedSubmission() else { return }
+            // 書いた言葉は失わせない。続きを書き始めていたら、その前に戻す。
+            drafts[target] = [failed.text, drafts[target] ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
+            if self.target == target { banner = failure }
+        }
+    }
+
+    func interrupt() {
+        guard let target else { return }
+        run { _, session in try await session.interrupt(target) }
+    }
+
+    func respond(_ requestID: String, _ decision: PromptDecision, summary: String) {
+        guard let target, let session, conversations[target]?.beginResponse(requestID, summary: summary) == true else { return }
+        let mine = epoch
+        let approvesPlan = decision == .allow && conversations[target]?.items.contains {
+            if case .prompt(let card) = $0.kind { card.requestID == requestID && card.permission?.isPlan == true } else { false }
+        } == true
+        Task {
+            do {
+                try await session.respond(target, PromptReply(requestID: requestID, decision: decision))
+                guard epoch == mine else { return }
+                conversations[target]?.finishResponse(requestID)
+            } catch {
+                guard epoch == mine else { return }
+                conversations[target]?.failResponse(requestID, error: error.localizedDescription)
+                return
+            }
+            if approvesPlan { run { _, session in try await session.setPermissionMode(target, mode: "default") } }
+        }
+    }
+
+    func refreshBoard() async {
+        guard let session, let lane = selectedLane else { return }
+        let mine = epoch
+        guard let items = try? await session.board(repoPath: lane.repoPath, laneName: lane.name), epoch == mine else { return }
+        boards[lane.key] = items
+    }
+
+    /// 失敗したら画面の上に出すだけの操作。
+    private func run(_ body: @escaping @MainActor (CockpitStore, any WorldSession) async throws -> Void) {
+        guard let session else { return }
+        let mine = epoch
+        Task {
+            do { try await body(self, session) } catch {
+                if epoch == mine { banner = error.localizedDescription }
+            }
+        }
+    }
+}

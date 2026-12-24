@@ -1,0 +1,40 @@
+import AuthenticationServices
+import UIKit
+
+/// 認証シートと loopback の受け口を 1 回のサインインとして束ねる。
+@MainActor
+final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
+    struct CannotPresent: Error, LocalizedError {
+        var errorDescription: String? { "認証画面を開けませんでした。" }
+    }
+
+    func run(config: OIDCConfig, auth: CreoAuth) async throws {
+        let request = AuthorizationRequest.make(config: config)
+        let server = try await LoopbackCallbackServer.start(port: config.callbackPort, state: request.state)
+        // callback は loopback で受けるので custom scheme は使わない。閉じた時の通知だけを受け取る。
+        let session = ASWebAuthenticationSession(url: request.url, callbackURLScheme: nil) { @Sendable _, _ in
+            Task { await server.stop() }
+        }
+        session.presentationContextProvider = self
+        defer { session.cancel() }
+        guard session.start() else {
+            await server.stop()
+            throw CannotPresent()
+        }
+        let code: String
+        do {
+            code = try await server.waitForCode()
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+        try await auth.exchange(code: code, verifier: request.pkce.verifier)
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return scene?.keyWindow ?? scene.map(ASPresentationAnchor.init(windowScene:)) ?? ASPresentationAnchor()
+    }
+}

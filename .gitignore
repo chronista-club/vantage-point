@@ -70,3 +70,8 @@ history.txt
 .idea/
 rust_out
 /Roto-Control.bwextension
+
+# iOS Couch Cockpit（apps/vp-apple）の生成物。.xcodeproj は XcodeGen、.deps は prepare-apple-deps.sh が作る
+/apps/vp-apple/*.xcodeproj
+/apps/vp-apple/.deps/
+/apps/vp-apple/DerivedData/

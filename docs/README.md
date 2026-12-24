@@ -57,6 +57,7 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [101-claude-live-settings.md](design/101-claude-live-settings.md) | 101. Claude Chat の無再起動設定変更とカタログ投影 |
 | [102-drawio-board.md](design/102-drawio-board.md) | 102. draw.io（`.drawio`）対応 — R-Rail `Code` の XML 表示と Board の図版閲覧 |
 | [103-remote-world-auth.md](design/103-remote-world-auth.md) | 103. Remote World — LAN / Tailscale からの認証付き接続（`unison.auth`・`cert_sha256`・ペアリング） |
+| [104-vp-apple-couch-cockpit.md](design/104-vp-apple-couch-cockpit.md) | 104. iOS Couch Cockpit（`apps/vp-apple`）— ソファーから会話・決定・Board を回す |
 
 - [全設計の一覧](design/) — 上表以外の設計もここから辿れる。
 - [初期 architecture](design/01-architecture.md) は歴史資料。現行のプロセス境界は設計 44 / 45 を読む。
