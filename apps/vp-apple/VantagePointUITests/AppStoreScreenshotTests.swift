@@ -21,28 +21,34 @@ final class AppStoreScreenshotTests: XCTestCase {
         try snap("01-worlds", to: out)
 
         demo.tap()
-        let lane = app.buttons.matching(NSPredicate(format: "label CONTAINS 'couch-cockpit' AND label CONTAINS '返事待ち'")).firstMatch
-        XCTAssertTrue(lane.waitForExistence(timeout: 10))
-        lane.tap()
-        let option = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '設計図を先に'")).firstMatch
-        XCTAssertTrue(option.waitForExistence(timeout: 10))
-        option.tap()
-        XCTAssertTrue(app.buttons["回答する"].isEnabled)
-        try snap("02-cockpit-card", to: out)
-
-        app.buttons.matching(NSPredicate(format: "label CONTAINS 'vantage-point lead'")).firstMatch.tap()
-        XCTAssertTrue(app.buttons["activity-group"].firstMatch.waitForExistence(timeout: 10))
+        // 初めに開くのは #1。白い画面を撮らないよう、中身が見えていることまで確かめる。
+        try requireVisible(app.buttons["activity-group"].firstMatch)
         try snap("03-cockpit-chat", to: out)
+
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'couch-cockpit' AND label CONTAINS '返事待ち'")).firstMatch.tap()
+        let option = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '設計図を先に'")).firstMatch
+        try requireVisible(option)
+        option.tap()
+        try requireVisible(app.buttons["回答する"])
+        try snap("02-cockpit-card", to: out)
 
         app.buttons["open-board"].tap()
         XCTAssertTrue(app.webViews.staticTexts["片手で回す操作画面"].waitForExistence(timeout: 15))
-        // 半分の高さだと設計図の下が切れるので、広げる。
-        let title = app.navigationBars["操作画面の設計図"], before = title.frame.minY
-        title.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5))
-            .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)))
-        let expanded = expectation(for: NSPredicate { _, _ in MainActor.assumeIsolated { title.frame.minY < before - 50 } }, evaluatedWith: nil)
-        wait(for: [expanded], timeout: 5)
+        // iPhone では、半分の高さだと設計図の下が切れるので広げる。iPad は初めから全部見える。
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let title = app.navigationBars["操作画面の設計図"], before = title.frame.minY
+            title.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)))
+            let expanded = expectation(for: NSPredicate { _, _ in MainActor.assumeIsolated { title.frame.minY < before - 50 } }, evaluatedWith: nil)
+            wait(for: [expanded], timeout: 5)
+        }
         try snap("04-board", to: out)
+    }
+
+    @MainActor
+    private func requireVisible(_ element: XCUIElement) throws {
+        let visible = expectation(for: NSPredicate(format: "exists == true AND isHittable == true"), evaluatedWith: element)
+        wait(for: [visible], timeout: 10)
     }
 
     /// App Store は透過情報のある PNG を受け取らないので、不透明に描き直す。

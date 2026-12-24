@@ -13,13 +13,12 @@ OUT="$APPLE_DIR/build/screenshots"
 SHOTS=(01-worlds 02-cockpit-card 03-cockpit-chat 04-board)
 
 # 自分で作った Simulator だけを消す。
-UDIDS=()
+UDID=""
 cleanup() {
-    local udid
-    for udid in ${UDIDS[@]+"${UDIDS[@]}"}; do
-        xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
-        xcrun simctl delete "$udid" || true
-    done
+    if [[ -z "$UDID" ]]; then return 0; fi
+    xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
+    xcrun simctl delete "$UDID" || true
+    UDID=""
 }
 trap cleanup EXIT
 
@@ -39,52 +38,38 @@ sys.exit("error: 使える Simulator がありません: " + " / ".join(sys.argv
 ' "$@"
 }
 
-# prepare <出力名> <機種の候補…>
-prepare() {
-    local kind="$1" resolved device runtime udid
-    shift
+# capture <出力名> <asc の device type> <機種の候補…>
+capture() {
+    local kind="$1" asc_type="$2" resolved device runtime shot
+    shift 2
     resolved="$(resolve_device "$@")"
     read -r device runtime <<<"$resolved"
     echo "==> $kind: $device / $runtime"
     rm -rf "${OUT:?}/$kind"
     mkdir -p "$OUT/$kind"
-    udid="$(xcrun simctl create "vp-appstore-$kind" "$device" "$runtime")"
-    UDIDS+=("$udid")
-    xcrun simctl boot "$udid"
-}
+    UDID="$(xcrun simctl create "vp-appstore-$kind" "$device" "$runtime")"
+    xcrun simctl bootstatus "$UDID" -b >/dev/null
+    xcrun simctl status_bar "$UDID" override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 \
+        --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
+    # TEST_RUNNER_ を付けた環境変数は、外した名前でテストに届く。
+    TEST_RUNNER_VP_CAPTURE_SCREENSHOTS=1 TEST_RUNNER_VP_SCREENSHOT_OUT_DIR="$OUT" xcodebuild test-without-building \
+        "${XCODE[@]}" -destination "platform=iOS Simulator,id=$UDID" \
+        -only-testing:VantagePointIOSUITests/AppStoreScreenshotTests
+    cleanup
 
-# verify <出力名> <asc の device type>
-verify() {
-    local shot
     for shot in "${SHOTS[@]}"; do
-        [[ -s "$OUT/$1/$shot.png" ]] || { echo "error: $OUT/$1/$shot.png がありません" >&2; exit 1; }
+        [[ -s "$OUT/$kind/$shot.png" ]] || { echo "error: $OUT/$kind/$shot.png がありません" >&2; exit 1; }
     done
-    asc screenshots validate --path "$OUT/$1" --device-type "$2" --output table
+    asc screenshots validate --path "$OUT/$kind" --device-type "$asc_type" --output table
 }
 
 "$APPLE_DIR/scripts/prepare-apple-deps.sh"
 (cd "$APPLE_DIR" && xcodegen generate)
 
-prepare iphone "iPhone 17 Pro Max" "iPhone 16 Pro Max" "iPhone 18 Pro Max"
-prepare ipad "iPad Pro 13-inch (M5)" "iPad Pro 13-inch (M4)" "iPad Air 13-inch (M4)"
+XCODE=(-quiet -project "$APPLE_DIR/VantagePoint.xcodeproj" -scheme VantagePointIOS)
+xcodebuild build-for-testing "${XCODE[@]}" -destination 'generic/platform=iOS Simulator'
 
-destinations=()
-for udid in "${UDIDS[@]}"; do
-    xcrun simctl bootstatus "$udid" >/dev/null
-    xcrun simctl status_bar "$udid" override --time 9:41 --dataNetwork wifi --wifiMode active --wifiBars 3 \
-        --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100
-    destinations+=(-destination "platform=iOS Simulator,id=$udid")
-done
-
-# 行き先が 2 つあると、xcodebuild は 1 回の build で同時に走らせる。
-# TEST_RUNNER_ を付けた環境変数は、外した名前でテストに届く。
-TEST_RUNNER_VP_CAPTURE_SCREENSHOTS=1 TEST_RUNNER_VP_SCREENSHOT_OUT_DIR="$OUT" xcodebuild test \
-    -quiet \
-    -project "$APPLE_DIR/VantagePoint.xcodeproj" \
-    -scheme VantagePointIOS \
-    "${destinations[@]}" \
-    -only-testing:VantagePointIOSUITests/AppStoreScreenshotTests
-
-verify iphone IPHONE_67
-verify ipad IPAD_PRO_3GEN_129
+# 新しい Simulator の初回起動は重い。Mac を詰まらせないよう、1 台ずつ動かす。
+capture iphone IPHONE_67 "iPhone 17 Pro Max" "iPhone 16 Pro Max" "iPhone 18 Pro Max"
+capture ipad IPAD_PRO_3GEN_129 "iPad Pro 13-inch (M5)" "iPad Pro 13-inch (M4)" "iPad Air 13-inch (M4)"
 echo "==> $OUT"
