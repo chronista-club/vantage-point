@@ -265,6 +265,25 @@ private actor FakeHub {
         #expect(store.world?.id == "p")
     }
 
+    /// 使っていた枠が、サインアウト済みの本人だったと後で分かる。
+    @Test func losingTheActiveAccountClosesItsConnection() async throws {
+        let secrets = MemorySecretStore()
+        try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
+        let auth = CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) })
+        let old = try #require(await auth.accounts.activeID)
+        try await auth.exchange(code: "a", verifier: "v")
+        try await auth.switchAccount(id: old)
+        await id.setUserInfo(false)
+        let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!, auth: auth,
+                                 discoverWorlds: { [hub] _, token in await hub.discover(token) })
+        await store.bootstrap()
+        await store.signOutAccount("a")
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await id.setUserInfo(true)
+        await store.reload()
+        #expect(!store.isSignedIn && store.world == nil && store.hubWorlds.isEmpty)
+    }
+
     /// 前の人の探索が終わるのを待たずに探し、遅れて戻った結果は捨てる。
     @Test func slowDiscoveryOfThePreviousAccountIsDropped() async throws {
         let store = try await signedIn()

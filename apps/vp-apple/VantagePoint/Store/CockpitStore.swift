@@ -198,7 +198,9 @@ final class CockpitStore {
         await discover()
         guard savedAccounts.contains(where: { $0.email == nil }) else { return }
         await auth.resolveProfiles()
+        let wasSignedIn = isSignedIn
         await syncAccounts()
+        if wasSignedIn, !isSignedIn { leaveAccount() }
     }
 
     private func discover() async {

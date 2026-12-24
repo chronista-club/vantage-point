@@ -139,9 +139,12 @@ actor FakeCreoID {
     private var holds = false
     private var knowsUserInfo = true
     var isHolding: Bool { !held.isEmpty }
+    private var holdsUserInfo = false
     func hold() { holds = true }
+    func holdUserInfo() { holdsUserInfo = true }
     func release() {
         holds = false
+        holdsUserInfo = false
         held.forEach { $0.resume() }
         held = []
     }
@@ -151,6 +154,7 @@ actor FakeCreoID {
     func post(_ request: URLRequest) async throws -> (Data, Int) {
         if request.url == OIDCConfig.creoID.userInfoEndpoint {
             userInfoCalls += 1
+            if holdsUserInfo { await withCheckedContinuation { held.append($0) } }
             let who = String((request.value(forHTTPHeaderField: "Authorization") ?? "").dropFirst("Bearer ".count).prefix(1))
             return knowsUserInfo ? (Data(#"{"sub":"\#(who)","email":"\#(who)@example.com"}"#.utf8), 200) : (Data(), 503)
         }
@@ -270,6 +274,38 @@ actor FakeCreoID {
         try await auth.exchange(code: "a", verifier: "v")
         try await auth.signOutAccount(id: "a")
         #expect(await !auth.isSignedIn)
+        await auth.resolveProfiles()
+        #expect(await auth.accounts.saved.isEmpty, "本人だったと分かれば、一覧にも戻さない")
+    }
+
+    /// 1 人目を確かめている間に、2 人目の更新が別の所で済む。
+    @Test func identifyingDoesNotReuseARotatedRefreshToken() async throws {
+        await id.setUserInfo(false)
+        let first = make()
+        try await first.exchange(code: "a:noemail", verifier: "v")
+        try await first.exchange(code: "b:noemail", verifier: "v")
+        try saveTokens(CreoAuth.tokenKey("b"), "b-old", "b-r", expiresIn: 1)
+        let auth = make()
+        await id.holdUserInfo()
+        let identifying = Task { await auth.resolveProfiles() }
+        while await !id.isHolding { await Task.yield() }
+        #expect(try await auth.accessToken() == "b-new")
+        await id.release()
+        await identifying.value
+        #expect(await id.refreshes == ["b-r"])
+    }
+
+    @Test func refreshedTokenIsSavedOnceTheKeychainOpens() async throws {
+        let auth = try await twoAccounts(), locked = LockableStore(inner: store)
+        try await auth.switchAccount(id: "a")
+        locked.isLocked.withLock { $0 = false }
+        locked.refusedKey.withLock { $0 = CreoAuth.tokenKey("a") }
+        let limited = CreoAuth(config: .creoID, secrets: locked, post: { [id] in try await id.post($0) })
+        #expect(try await limited.accessToken() == "a-new", "保存できなくても使い続ける")
+        #expect(try tokens(CreoAuth.tokenKey("a"))?.refreshToken == "a-r")
+        locked.refusedKey.withLock { $0 = nil }
+        _ = try await limited.accessToken()
+        #expect(try tokens(CreoAuth.tokenKey("a"))?.refreshToken == "a-r+")
     }
 
     @Test func unidentifiedAccountIsMergedEvenWhenNotInUse() async throws {

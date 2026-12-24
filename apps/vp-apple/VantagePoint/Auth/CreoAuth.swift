@@ -55,6 +55,8 @@ actor CreoAuth {
     /// grant ごとの、走っている更新。切り替えても止めない。サーバー側で rotation が済んでいると、
     /// 新しい token を受け取り損ねた人は、戻った時にサインインし直しになる。
     private var refreshing: [Int: Task<TokenSet, any Error>] = [:]
+    /// 更新した token をまだ保存できていない grant。
+    private var unsaved: Set<Int> = []
     /// サインアウトで進める。その前に始めたサインインは、終わっても採用しない。
     private var signOuts = 0
     /// 仮の id から `sub` への読み替え。仮の id で始めた接続が、そのまま続けられるようにする。
@@ -166,9 +168,10 @@ actor CreoAuth {
     /// 誰か分からないままの人を確かめる。使っていない人も含む。できなくても、サインインはそのまま使える。
     func resolveProfiles() async {
         try? load()
-        for entry in entries where entry.account.email == nil {
-            guard let token = try? await freshTokens(entry).accessToken, let profile = await userInfo(token) else { continue }
-            identify(entry.grant, as: profile)
+        for grant in entries.filter({ $0.account.email == nil }).map(\.grant) {
+            // 前の人を待つ間に更新が済んでいることがある。使い終わった refresh token を送らないよう、毎回引き直す。
+            guard let entry = entries.first(where: { $0.grant == grant }), let token = try? await freshTokens(entry).accessToken, let profile = await userInfo(token) else { continue }
+            identify(grant, as: profile)
         }
     }
 
@@ -198,7 +201,9 @@ actor CreoAuth {
         try? secrets.remove(Self.tokenKey(old.id))
     }
 
+    /// `entry` は、待たずに引いた今の枠であること。
     private func freshTokens(_ entry: Entry) async throws -> TokenSet {
+        if unsaved.contains(entry.grant), (try? save(entry)) != nil { unsaved.remove(entry.grant) }
         guard let expiresAt = entry.tokens.expiresAt, expiresAt.timeIntervalSinceNow < Self.expirySkew else { return entry.tokens }
         return try await (refreshing[entry.grant] ?? startRefresh(entry)).value
     }
@@ -214,9 +219,9 @@ actor CreoAuth {
             guard let i = entries.firstIndex(where: { $0.grant == grant }) else { throw CancellationError() }
             if status == 200 {
                 let fresh = try Self.parse(data, previous: entry.tokens)
-                // 保存できなくても（端末のロック中など）、手にした新しい token は使い続ける。
+                // 保存できなくても（端末のロック中など）、手にした新しい token は使い続け、次に使う時に保存し直す。
                 entries[i].tokens = fresh
-                try? save(entries[i])
+                do { try save(entries[i]) } catch { unsaved.insert(grant) }
                 return fresh
             }
             // 失効と断定できる応答の時だけ捨てる（vp auth と同じ）。
