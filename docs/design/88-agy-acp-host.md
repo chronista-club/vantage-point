@@ -727,6 +727,9 @@ VP はファイルを保存も複製もしない。読むのは送信の時な�
 - 画像は 1 枚 5 MiB のまま。画像は inline なので、合計が 8 MiB の message に収まらない枚数は送れない
   （この更新の前からの制約。`docs/spec/chat-image-input.md`）
 
+- **読むのは daemon なので、macOS の保護フォルダ（Downloads / Desktop / Documents）のファイルは、GUI で選べても
+  daemon に許可が無ければ読めない可能性がある（未確認）**。その時は発話ごと断り、理由を出す
+
 ### 検証
 
 - 偽の agent: `conversation_submit_reads_files_and_sends_them_as_acp_blocks` /
@@ -734,7 +737,7 @@ VP はファイルを保存も複製もしない。読むのは送信の時な�
 - 実機の agy（model を呼ぶ）: agent-chat の `e2e_pdf_audio_and_video_attachments`（`#[ignore]`）
 
 **未確認（実機の GUI）**: 手順 — (1) agy の chat で「添付」から PDF・mp3・mp4 を選び、チップに名前と大きさが出て、
-送ると中身について答えるか。(2) Finder から Composer へドロップし、重ねている間に枠が光るか。Finder でコピーして
+送ると中身について答えるか。**ファイルは `~/Downloads` に置いて試す**（daemon が読めるか）。(2) Finder から Composer へドロップし、重ねている間に枠が光るか。Finder でコピーして
 ⌘V でも付くか。(3) 20 MB を超えるファイルと zip で、理由が入力欄の上に出るか。(4) 応答の途中の「今すぐ送信」と
 「応答後に送信」で、添付が一緒に届くか。(5) 添付した後にファイルを消して送り、失敗の表示から本文と添付を戻せるか。
 (6) codex / claude の chat ではボタンが「画像」のままで、PDF を断るか。

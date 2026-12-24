@@ -839,12 +839,37 @@ impl ChatUiState {
             .unwrap_or_default()
     }
 
-    pub fn push_attached_image(
+    /// Composer に添付を足す唯一の口。件数と合計の上限に収まるものだけを足し、足せなかったものがあれば
+    /// その理由を返す（1 件が収まらなくても、後ろの収まるものは足す）。
+    pub fn add_attachments(
         &mut self,
         lane: &str,
         session_key: u32,
+        caps: &AttachCaps,
+        attachments: impl IntoIterator<Item = AttachedImage>,
+    ) -> Option<String> {
+        let mut first_error = None;
+        let mut refused = 0;
+        for attached in attachments {
+            if let Err(err) = self.push_attached_image(lane, session_key, caps, attached) {
+                first_error.get_or_insert(err);
+                refused += 1;
+            }
+        }
+        first_error.map(|err| match refused {
+            1 => err,
+            n => format!("{err}（ほか {} 件も添付していません）", n - 1),
+        })
+    }
+
+    fn push_attached_image(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        caps: &AttachCaps,
         mut img: AttachedImage,
     ) -> Result<(), String> {
+        caps.check_total(self.attached_images_for(lane, session_key), &img)?;
         let key = (lane.to_string(), session_key);
         let current_len = self
             .attached_images_by_session
@@ -5686,13 +5711,10 @@ impl VpShell {
         if !extraction.should_stop_propagation {
             return false;
         }
-        let mut final_error = extraction.error;
-        for img in extraction.images {
-            if let Err(err) = self.attach_within_total(lane, session, &caps, img) {
-                final_error.get_or_insert(err);
-                break;
-            }
-        }
+        let refused = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, extraction.images);
+        let final_error = extraction.error.or(refused);
         self.chat_ui
             .set_attachment_error(lane, session, final_error);
         if let Some(text) = extraction.text_to_insert {
@@ -6076,18 +6098,6 @@ impl VpShell {
         .detach();
     }
 
-    /// 1 発話の合計の上限を見てから足す。
-    fn attach_within_total(
-        &mut self,
-        lane: &str,
-        session: u32,
-        caps: &AttachCaps,
-        attached: AttachedImage,
-    ) -> Result<(), String> {
-        caps.check_total(self.chat_ui.attached_images_for(lane, session), &attached)?;
-        self.chat_ui.push_attached_image(lane, session, attached)
-    }
-
     fn apply_picked_images(
         &mut self,
         lane: &str,
@@ -6099,20 +6109,13 @@ impl VpShell {
             return;
         }
         let caps = self.session_attach_caps(lane, session);
-        let mut last_error: Option<String> = None;
-        for res in results {
-            match res {
-                Ok(img) => {
-                    if let Err(err) = self.attach_within_total(lane, session, &caps, img) {
-                        last_error = Some(err);
-                        break;
-                    }
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
+        let mut read_error = None;
+        let readable: Vec<_> = results
+            .into_iter()
+            .filter_map(|result| result.map_err(|err| read_error = Some(err)).ok())
+            .collect();
+        let refused = self.chat_ui.add_attachments(lane, session, &caps, readable);
+        let last_error = refused.or(read_error);
         self.chat_ui.set_attachment_error(lane, session, last_error);
         cx.notify();
     }
@@ -6593,18 +6596,13 @@ impl VpShell {
             .update(cx, |textarea, cx| {
                 textarea.set_text(failed.text, window, cx);
             });
-        let mut error = None;
-        for img in failed.images {
-            let preview_id = self.chat_ui.next_image_id;
-            if let Err(err) = self.chat_ui.push_attached_image(
-                lane,
-                session,
-                AttachedImage::from_wire_image(preview_id, format!("image-{preview_id}"), img),
-            ) {
-                error = Some(err);
-                break;
-            }
-        }
+        let caps = self.session_attach_caps(lane, session);
+        let images = failed
+            .images
+            .into_iter()
+            .zip(self.chat_ui.next_image_id..)
+            .map(|(img, id)| AttachedImage::from_wire_image(id, format!("image-{id}"), img));
+        let error = self.chat_ui.add_attachments(lane, session, &caps, images);
         self.chat_ui.set_attachment_error(lane, session, error);
         cx.notify();
     }
@@ -6635,10 +6633,11 @@ impl VpShell {
         input.update(cx, |textarea, cx| {
             textarea.set_text(item.text, window, cx);
         });
-        for img in item.images {
-            let _ = self.chat_ui.push_attached_image(lane, session, img);
-        }
-        self.chat_ui.set_attachment_error(lane, session, None);
+        let caps = self.session_attach_caps(lane, session);
+        let error = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, item.images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -6742,10 +6741,11 @@ impl VpShell {
         input.update(cx, |textarea, cx| {
             textarea.set_text(failed.text, window, cx);
         });
-        for img in failed.images {
-            let _ = self.chat_ui.push_attached_image(lane, session, img);
-        }
-        self.chat_ui.set_attachment_error(lane, session, None);
+        let caps = self.session_attach_caps(lane, session);
+        let error = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, failed.images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -7166,6 +7166,52 @@ mod tests {
         assert!(st.scroll_states_are_empty_for_test());
     }
 
+    /// 貼り付け・選択・ドロップ・復元のどの経路も、同じ上限を通る。
+    #[test]
+    fn add_attachments_enforces_total_and_count_and_reports_what_was_left_out() {
+        const MIB: usize = 1024 * 1024;
+        let caps = AttachCaps {
+            images: true,
+            files: Some(crate::daemon_wire::AttachmentSupportWire {
+                media_types: vec!["application/pdf".into()],
+                max_bytes: 20 * MIB as u64,
+                max_total_bytes: 30 * MIB as u64,
+            }),
+        };
+        let pdf = |name: &str, mib: usize| {
+            super::super::attachments::file_attachment(
+                0,
+                &PathBuf::from("/").join(name),
+                "application/pdf".into(),
+                mib * MIB,
+            )
+        };
+        let mut st = ChatUiState::default();
+        assert!(
+            st.add_attachments("a", 1, &caps, [pdf("a.pdf", 18)])
+                .is_none()
+        );
+        // 収まらない b を飛ばして、後ろの c は付く。
+        let error = st
+            .add_attachments("a", 1, &caps, [pdf("b.pdf", 15), pdf("c.pdf", 1)])
+            .unwrap();
+        assert!(
+            error.contains("b.pdf") && !error.contains("ほか"),
+            "{error}"
+        );
+        let names: Vec<_> = st
+            .attached_images_for("a", 1)
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(names, ["a.pdf", "c.pdf"]);
+
+        let many = (0..MAX_ATTACHED_IMAGES).map(|_| pdf("s.pdf", 0));
+        let error = st.add_attachments("a", 1, &caps, many).unwrap();
+        assert!(error.contains("ほか 1 件"), "{error}");
+        assert_eq!(st.attached_images_for("a", 1).len(), MAX_ATTACHED_IMAGES);
+    }
+
     #[test]
     fn chat_ui_state_isolates_attachments_and_errors_per_lane_and_session() {
         let mut st = ChatUiState::default();
@@ -7173,8 +7219,10 @@ mod tests {
             AttachedImage::new(0, name.into(), "image/png".into(), "AAAA".into(), 3, None)
         };
 
-        st.push_attached_image("lane-a", 1, make_img("a.png"))
-            .unwrap();
+        assert!(
+            st.add_attachments("lane-a", 1, &AttachCaps::images_only(), [make_img("a.png")])
+                .is_none()
+        );
         st.set_attachment_error("lane-a", 1, Some("err-a".into()));
 
         assert_eq!(st.attached_images_for("lane-a", 1).len(), 1);
@@ -7184,8 +7232,10 @@ mod tests {
         assert!(st.attached_images_for("lane-a", 2).is_empty());
 
         // Pushing another image allocates a strictly distinct ID even if input id was 0.
-        st.push_attached_image("lane-b", 1, make_img("b.png"))
-            .unwrap();
+        assert!(
+            st.add_attachments("lane-b", 1, &AttachCaps::images_only(), [make_img("b.png")])
+                .is_none()
+        );
         assert_ne!(
             st.attached_images_for("lane-a", 1)[0].id,
             st.attached_images_for("lane-b", 1)[0].id
