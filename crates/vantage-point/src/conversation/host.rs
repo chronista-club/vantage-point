@@ -110,6 +110,7 @@ pub struct ClaudeHost {
     // SessionInit は一度しか流れず transcript にも無いため、GUI 再接続用に保持する。
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
     context: ContextLink,
+    query_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Context の最新値と、取り直しの合図。
@@ -140,6 +141,7 @@ impl ContextLink {
 #[derive(Clone)]
 pub struct ClaudeConfigHandle {
     context: ContextLink,
+    query_gate: Arc<tokio::sync::Mutex<()>>,
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
@@ -295,7 +297,8 @@ impl ClaudeConfigHandle {
     }
 
     async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
-        self.send_control_within(request, CONTROL_REQUEST_TIMEOUT)
+        let (request_id, rx) = self.begin_control(request).await?;
+        self.await_control(&request_id, rx, CONTROL_REQUEST_TIMEOUT)
             .await
     }
 
@@ -314,24 +317,32 @@ impl ClaudeConfigHandle {
     }
 
     /// stdin が詰まった host でも時間内に戻る。書き込みは別 task に預けて最後まで走らせる:
-    /// 途中で捨てると stdin に半端な行が残り、次の発話まで壊れる。
+    /// 途中で捨てると stdin に半端な行が残り、次の発話まで壊れる。書き終わるまで次の問い合わせは始めないので、
+    /// 詰まった host に溜まる task は 1 つだけ。
     async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
         let handle = self.clone();
-        let sent =
-            tokio::spawn(async move { handle.send_control_within(request, QUERY_TIMEOUT).await });
-        match tokio::time::timeout(QUERY_TIMEOUT, sent).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => Err(format!("Claude への問い合わせが落ちました: {e}")),
-            Err(_) => Err("Claude が時間内に答えません".to_string()),
-        }
+        let exchange = async move {
+            let writing = handle.query_gate.clone().lock_owned().await;
+            tokio::spawn(async move {
+                let sent = handle.begin_control(request).await;
+                drop(writing);
+                let (request_id, rx) = sent?;
+                handle.await_control(&request_id, rx, QUERY_TIMEOUT).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Claude への問い合わせが落ちました: {e}")))
+        };
+        tokio::time::timeout(QUERY_TIMEOUT, exchange)
+            .await
+            .unwrap_or_else(|_| Err("Claude が時間内に答えません".to_string()))
     }
 
-    async fn send_control_within(
+    async fn await_control(
         &self,
-        request: serde_json::Value,
+        request_id: &str,
+        rx: ControlReceiver,
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value, String> {
-        let (request_id, rx) = self.begin_control(request).await?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("Claude engine が終了しました".to_string()),
@@ -339,7 +350,7 @@ impl ClaudeConfigHandle {
                 self.pending_controls
                     .lock()
                     .expect("pending_controls lock")
-                    .remove(&request_id);
+                    .remove(request_id);
                 Err("Claude の設定応答がタイムアウトしました".to_string())
             }
         }
@@ -791,6 +802,7 @@ impl ClaudeHost {
             exited,
             session_init,
             context,
+            query_gate: Arc::default(),
         };
         // 休眠中に VP で変えた名前を渡す。
         host.config_handle().spawn_title_sync();
@@ -806,7 +818,11 @@ impl ClaudeHost {
                         *handle.context.latest() = Some(context);
                         let _ = tx.send(event);
                     }
-                    Err(e) => tracing::debug!("conversation: Context の内訳を取れず: {e}"),
+                    Err(e) => {
+                        // 取れなかった後に前の turn の値を配り直すと、turn 完了で進んだゲージが戻る。
+                        *handle.context.latest() = None;
+                        tracing::debug!("conversation: Context の内訳を取れず: {e}");
+                    }
                 }
             }
         });
@@ -830,6 +846,7 @@ impl ClaudeHost {
             catalog: self.catalog.clone(),
             session_init: self.session_init.clone(),
             context: self.context.clone(),
+            query_gate: self.query_gate.clone(),
             init_ready: self.init_ready.clone(),
             exited: self.exited.clone(),
         }
@@ -1195,6 +1212,43 @@ fn handle_control_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// stdin を読まない host に聞き続けても、待つ task と未決の要求を溜めない。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queries_to_a_stuck_host_give_up_without_piling_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::test_env::state_dir_async().await;
+        let script = state.path().join("stuck-claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$*\" in *--input-format*) exec sleep 60 ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = Arc::new(
+            ClaudeHost::spawn(ClaudeHostConfig {
+                cwd: state.path().to_string_lossy().into_owned(),
+                repo: "stuck".into(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                resume_session_id: None,
+                settings: Default::default(),
+                claude_cli_path: Some(script.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        );
+        let writer = host.clone();
+        let blocked = tokio::spawn(async move { writer.submit(&"x".repeat(1 << 20)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let handle = host.config_handle();
+        let (a, b, c) = tokio::join!(handle.get_usage(), handle.get_usage(), handle.get_usage());
+        assert!(a.is_err() && b.is_err() && c.is_err());
+        assert_eq!(host.pending_controls.lock().unwrap().len(), 1);
+        assert!(!blocked.is_finished(), "stdin は詰まったまま");
+        blocked.abort();
+    }
 
     fn tail_after(lines: &[&str]) -> InFlight {
         let mut translator = ClaudeTranslator::new();

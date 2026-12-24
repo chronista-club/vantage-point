@@ -334,7 +334,8 @@ async fn claude_live_or_command(
                 let config = read_claude_config(path).await;
                 let usage = parse::claude_from_get_usage(&body, config.as_ref());
                 match usage.error {
-                    None => return usage,
+                    None if !usage.windows.is_empty() => return usage,
+                    None => "窓がありません".to_string(),
                     Some(e) => e,
                 }
             }
@@ -735,8 +736,15 @@ done
     async fn live_host_failure_falls_back_to_the_cli() {
         let state = crate::test_env::state_dir_async().await;
         let error = r#"printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Unsupported"}}\n' "$rid""#;
+        let no_windows = r#"printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits":{}}}}\\n' "$rid""#;
         let no_limits = r#"printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid""#;
-        for reply in [None, Some(error), Some(no_limits), Some("exit 0")] {
+        for reply in [
+            None,
+            Some(error),
+            Some(no_limits),
+            Some(no_windows),
+            Some("exit 0"),
+        ] {
             let dir = tempfile::tempdir_in(state.path()).unwrap();
             let host = fake_host(dir.path(), reply);
             let hosts = super::super::live::LiveClaudeHosts::new();

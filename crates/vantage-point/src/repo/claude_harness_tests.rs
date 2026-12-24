@@ -37,6 +37,7 @@ while IFS= read -r line; do
       frame "$t"
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
     *'"subtype":"get_context_usage"'*)
+      [ -f '@DIR@/context-error' ] && printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"busy"}}\n' "$rid" && continue
       [ -f '@DIR@/context.json' ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/context.json')" ;;
     *'"subtype":"set_model"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid" ;;
@@ -519,6 +520,35 @@ async fn context_arrives_before_the_first_turn_and_after_each_turn() {
         .unwrap();
     engine.set_model(Some("haiku")).await.unwrap();
     assert_context(&feed.next("context_usage").await, 400, 200);
+}
+
+/// 取り直しに失敗したら、前の turn の値を開き直した GUI に配らない。
+#[tokio::test]
+async fn stale_context_is_not_replayed_after_a_failed_refresh() {
+    let rig = Rig::new("ctxstale").await;
+    std::fs::write(rig.dir.join("context.json"), context_response(300, 900)).unwrap();
+    let mut feed = start_with_feed(&rig).await;
+    feed.next("context_usage").await;
+    std::fs::write(rig.dir.join("context-error"), "").unwrap();
+    std::fs::write(
+        rig.dir.join("turn.jsonl"),
+        concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+    feed.next("turn_completed").await;
+    rig.settle().await;
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    feed.next("replay_end").await;
+    while let Ok((_, message)) = feed.0.try_recv() {
+        let message = serde_json::to_value(message).unwrap();
+        assert_ne!(message["event"]["kind"], "context_usage", "{message}");
+    }
 }
 
 /// `get_context_usage` を知らない CLI では、従来どおり turn 完了の値だけが届く。

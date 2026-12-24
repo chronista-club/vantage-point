@@ -382,18 +382,24 @@ async fn route_context(
     lane: &str,
     session: crate::lane::session_registry::SessionKey,
 ) {
-    let Some(context) = state.lane_pool.read().await.chat_context(addr, session) else {
-        return;
-    };
-    state
-        .topic_router
-        .route(crate::protocol::RepoMessage::ConversationEvent {
-            lane: lane.to_string(),
-            session,
-            event: context.event(),
-            context_breakdown: context.categories,
-        })
-        .await;
+    let mut sent = None;
+    // 読んでから流すまでに live の新しい値が先に届くと、古い値が最後に残る。変わっていれば流し直す。
+    loop {
+        let latest = state.lane_pool.read().await.chat_context(addr, session);
+        let Some(context) = latest.filter(|latest| sent.as_ref() != Some(latest)) else {
+            return;
+        };
+        state
+            .topic_router
+            .route(crate::protocol::RepoMessage::ConversationEvent {
+                lane: lane.to_string(),
+                session,
+                event: context.event(),
+                context_breakdown: context.categories.clone(),
+            })
+            .await;
+        sent = Some(context);
+    }
 }
 
 async fn route_conversation(

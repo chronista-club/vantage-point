@@ -75,9 +75,11 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   `context_breakdown` に載せる。共有語彙（`vendor/agent-chat`）には Claude 固有の内訳を足さない。
   vp-app は受信時に内訳を event の中へ移し、`ChatState` が合計と一緒に畳む。
 - **開き直し**: `ClaudeHost` が最新値を持ち、replay の列を流し終えた後に配り直す（`ReplayStart` が内訳を消すため）。
+  流す間に最新値が進んでいれば流し直す。
 - **分母を揃える**: `TurnCompleted.context_window`（`modelUsage.contextWindow`）は、最新値があればその分母に置き換える。
   揃えないと turn のたびに針が動く。`set_model` の成功で最新値を捨て、前の model の分母を使わない。
-- **未対応の CLI / 失敗**: 応答待ちは 5 秒。取れなければ従来どおり `TurnCompleted` の値だけで動き、内訳は出ない。
+- **未対応の CLI / 失敗**: 応答待ちは 5 秒。取れなければ持っていた最新値を捨て、従来どおり
+  `TurnCompleted` の値だけで動く（内訳は出ない）。
 
 ## やってはいけない
 
