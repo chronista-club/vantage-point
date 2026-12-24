@@ -1,4 +1,4 @@
-//! 稼働中の `ClaudeHost` へ turn を起こさずに問い合わせる RPC（`@` / `/` の候補、MCP の状態と操作）。
+//! 稼働中の `ClaudeHost` へ turn を起こさずに問い合わせる RPC（`@` / `/` の候補、MCP の状態と操作、背景の shell）。
 use serde_json::{Value, json};
 
 use super::lane::LaneAddress;
@@ -30,11 +30,11 @@ async fn live_host(
         .ok_or_else(|| "Claude が起動していません（メッセージを送ると再開します）".to_string())
 }
 
-fn server_name<'a>(method: &str, payload: &'a Value) -> Result<&'a str, String> {
-    payload["server"]
+fn required<'a>(method: &str, payload: &'a Value, key: &str) -> Result<&'a str, String> {
+    payload[key]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("{method}: server 未指定"))
+        .ok_or_else(|| format!("{method}: {key} 未指定"))
 }
 
 pub(crate) async fn handle_file_suggestions(
@@ -71,7 +71,7 @@ pub(crate) async fn handle_mcp_reconnect(
     payload: Value,
 ) -> Result<Value, String> {
     let method = "conversation_mcp_reconnect";
-    let server = server_name(method, &payload)?;
+    let server = required(method, &payload, "server")?;
     let host = live_host(state, method, &payload).await?;
     host.mcp_reconnect(server).await?;
     Ok(json!({ "status": "ok" }))
@@ -79,11 +79,26 @@ pub(crate) async fn handle_mcp_reconnect(
 
 pub(crate) async fn handle_mcp_toggle(state: &RepoState, payload: Value) -> Result<Value, String> {
     let method = "conversation_mcp_toggle";
-    let server = server_name(method, &payload)?;
+    let server = required(method, &payload, "server")?;
     let enabled = payload["enabled"]
         .as_bool()
         .ok_or_else(|| format!("{method}: enabled 未指定"))?;
     let host = live_host(state, method, &payload).await?;
     host.mcp_toggle(server, enabled).await?;
+    Ok(json!({ "status": "ok" }))
+}
+
+pub(crate) async fn handle_task_output(state: &RepoState, payload: Value) -> Result<Value, String> {
+    let method = "conversation_task_output";
+    let task_id = required(method, &payload, "task_id")?;
+    let host = live_host(state, method, &payload).await?;
+    Ok(json!(host.task_output(task_id).await?))
+}
+
+pub(crate) async fn handle_task_stop(state: &RepoState, payload: Value) -> Result<Value, String> {
+    let method = "conversation_task_stop";
+    let task_id = required(method, &payload, "task_id")?;
+    let host = live_host(state, method, &payload).await?;
+    host.stop_task(task_id).await?;
     Ok(json!({ "status": "ok" }))
 }

@@ -1,4 +1,4 @@
-//! 稼働中の Claude への問い合わせ（`@` / `/` の候補、MCP）と、composer の `@` 補完ポップアップ。
+//! 稼働中の Claude への問い合わせ（`@` / `/` の候補、MCP。背景の shell は [`super::claude_tasks`]）と、composer の `@` 補完ポップアップ。
 
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use super::slash::parse_engine_commands;
 use super::view::ChatPaneKey;
 use crate::ui::VpShell;
 
-const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// daemon は MCP の接続を 40 秒まで待つ。先に諦めて理由を失わない長さにする。
 const MCP_ACTION_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -52,7 +52,7 @@ fn byte_to_utf16(text: &str, byte: usize) -> usize {
 }
 
 impl VpShell {
-    fn claude_request(
+    pub(super) fn claude_request(
         &self,
         (lane, session): &ChatPaneKey,
         method: &'static str,

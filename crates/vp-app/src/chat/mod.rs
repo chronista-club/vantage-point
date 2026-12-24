@@ -11,6 +11,7 @@
 //! - [`slash`]: Composer 先頭 `/` の Slash Commands 補完（純粋ロジック）。
 //! - [`at_mention`]: Composer の `@` ファイル補完（純粋ロジック）。
 //! - [`claude_control`]: 稼働中の Claude への問い合わせ（`@` / `/` の候補、MCP）と `@` 補完の描画。
+//! - [`claude_tasks`]: Claude の状態行・turn の要約・背景 Bash の dock。
 //! - [`mcp_panel`]: Engine Control Strip の MCP パネル。
 //! - [`engine_strip`]: Composer 直上の Engine Control Strip（Context スピードメーター +
 //!   engine 設定チップ + その場で上に開く選択肢）。
@@ -24,6 +25,7 @@
 pub mod at_mention;
 pub mod attachments;
 pub(crate) mod claude_control;
+pub mod claude_tasks;
 pub mod composer_input;
 pub mod engine_strip;
 pub mod guided_button;

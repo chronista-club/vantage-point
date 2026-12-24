@@ -233,6 +233,7 @@ async fn replay_once(
         );
         route_conversation(state, lane, resolved.key, events).await;
         route_pending_interactions(state, addr, lane, resolved.key).await;
+        route_running_shells(state, addr, lane, resolved.key).await;
         // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
         state
             .lane_pool
@@ -272,6 +273,7 @@ async fn replay_once(
     let count = events.len();
     route_conversation(state, lane, resolved.key, events).await;
     route_pending_interactions(state, addr, lane, resolved.key).await;
+    route_running_shells(state, addr, lane, resolved.key).await;
     // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
     state
         .lane_pool
@@ -412,6 +414,24 @@ async fn route_pending_interactions(
     route_conversation(state, lane, session, sent.clone()).await;
     let closed = closed_since(&sent, &pending().await);
     route_conversation(state, lane, session, closed).await;
+}
+
+/// 走っている shell は transcript に載らないので、`ReplayStart` で一覧を消した client に配り直す。
+///
+/// 配る間に終わった shell は、終わりの event が先に届き得る。順序は client が見分ける
+/// （終わった task を `running` に戻さない）。
+async fn route_running_shells(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+) {
+    let shells = state
+        .lane_pool
+        .read()
+        .await
+        .chat_running_shells(addr, session);
+    route_conversation(state, lane, session, shells).await;
 }
 
 /// `sent` のうち、もう待っていない要求を閉じる event。

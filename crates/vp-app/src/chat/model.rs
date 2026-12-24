@@ -1410,6 +1410,8 @@ pub struct ChatState {
     /// Context の内訳（engine が報告した時だけ）。
     pub context_breakdown: Vec<ContextCategory>,
     pub now_line: Option<String>,
+    /// Claude の今だけの状態（状態行・背景の shell）。
+    pub claude_live: super::claude_tasks::ClaudeLive,
     pub replaying: bool,
     /// Monotonic counter incremented each time a bulk history load completes
     /// (`replay_end` or `codex_history`), used by the UI to snap to bottom.
@@ -2123,6 +2125,9 @@ impl ChatState {
             return;
         }
 
+        if self.claude_live.fold(kind, ev) {
+            return;
+        }
         if matches!(
             kind,
             "turn_completed" | "error" | "engine_exited" | "replay_start"
