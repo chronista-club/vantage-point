@@ -2712,18 +2712,15 @@ mod tests {
         use crate::repo::state::{RepoState, build_test_app_state};
         use crate::repo::unison_server::dispatch_repo_method;
 
-        /// agy の session を 1 つ持つ state。engine は偽の agent。
-        async fn agy_chat_state(
-            name: &str,
-            script: Script,
-        ) -> (Arc<RepoState>, LaneAddress, FakeAgent) {
+        /// `agent` の chat の session を 1 つ持つ state。engine は居ない。
+        async fn chat_state(name: &str, agent: &str) -> (Arc<RepoState>, LaneAddress) {
             let state = build_test_app_state().await;
             let address = LaneAddress::sub("vp", name);
             state.lane_pool.write().await.insert(LaneInfo {
                 id: Default::default(),
                 address: address.clone(),
                 state: LaneState::Running,
-                agent: "agy".to_string(),
+                agent: agent.to_string(),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
                 pid: None,
                 cwd: std::env::temp_dir().to_string_lossy().to_string(),
@@ -2741,6 +2738,15 @@ mod tests {
                 .await
                 .set_session_mode(&address, 1, crate::lane::session_registry::SessionMode::Gui)
                 .unwrap();
+            (state, address)
+        }
+
+        /// agy の session を 1 つ持つ state。engine は偽の agent。
+        async fn agy_chat_state(
+            name: &str,
+            script: Script,
+        ) -> (Arc<RepoState>, LaneAddress, FakeAgent) {
+            let (state, address) = chat_state(name, "agy").await;
             let (agent, connector) = FakeAgent::new(script);
             let host = AcpAgentHost::spawn_with(
                 AcpHostConfig {
@@ -2810,6 +2816,32 @@ mod tests {
                 "{uri}"
             );
             assert_eq!(blocks[3]["data"], "AAAA");
+        }
+
+        /// agy 以外の engine へのファイルは、捨てて本文だけを送ることも、engine を起こすこともせずに断る。
+        #[tokio::test]
+        async fn conversation_submit_refuses_files_for_other_engines() {
+            let _state_dir = crate::test_env::state_dir_async().await;
+            let (state, address) = chat_state("codexfiles", "codex").await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.pdf");
+            std::fs::write(&path, b"x").unwrap();
+            let error = dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                serde_json::json!({
+                    "lane": address.to_string(), "session": 1, "prompt": "読んで",
+                    "files": [{"path": path, "media_type": "application/pdf"}],
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("codex はファイルの添付に対応していません"),
+                "{error}"
+            );
+            let pool = state.lane_pool.read().await;
+            assert!(pool.chat_engine_sessions(&address).is_empty());
         }
 
         /// ファイルと一緒の画像も、送る前に能力を見る（送ってから断られると engine の作り直しになる）。

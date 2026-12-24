@@ -247,6 +247,15 @@ pub fn pending_label(attachments: &[AttachedImage]) -> String {
     }
 }
 
+/// 読めなかった理由と、上限で外した理由の両方を 1 つの表示にする。
+#[must_use]
+pub fn join_errors(read: Option<String>, refused: Option<String>) -> Option<String> {
+    match (read, refused) {
+        (Some(read), Some(refused)) => Some(format!("{read}\n{refused}")),
+        (read, refused) => read.or(refused),
+    }
+}
+
 /// daemon の `conversation_submit` の payload。中身を持つ画像は `images`、path だけのファイルは `files` に分ける。
 #[must_use]
 pub fn submit_payload(
@@ -432,6 +441,14 @@ mod tests {
         // 上限の 2 件に、超えたことを知らせる 1 件を足した所で止まる。
         assert_eq!(ok(2), (5, 3));
         assert_eq!(ok(10), (6, 4));
+    }
+
+    #[test]
+    fn both_reasons_are_shown() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(join_errors(some("zip"), some("合計")), some("zip\n合計"));
+        assert_eq!(join_errors(None, some("合計")), some("合計"));
+        assert_eq!(join_errors(None, None), None);
     }
 
     #[test]

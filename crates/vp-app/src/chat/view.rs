@@ -27,7 +27,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
 };
 
-use super::attachments::{AttachCaps, chip_icon, pending_label, sent_label};
+use super::attachments::{AttachCaps, chip_icon, join_errors, pending_label, sent_label};
 use super::guided_button::{GuidedButton, GuidedVariant};
 use super::interaction_cards::{
     ChoiceDisplay, ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col,
@@ -860,6 +860,20 @@ impl ChatUiState {
             1 => err,
             n => format!("{err}（ほか {} 件も添付していません）", n - 1),
         })
+    }
+
+    /// 失敗した発話を Composer へ戻してよいか。戻す側と今の Composer の両方に添付がある時は、上限で入りきらない
+    /// 分の行き場が無くなるので断り、案内を出す（失敗した発話は残るので、添付を外してから戻せる）。
+    fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
+        let ok = restoring == 0 || self.attached_images_for(lane, session_key).is_empty();
+        if !ok {
+            self.set_attachment_error(
+                lane,
+                session_key,
+                Some("入力欄の添付を外すと、送れなかった発話を戻せます".to_string()),
+            );
+        }
+        ok
     }
 
     fn push_attached_image(
@@ -5714,7 +5728,7 @@ impl VpShell {
         let refused = self
             .chat_ui
             .add_attachments(lane, session, &caps, extraction.images);
-        let final_error = extraction.error.or(refused);
+        let final_error = join_errors(extraction.error, refused);
         self.chat_ui
             .set_attachment_error(lane, session, final_error);
         if let Some(text) = extraction.text_to_insert {
@@ -6115,7 +6129,7 @@ impl VpShell {
             .filter_map(|result| result.map_err(|err| read_error = Some(err)).ok())
             .collect();
         let refused = self.chat_ui.add_attachments(lane, session, &caps, readable);
-        let last_error = refused.or(read_error);
+        let last_error = join_errors(read_error, refused);
         self.chat_ui.set_attachment_error(lane, session, last_error);
         cx.notify();
     }
@@ -6583,6 +6597,17 @@ impl VpShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let restoring = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|m| m.get(&session))
+            .and_then(|st| st.submission.as_ref().map(|s| s.images.len()))
+            .unwrap_or(0);
+        if !self.chat_ui.may_restore(lane, session, restoring) {
+            cx.notify();
+            return;
+        }
         let Some(failed) = self
             .ui
             .chat_models
@@ -6728,6 +6753,17 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let restoring = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|m| m.get(&session))
+            .and_then(|st| st.failed_codex_input.as_ref().map(|s| s.images.len()))
+            .unwrap_or(0);
+        if !self.chat_ui.may_restore(lane, session, restoring) {
+            cx.notify();
+            return;
+        }
         let Some(failed) = self
             .ui
             .chat_models
@@ -7210,6 +7246,31 @@ mod tests {
         let error = st.add_attachments("a", 1, &caps, many).unwrap();
         assert!(error.contains("ほか 1 件"), "{error}");
         assert_eq!(st.attached_images_for("a", 1).len(), MAX_ATTACHED_IMAGES);
+    }
+
+    /// 送れなかった発話は、添付の残る Composer へは戻さない（入りきらない添付を失わない）。
+    #[test]
+    fn restore_waits_until_the_composer_has_no_attachments() {
+        let mut st = ChatUiState::default();
+        let image = AttachedImage::new(
+            0,
+            "a.png".into(),
+            "image/png".into(),
+            "AAAA".into(),
+            3,
+            None,
+        );
+        assert!(st.may_restore("a", 1, 2));
+        st.add_attachments("a", 1, &AttachCaps::images_only(), [image]);
+        assert!(!st.may_restore("a", 1, 2));
+        assert!(st.attachment_error_for("a", 1).is_some());
+        assert!(
+            st.may_restore("a", 1, 0),
+            "本文だけの発話は今までどおり戻せる"
+        );
+        let id = st.attached_images_for("a", 1)[0].id;
+        st.remove_attached_image_for("a", 1, id);
+        assert!(st.may_restore("a", 1, 2));
     }
 
     #[test]
