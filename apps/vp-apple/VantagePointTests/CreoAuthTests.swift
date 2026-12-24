@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import VantagePoint
 
@@ -52,6 +53,19 @@ private actor FakeTokenEndpoint {
     }
 }
 
+/// 保存の途中で割り込みを起こす。割り込みが actor の順番待ちに並ぶまで、保存を終えない。
+private final class InterruptingStore: SecretStore {
+    let inner = MemorySecretStore()
+    let onSave = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    func load(_ key: String) throws -> Data? { try inner.load(key) }
+    func save(_ data: Data, for key: String) throws {
+        try inner.save(data, for: key)
+        onSave.withLock { $0 }?()
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    func remove(_ key: String) throws { try inner.remove(key) }
+}
+
 @Suite struct CreoAuthTests {
     private func make(_ replies: [(Int, String)], stored: TokenSet?) -> (CreoAuth, FakeTokenEndpoint, MemorySecretStore) {
         let endpoint = FakeTokenEndpoint(replies), store = MemorySecretStore()
@@ -85,6 +99,18 @@ private actor FakeTokenEndpoint {
         try await auth.signOut()
         await #expect(throws: (any Error).self) { try await pending.value }
         #expect(try store.load(CreoAuth.secretKey) == nil)
+        #expect(await !auth.isSignedIn)
+    }
+
+    /// 更新が保存まで終わり、待っている側が動き出す前にサインアウトが入る。
+    @Test func signOutBetweenRefreshAndItsWaitersWithholdsTheToken() async throws {
+        let store = InterruptingStore()
+        try store.inner.save(JSONEncoder().encode(stale), for: CreoAuth.secretKey)
+        let endpoint = FakeTokenEndpoint([(200, #"{"access_token":"new","expires_in":3600}"#)])
+        let auth = CreoAuth(config: .creoID, secrets: store, post: { try await endpoint.post($0) })
+        store.onSave.withLock { $0 = { Task(priority: .high) { try await auth.signOut() } } }
+        let waiters = (0..<4).map { _ in Task { try await auth.accessToken() } }
+        for waiter in waiters { await #expect(throws: (any Error).self) { try await waiter.value } }
         #expect(await !auth.isSignedIn)
     }
 

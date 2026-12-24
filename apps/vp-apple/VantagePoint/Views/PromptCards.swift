@@ -93,9 +93,8 @@ struct PromptCardView: View {
             MarkdownView(text: plan)
         } else {
             Text(permission.displayName ?? permission.toolName).font(.footnote.bold())
-            // 許可の判断材料なので、省略せず全部見せる。
-            CodeText(text: permission.input["command"]?.string ?? permission.input.displayText)
         }
+        if !permission.details.isEmpty { CodeText(text: permission.details) }
         HStack {
             WideButton(title: "拒否", isPrimary: false) { store.respond(card.requestID, .deny, summary: "拒否しました") }
             WideButton(title: permission.isPlan ? "この計画で進める" : "許可") { store.respond(card.requestID, .allow, summary: "許可しました") }

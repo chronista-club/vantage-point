@@ -158,6 +158,24 @@ private actor ScriptedSession: WorldSession {
         try await until { store.conversation?.prompt("q")?.phase == expected }
     }
 
+    /// lane の状態と codex の一覧は、別の channel なのでどちらが先に届くか決まっていない。
+    @Test(arguments: [true, false]) func undeliveredAsyncAnswerComesBack(lanesFirst: Bool) async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        let list = json(#"{"kind":"codex_interactions","requests":[{"request_id":"codex-async:1","kind":"async_question","title":"","details":"","questions":[],"blocking":false,"can_accept":true}]}"#)
+        session.sink.yield(.conversation(target, list))
+        try await until { store.conversation?.codexInteractions.count == 1 }
+        store.respond("codex-async:1", .answer(["0": "A"]), summary: "")
+        try await until { await session.isWaiting }
+        await session.release(SessionError.unconfirmed("切断"))
+        try await until { await session.reconnects == 1 }
+        #expect(store.conversation?.codexInteractions.first?.phase == .checking)
+        session.sink.yield(.link(.online))
+        let updates: [WorldUpdate] = [.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "waiting")]), .conversation(target, list)]
+        for update in lanesFirst ? updates : updates.reversed() { session.sink.yield(update) }
+        try await until { store.lanes.count == 1 && store.conversation?.codexInteractions.first?.phase == .open }
+    }
+
     @Test func draftsDoNotLeakIntoAnotherWorld() async throws {
         let (store, _) = try await opened()
         store.draft = "w の言葉"

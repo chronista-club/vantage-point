@@ -77,7 +77,7 @@ actor CreoAuth {
     }
 
     private func refresh(_ current: TokenSet) async throws -> TokenSet {
-        if let refreshing { return try await refreshing.value }
+        if let refreshing { return try await value(of: refreshing) }
         guard let refreshToken = current.refreshToken else {
             try signOut()
             throw Failure.signInRequired
@@ -104,7 +104,15 @@ actor CreoAuth {
         }
         refreshing = task
         defer { if generation == mine { refreshing = nil } }
-        return try await task.value
+        return try await value(of: task)
+    }
+
+    /// 更新が終わってからここへ戻るまでの間に、サインアウトが入りうる。その時は token を渡さない。
+    private func value(of task: Task<TokenSet, any Error>) async throws -> TokenSet {
+        let mine = generation
+        let fresh = try await task.value
+        guard generation == mine else { throw CancellationError() }
+        return fresh
     }
 
     private func save(_ fresh: TokenSet) throws {

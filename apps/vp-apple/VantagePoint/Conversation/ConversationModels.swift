@@ -46,6 +46,20 @@ struct PermissionPrompt: Sendable, Equatable {
     var input: JSONValue
     /// 計画の承認。許可した後に permission mode を default へ戻す（vp-app と同じ）。
     var isPlan: Bool { toolName == "ExitPlanMode" }
+
+    /// 承認の判断材料。読みやすい項目を先に出し、残りの指定（sandbox の無効化など）も隠さない。
+    var details: String {
+        guard case .object(var rest) = input else { return input.displayText }
+        var parts: [String] = []
+        // 計画の本文は Markdown で別に見せる。
+        if isPlan { rest["plan"] = nil }
+        if let command = rest["command"]?.string {
+            parts.append(command)
+            rest["command"] = nil
+        }
+        if !rest.isEmpty { parts.append(JSONValue.object(rest).displayText) }
+        return parts.joined(separator: "\n\n")
+    }
 }
 
 struct PromptCard: Sendable, Equatable {

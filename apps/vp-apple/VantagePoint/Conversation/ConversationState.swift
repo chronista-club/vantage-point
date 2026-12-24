@@ -253,8 +253,11 @@ struct ConversationState: Sendable, Equatable {
             }
             items[i].kind = .prompt(card)
         }
-        guard decidesUnconfirmed else { return }
-        if !stillRequesting { codexInteractions.removeAll { $0.phase == .checking } }
+    }
+
+    /// 繋ぎ直した後の codex の一覧に、まだ載っている要求には回答が届いていない（届いていれば一覧から消える）。
+    /// 非同期質問は lane の状態に現れないので、codex は一覧だけで決める。
+    mutating func reopenUndeliveredCodexAnswers() {
         for i in codexInteractions.indices where codexInteractions[i].phase == .checking {
             codexInteractions[i].phase = .open
             codexInteractions[i].error = Self.notDelivered

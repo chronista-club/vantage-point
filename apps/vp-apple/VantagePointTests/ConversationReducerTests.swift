@@ -218,7 +218,9 @@ private func state(_ events: [String]) -> ConversationState {
         let again = s.beginResponse("codex:1", summary: "")
         s.apply(json(snapshot))
         #expect(s.codexInteractions.first?.phase == .checking)
-        s.settlePrompts(stillRequesting: true, decidesUnconfirmed: true)
+        s.settlePrompts(stillRequesting: false, decidesUnconfirmed: true)
+        #expect(s.codexInteractions.first?.phase == .checking, "非同期質問は lane の状態に現れないので、それでは決めない")
+        s.reopenUndeliveredCodexAnswers()
         #expect(first && !again && s.codexInteractions.first?.phase == .open && s.codexInteractions.first?.error != nil)
     }
 
@@ -234,5 +236,13 @@ private func state(_ events: [String]) -> ConversationState {
         let s = state([#"{"kind":"codex_interactions","requests":[{"request_id":"codex:1","kind":"mcp_elicitation","title":"MCP サーバーからの手続き","details":"","questions":[],"blocking":true,"can_accept":true,"elicitation":{"server_name":"docs","message":"Allow Search?","url":null,"fields":[]}}]}"#])
         #expect(s.codexInteractions.first?.details == "docs: Allow Search?")
         #expect(s.codexInteractions.first?.needsForm == false)
+    }
+
+    @Test func permissionShowsEveryRequestedOption() {
+        let s = state([#"{"kind":"permission_request","request_id":"p","tool_name":"Bash","input":{"command":"make","dangerouslyDisableSandbox":true}}"#])
+        let text = s.prompt("p")?.permission?.details ?? ""
+        #expect(text.hasPrefix("make\n") && text.contains("dangerouslyDisableSandbox"))
+        let plan = state([#"{"kind":"permission_request","request_id":"p","tool_name":"ExitPlanMode","input":{"plan":"計画"}}"#])
+        #expect(plan.prompt("p")?.permission?.details == "")
     }
 }

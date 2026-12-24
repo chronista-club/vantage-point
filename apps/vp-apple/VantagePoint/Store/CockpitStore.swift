@@ -328,6 +328,9 @@ final class CockpitStore {
         case .conversation(let target, let event):
             conversations[target, default: ConversationState()].apply(event)
             if event["kind"]?.string == "replay_end" { settlePrompts(target) }
+            if event["kind"]?.string == "codex_interactions", canDecideUnconfirmed(target) {
+                conversations[target]?.reopenUndeliveredCodexAnswers()
+            }
             if event["kind"]?.string == "turn_completed", target == self.target { Task { await refreshBoard() } }
         case .notChat(let target):
             if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
@@ -339,8 +342,11 @@ final class CockpitStore {
         guard freshRepos.contains(target.repoPath),
               let session = lanes.first(where: { $0.key == target.laneKey })?.sessions.first(where: { $0.key == target.session }) else { return }
         conversations[target]?.settlePrompts(
-            stillRequesting: session.phase == "requesting", decidesUnconfirmed: connectionSerial > unconfirmedSince[target] ?? 0)
+            stillRequesting: session.phase == "requesting", decidesUnconfirmed: canDecideUnconfirmed(target))
     }
+
+    /// 届いたか分からない回答は、それを送った接続より後の接続で得た状態だけで決める。
+    private func canDecideUnconfirmed(_ target: ConversationTarget) -> Bool { connectionSerial > unconfirmedSince[target] ?? 0 }
 
     // MARK: - Lane と session
 
