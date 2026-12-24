@@ -112,10 +112,14 @@ fn abandoned_branch_indices(entries: &[Value]) -> std::collections::HashSet<usiz
 }
 
 fn line_to_events(v: &Value) -> Vec<ConversationEvent> {
-    if v.get("isSidechain").and_then(Value::as_bool) == Some(true)
-        || v.get("isMeta").and_then(Value::as_bool) == Some(true)
-    {
+    if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return Vec::new();
+    }
+    if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return synthetic_text(v)
+            .and_then(user_text_event)
+            .into_iter()
+            .collect();
     }
     let Some(content) = v.pointer("/message/content") else {
         return Vec::new();
@@ -125,6 +129,20 @@ fn line_to_events(v: &Value) -> Vec<ConversationEvent> {
         Some("user") => user_events(content, is_human_prompt(v)),
         _ => Vec::new(),
     }
+}
+
+/// VP が `isSynthetic` で流し込んだ発話（wire / nudge）の本文。CLI は `isMeta` にして目印の行を前置する。
+fn synthetic_text(v: &Value) -> Option<&str> {
+    const CLI_MARKER: &str = "[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]\n";
+    if v.get("type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let content = v.pointer("/message/content")?;
+    let text = content.as_str().or_else(|| {
+        let blocks = content.as_array()?;
+        blocks.iter().find_map(|b| b.get("text")?.as_str())
+    })?;
+    text.strip_prefix(CLI_MARKER)
 }
 
 // origin が無い旧 transcript は人間の発話として受け、注入ブロックの除去に委ねる。
@@ -311,6 +329,25 @@ mod tests {
             .collect();
         assert_eq!(tool_ids, vec!["tu_live"], "{ev:?}");
         assert!(matches!(ev[0], ConversationEvent::UserMessage { .. }));
+    }
+
+    /// 実 CLI 2.1.355 が `isSynthetic: true` の発話を書く形。人の発話と同じ `isMeta` 除外に落とすと、
+    /// wire / nudge だけが消えて「応答だけある会話」が復元される。
+    #[test]
+    fn synthetic_injection_survives_replay_without_cli_marker() {
+        let ev = events_from_lines(concat!(
+            r#"{"type":"user","isMeta":true,"origin":{"kind":"unclassified"},"promptSource":"system","message":{"role":"user","content":[{"type":"text","text":"[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]\n📨 wire: command が届いています"}]}}"#,
+            "\n",
+            r#"{"type":"user","isMeta":true,"origin":{"kind":"unclassified"},"message":{"role":"user","content":"<local-command-caveat>x</local-command-caveat>"}}"#,
+            "\n",
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":[{"type":"text","text":"Continue from where you left off."}]}}"#,
+        ));
+        assert_eq!(
+            ev,
+            vec![ConversationEvent::UserMessage {
+                text: "📨 wire: command が届いています".into()
+            }]
+        );
     }
 
     #[test]

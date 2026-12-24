@@ -591,6 +591,13 @@ impl LanePool {
         }
     }
 
+    /// registry の session 名を稼働中の Claude へ渡す。居なければ何もしない（次の起動時に host が渡す）。
+    pub(crate) fn sync_claude_title(&self, addr: &LaneAddress, session: SessionKey) {
+        if let Some(handle) = self.claude_live_config_handle(addr, session) {
+            handle.spawn_title_sync();
+        }
+    }
+
     pub fn intent_config_handle(
         &self,
         kind: EngineKind,
@@ -950,7 +957,7 @@ impl LanePool {
         Ok(())
     }
 
-    /// session 名を registry に書く。`key` 省略時は focused。engine には触らない（表示名だけ）。
+    /// session 名を registry に書く。`key` 省略時は focused。engine へは呼び手が [`Self::sync_claude_title`] で渡す。
     pub fn set_session_title(
         &self,
         addr: &LaneAddress,
@@ -1364,7 +1371,7 @@ impl LanePool {
                     .cloned()
                     .unwrap_or_default();
                 ChatHost::Claude(
-                    crate::conversation::ClaudeHost::spawn_with_catalog_observer(
+                    crate::conversation::ClaudeHost::spawn_with_projection_observer(
                         crate::conversation::ClaudeHostConfig {
                             cwd: cwd.clone(),
                             repo: addr.repo.clone(),
@@ -1428,6 +1435,9 @@ impl LanePool {
                     ),
                 )
             });
+        if let ChatHost::Claude(host) = &host {
+            title_watcher.bind_engine(host.config_handle());
+        }
         let pump =
             crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
                 addr.to_string(),
@@ -1573,8 +1583,14 @@ impl LanePool {
         prompt: &str,
         images: &[crate::conversation::ImageInput],
     ) -> anyhow::Result<()> {
-        self.submit_identified_chat(addr, session, prompt, images, None)
-            .await
+        self.submit_identified_chat(
+            addr,
+            session,
+            prompt,
+            images,
+            crate::conversation::SubmitOrigin::HUMAN,
+        )
+        .await
     }
 
     pub async fn submit_identified_chat(
@@ -1583,7 +1599,7 @@ impl LanePool {
         session: Option<SessionKey>,
         prompt: &str,
         images: &[crate::conversation::ImageInput],
-        client_id: Option<&str>,
+        origin: crate::conversation::SubmitOrigin<'_>,
     ) -> anyhow::Result<()> {
         let resolved = self.resolve_chat_session(addr, session)?;
         let slot = self
@@ -1604,13 +1620,18 @@ impl LanePool {
         }
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
-                host.submit_images_with_activity(prompt, images, client_id, Some(&slot.turn_active))
-                    .await
+                host.submit_images_with_activity(
+                    prompt,
+                    images,
+                    origin.client_id(),
+                    Some(&slot.turn_active),
+                )
+                .await
             }
             _ => {
                 slot.turn_active
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                slot.host.submit_with_images(prompt, images).await
+                slot.host.submit_from(origin, prompt, images).await
             }
         }
     }

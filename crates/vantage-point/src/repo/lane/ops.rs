@@ -67,7 +67,7 @@ pub(crate) async fn handle_lane_nudge(
             Some(target),
             text,
             &[],
-            None,
+            crate::conversation::SubmitOrigin::Synthetic,
         )
         .await?;
         return Ok(serde_json::json!({"status": "ok", "lane": lane, "session": target}));

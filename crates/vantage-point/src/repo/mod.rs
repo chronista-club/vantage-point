@@ -2,6 +2,8 @@ pub(crate) mod agent_spawner;
 pub(crate) mod agents;
 pub(crate) mod board;
 pub(crate) mod cc_activity;
+#[cfg(all(test, unix))]
+mod claude_harness_tests;
 pub(crate) mod conversation_ops;
 pub(crate) mod conversation_pump;
 pub(crate) mod conversation_replay;

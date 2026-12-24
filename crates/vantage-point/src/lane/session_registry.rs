@@ -1283,6 +1283,54 @@ pub fn set_title(
     )
 }
 
+/// engine 側で付いた名前（Claude の `/rename` など）を取り込む。人が付けた名前なので `Manual`。
+/// 同じ名前なら由来も変えない（`Auto` を `Manual` に変えると自動命名が止まる）。
+/// 消えた lane の registry を作り直さないよう、file が無ければ何もしない。変更した時だけ `Ok(true)`。
+pub fn adopt_engine_title_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    let Some(title) = normalize_session_title(Some(title)) else {
+        return Ok(false);
+    };
+    let _guard = mutation_guard();
+    if !exists_in(base, repo, lane) {
+        return Ok(false);
+    }
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
+        return Ok(false);
+    };
+    if entry.title.as_deref() == Some(title.as_str()) {
+        return Ok(false);
+    }
+    entry.title = Some(title);
+    entry.title_origin = Some(TitleOrigin::Manual);
+    save_in(base, repo, lane, &reg)?;
+    Ok(true)
+}
+
+pub fn adopt_engine_title(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    adopt_engine_title_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        session,
+        title,
+    )
+}
+
 /// 裏自動命名専用の更新入口。`mutation_guard()` 内で最新の `entry` を検証し、
 /// 無題または `TitleOrigin::Auto` のときだけ保存する（`Manual` や旧 JSON タイトルは絶対に上書きしない）。
 /// 保存が発生したときのみ `Ok(true)`（同値・保護・不在・空入力は `Ok(false)`）。
@@ -2910,6 +2958,27 @@ mod tests {
         assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 1, "明示の自動名").unwrap());
         assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 9, "不在").unwrap());
         assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 1, "  ").unwrap());
+    }
+
+    #[test]
+    fn adopt_engine_title_keeps_origin_on_same_name_and_never_creates_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert!(!adopt_engine_title_in(base, "vp", "t", "claude", 1, "名前").unwrap());
+        assert!(
+            !exists_in(base, "vp", "t"),
+            "消えた lane の file を作らない"
+        );
+
+        assert!(set_auto_title_in(base, "vp", "t", "claude", 1, "自動名").unwrap());
+        assert!(!adopt_engine_title_in(base, "vp", "t", "claude", 1, " 自動名 ").unwrap());
+        assert!(!adopt_engine_title_in(base, "vp", "t", "claude", 9, "不在").unwrap());
+        let origin = |b| load_in(b, "vp", "t", "claude").sessions[0].title_origin;
+        assert_eq!(origin(base), Some(TitleOrigin::Auto));
+
+        assert!(adopt_engine_title_in(base, "vp", "t", "claude", 1, "人の名前").unwrap());
+        assert_eq!(origin(base), Some(TitleOrigin::Manual));
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 1, "自動の候補").unwrap());
     }
 
     #[test]
