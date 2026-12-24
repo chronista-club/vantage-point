@@ -37,7 +37,11 @@ final class AppStoreScreenshotTests: XCTestCase {
         app.buttons["open-board"].tap()
         XCTAssertTrue(app.webViews.staticTexts["片手で回す操作画面"].waitForExistence(timeout: 15))
         // 半分の高さだと設計図の下が切れるので、広げる。
-        app.navigationBars["操作画面の設計図"].swipeUp()
+        let title = app.navigationBars["操作画面の設計図"], before = title.frame.minY
+        title.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5))
+            .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)))
+        let expanded = expectation(for: NSPredicate { _, _ in MainActor.assumeIsolated { title.frame.minY < before - 50 } }, evaluatedWith: nil)
+        wait(for: [expanded], timeout: 5)
         try snap("04-board", to: out)
     }
 

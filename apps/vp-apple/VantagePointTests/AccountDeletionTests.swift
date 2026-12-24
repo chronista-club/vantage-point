@@ -72,6 +72,15 @@ private func known(_ sub: String) -> CreoAccount {
         #expect(recorder.requestList.isEmpty)
     }
 
+    /// 同じ人の保存済みの token を、1 回だけの token で上書きしない。
+    @Test func oneShotTokenIsNeverStored() async throws {
+        let keychain = KeychainStore(), id = FakeCreoID(), keys = [CreoAuth.indexKey, CreoAuth.tokenKey("a")]
+        for key in keys { try keychain.remove(key) }
+        let result = try await OneShotAuthResult.exchange(config: .creoAccountAPI, code: "a", verifier: "v", post: { try await id.post($0) })
+        #expect(result.sub == "a" && !result.accessToken.isEmpty)
+        for key in keys { #expect(try keychain.load(key) == nil) }
+    }
+
     @Test func retryAfterAMismatchAsksForAFreshLogin() async throws {
         _ = try await recorder.service(sub: "a").delete(known("a"), forceLogin: true)
         #expect(recorder.openedList == [.init(ephemeral: true, loginHint: "a@example.com")])
@@ -142,15 +151,18 @@ private func known(_ sub: String) -> CreoAccount {
 
     @Test func onlyTheDeletedAccountIsSignedOut() async throws {
         let store = try await signedIn(recorder.service(sub: "b"))
-        _ = try await store.deleteAccount(#require(store.activeAccount), forceLogin: false)
+        _ = try await store.deleteAccount(#require(store.activeAccount))
         #expect(store.savedAccounts.map(\.id) == ["a"] && store.activeAccountID == "a")
     }
 
     @Test func failureKeepsEveryoneSignedIn() async throws {
         let store = try await signedIn(recorder.service(sub: "a"))
         let active = try #require(store.activeAccount)
-        await #expect(throws: Failure.differentAccount) { try await store.deleteAccount(active, forceLogin: false) }
+        await #expect(throws: Failure.differentAccount) { try await store.deleteAccount(active) }
         #expect(store.savedAccounts.map(\.id) == ["a", "b"] && store.activeAccountID == "b" && recorder.requestList.isEmpty)
+        // Safari に残った a のサインインを、次は使わせない。
+        await #expect(throws: Failure.differentAccount) { try await store.deleteAccount(active) }
+        #expect(recorder.openedList.map(\.ephemeral) == [false, true])
     }
 
     /// 誰か分からない枠から消した本人が、別の枠にもサインインしていた。
@@ -165,7 +177,7 @@ private func known(_ sub: String) -> CreoAccount {
         let store = await store(auth, secrets, recorder.service(sub: "a"))
         let active = try #require(store.activeAccount)
         #expect(active.sub == nil)
-        _ = try await store.deleteAccount(active, forceLogin: false)
+        _ = try await store.deleteAccount(active)
         #expect(store.savedAccounts.map(\.id) == ["b"])
     }
 }

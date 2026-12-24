@@ -27,7 +27,7 @@ struct AccountDeletionService: Sendable {
             case .differentAccount: "選択中のアカウントと異なるアカウントで認証されたため、削除を中止しました。もう一度押すと、サインインし直せます。"
             case .unknownAccount: "どのアカウントで認証されたか確認できなかったため、削除を中止しました。少し待って再試行してください。"
             case .renewalNotStopped: "削除の申請は受け付けましたが、定期購入の自動更新を止められませんでした。もう一度「アカウントを削除」を押してください。"
-            case .notRecognized: "このアカウントを確認できず、削除を申請できませんでした。再試行しても続く場合は、下の連絡先からお知らせください。"
+            case .notRecognized: "このアカウントを確認できず、削除を申請できませんでした。再試行しても続く場合は、この画面のお問い合わせ先へお知らせください。"
             case .server(let status): "削除を申請できませんでした。少し待って再試行してください（HTTP \(status)）"
             case .unconfirmed: "申請が届いたか確認できませんでした。もう一度「アカウントを削除」を押してください。二重に申請しても問題ありません。"
             }
@@ -37,7 +37,7 @@ struct AccountDeletionService: Sendable {
     /// (ephemeral, loginHint)
     typealias Authorize = @MainActor @Sendable (Bool, String?) async throws -> OneShotAuthResult
     static let endpoint = URL(string: "https://app.creo-memories.in/api/account/deletion")!
-    /// 読むだけの口。応答の中身は使わない。
+    /// 認証の要る API ならどれでもよい。初めて呼ばれた時に、サーバーが利用者を登録する。応答の中身は使わない。
     static let registration = URL(string: "https://app.creo-memories.in/api/app-settings/creo/sidebar")!
 
     let authorize: Authorize

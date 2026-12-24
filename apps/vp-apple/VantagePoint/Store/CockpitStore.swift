@@ -44,6 +44,8 @@ final class CockpitStore {
     @ObservationIgnored private let discoverWorlds: Discover
     @ObservationIgnored private let signInFlow: WebSignIn
     @ObservationIgnored private let deletion: AccountDeletionService
+    /// 削除の時に別の人で認証された Creo ID。次は必ずサインインし直させる。
+    @ObservationIgnored private var mismatchedDeletion: String?
     @ObservationIgnored private var session: (any WorldSession)?
     @ObservationIgnored private var pump: Task<Void, Never>?
     @ObservationIgnored private var signInTask: Task<Void, Never>?
@@ -160,8 +162,14 @@ final class CockpitStore {
     }
 
     /// 削除の申請が受け付けられた時だけ、この端末からもサインアウトする。
-    func deleteAccount(_ account: CreoAccount, forceLogin: Bool) async throws -> AccountDeletionResult {
-        let (sub, result) = try await deletion.delete(account, forceLogin: forceLogin)
+    func deleteAccount(_ account: CreoAccount) async throws -> AccountDeletionResult {
+        let sub: String, result: AccountDeletionResult
+        do {
+            (sub, result) = try await deletion.delete(account, forceLogin: mismatchedDeletion == account.id)
+        } catch AccountDeletionService.Failure.differentAccount {
+            mismatchedDeletion = account.id
+            throw AccountDeletionService.Failure.differentAccount
+        }
         // 誰か分からない枠から始めた時は、認証した本人の枠が別にありうる。本人の枠を消すと、分からない枠も一緒に消える。
         await signOutAccount(savedAccounts.contains { $0.id == sub } ? sub : account.id)
         return result

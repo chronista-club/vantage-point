@@ -8,7 +8,6 @@ struct DeleteAccountView: View {
     @State private var confirming = false
     @State private var isSending = false
     @State private var errorMessage: String?
-    @State private var forceLogin = false
     @State private var accepted: AccountDeletionResult?
 
     var body: some View {
@@ -18,13 +17,14 @@ struct DeleteAccountView: View {
                     Text(account.sub == nil ? "次の画面でサインインする Creo ID" : account.label)
                 }
                 Section("削除されるもの") {
-                    Text("Creo ID は、Vantage Point と Creo Memories で共通のアカウントです。削除すると、両方で使えなくなります。")
+                    Text("Creo ID は、Vantage Point と Creo Memories で共通のアカウントです。申請すると Creo Memories は使えなくなり、この端末の Vantage Point からはサインアウトします。")
                     Text("Creo Memories で所有している Atlas と、その中のあなたの記憶・添付ファイルも削除の対象です。申請するとすぐ、ほかの人はあなたの記憶を見られなくなります。")
+                    Text("ほかの人の Atlas にあるあなたの記憶と添付ファイルは、Atlas の所有者のもとに残ります。")
                     Text("Mac の Vantage Point にある repo や会話は削除されません。")
                 }
                 Section("削除の時期と取り消し") {
-                    Text("申請から 30 日後に削除が始まります。30 日以内なら、Creo Memories アプリに同じ Creo ID でサインインして取り消せます。アプリを使えない時は、下の連絡先へお知らせください。")
-                    Text("App Store で購入した定期購入は自動では止まりません。Apple Account のサブスクリプション設定で解約してください。")
+                    Text("申請から 30 日後に削除が始まります。30 日以内なら、Creo Memories アプリに同じ Creo ID でサインインして取り消せます。アプリを使えない時は、お問い合わせ先へお知らせください。")
+                    Text("App Store で購入した定期購入は自動では止まりません。Apple Account のサブスクリプション設定で解約してください。Web で契約した定期購入は、申請すると自動更新が止まり、削除を取り消しても再開しません。")
                 }
                 Section("Apple でサインインした場合") {
                     Text("連携は、iOS の「設定」→ ユーザー名 →「サインインとセキュリティ」→「Apple でサインイン」から解除できます。")
@@ -65,11 +65,10 @@ struct DeleteAccountView: View {
         errorMessage = nil
         defer { isSending = false }
         do {
-            accepted = try await store.deleteAccount(account, forceLogin: forceLogin)
+            accepted = try await store.deleteAccount(account)
         } catch is CancellationError {
             // 本人が認証画面を閉じただけなので、何も言わない。
         } catch {
-            if error as? AccountDeletionService.Failure == .differentAccount { forceLogin = true }
             errorMessage = error.localizedDescription
         }
     }
