@@ -10,8 +10,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::claude_context::ClaudeContext;
+use super::claude_queries::{McpServerStatus, mcp_servers, suggested_paths};
 use super::claude_settings::{
-    ClaudeCatalog, ClaudeSettings, normalized_effort, normalized_non_default_model,
+    ClaudeCatalog, ClaudeSettings, commands_changed, normalized_effort,
+    normalized_non_default_model, normalized_output_style,
 };
 use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
@@ -22,6 +24,8 @@ const INIT_REQUEST_ID: &str = "vp-init-1";
 const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 // 実測は 1 秒未満。答えない host は諦めて、usage は CLI の起動へ、ゲージは turn 完了の値へ倒す。
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+// 応答しない MCP server への再接続は、CLI が 30 秒で諦めて理由を返す（実測）。それを受け取れる長さにする。
+const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 type ControlReceiver = oneshot::Receiver<Result<serde_json::Value, String>>;
@@ -379,10 +383,51 @@ impl ClaudeConfigHandle {
             .ok_or_else(|| "get_context_usage の応答に使用量がありません".to_string())
     }
 
+    /// `@` 補完の候補。空の query は cwd 直下の一覧になる。
+    pub async fn file_suggestions(&self, query: &str) -> Result<Vec<String>, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "file_suggestions", "query": query }))
+            .await?;
+        suggested_paths(&response)
+            .ok_or_else(|| "file_suggestions の応答に候補がありません".to_string())
+    }
+
+    pub async fn mcp_status(&self) -> Result<Vec<McpServerStatus>, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "mcp_status" }))
+            .await?;
+        mcp_servers(&response).ok_or_else(|| "mcp_status の応答に一覧がありません".to_string())
+    }
+
+    pub async fn mcp_reconnect(&self, server: &str) -> Result<(), String> {
+        let request = serde_json::json!({ "subtype": "mcp_reconnect", "serverName": server });
+        self.query_within(request, MCP_CONNECT_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// CLI が project 単位で保存する（同じ project の次の起動にも、TUI にも効く）。
+    pub async fn mcp_toggle(&self, server: &str, enabled: bool) -> Result<(), String> {
+        let request = serde_json::json!({
+            "subtype": "mcp_toggle", "serverName": server, "enabled": enabled,
+        });
+        self.query_within(request, MCP_CONNECT_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.query_within(request, QUERY_TIMEOUT).await
+    }
+
     /// stdin が詰まった host でも時間内に戻る。書き込みは別 task に預けて最後まで走らせる:
     /// 途中で捨てると stdin に半端な行が残り、次の発話まで壊れる。書き終わるまで次の問い合わせは始めないので、
     /// 詰まった host に溜まる task は 1 つだけ。
-    async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    async fn query_within(
+        &self,
+        request: serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
         let handle = self.clone();
         let exchange = async move {
             let writing = handle.query_gate.clone().lock_owned().await;
@@ -390,12 +435,12 @@ impl ClaudeConfigHandle {
                 let sent = handle.begin_control(request).await;
                 drop(writing);
                 let (request_id, rx) = sent?;
-                handle.await_control(&request_id, rx, QUERY_TIMEOUT).await
+                handle.await_control(&request_id, rx, timeout).await
             })
             .await
             .unwrap_or_else(|e| Err(format!("Claude への問い合わせが落ちました: {e}")))
         };
-        tokio::time::timeout(QUERY_TIMEOUT, exchange)
+        tokio::time::timeout(timeout, exchange)
             .await
             .unwrap_or_else(|_| Err("Claude が時間内に答えません".to_string()))
     }
@@ -443,14 +488,14 @@ impl ClaudeConfigHandle {
         Ok(payload)
     }
 
-    pub(crate) async fn set_effort(&self, effort: Option<&str>) -> Result<(), String> {
-        let wire_effort = match normalized_effort(effort) {
-            Some(lvl) => serde_json::Value::String(lvl.to_string()),
-            None => serde_json::Value::Null,
-        };
+    /// `settings` に載せた key だけが変わる。`null` はその key の上書きをやめる。
+    async fn apply_flags(
+        &self,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
         self.send_control(serde_json::json!({
             "subtype": "apply_flag_settings",
-            "settings": { "effortLevel": wire_effort },
+            "settings": settings,
         }))
         .await
         .map(|_| ())
@@ -496,15 +541,25 @@ impl ClaudeConfigHandle {
         };
         let cur_model = normalized_non_default_model(current.model.as_deref());
         let cur_effort = normalized_effort(current.effort.as_deref());
+        let cur_style = normalized_output_style(current.output_style.as_deref());
         let model_changed = cur_model != effective.model.as_deref();
-        let effort_changed = cur_effort != effective.effort.as_deref();
+        // effort と style は 1 通にまとめ、片方だけ効いた状態を作らない。
+        let mut flags = serde_json::Map::new();
+        if cur_effort != effective.effort.as_deref() {
+            flags.insert("effortLevel".into(), effective.effort.clone().into());
+        }
+        if cur_style != effective.output_style.as_deref() {
+            flags.insert("outputStyle".into(), effective.output_style.clone().into());
+        }
         if model_changed {
             self.set_model(effective.model.as_deref()).await?;
         }
-        if effort_changed && let Err(err) = self.set_effort(effective.effort.as_deref()).await {
+        if !flags.is_empty()
+            && let Err(err) = self.apply_flags(flags).await
+        {
             if model_changed && let Err(rollback_err) = self.set_model(cur_model).await {
                 tracing::warn!(
-                    "conversation: set_effort 失敗後の set_model 巻き戻しにも失敗: {rollback_err}"
+                    "conversation: apply_flag_settings 失敗後の set_model 巻き戻しにも失敗: {rollback_err}"
                 );
             }
             return Err(err);
@@ -699,10 +754,23 @@ impl ClaudeHost {
         let (init_ready_tx, init_ready) = watch::channel(false);
         let exited = Arc::new(AtomicBool::new(false));
 
-        let handshake_stdin = stdin.clone();
+        // 最初の発話より先に style を効かせるため、stdin の lock は spawn を返す前に取る。
+        // `initialize` を先に送るので、応答の `output_style` は上書き前の既定値になる。
+        let mut handshake_stdin = stdin
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow::anyhow!("stdin の確保に失敗"))?;
+        let mut handshake = format!("{}\n", initialize_handshake_json());
+        if let Some(style) = normalized_output_style(config.settings.output_style.as_deref()) {
+            let frame = output_style_json("vp-style-1", style);
+            handshake.push_str(&format!("{frame}\n"));
+        }
         tokio::spawn(async move {
-            let frame = initialize_handshake_json();
-            if let Err(e) = write_json_line(&handshake_stdin, &frame).await {
+            let sent = async {
+                handshake_stdin.write_all(handshake.as_bytes()).await?;
+                handshake_stdin.flush().await
+            };
+            if let Err(e) = sent.await {
                 tracing::warn!("conversation: initialize handshake 送信失敗: {e}");
             }
         });
@@ -767,6 +835,15 @@ impl ClaudeHost {
                     // `initialize` の応答も同じ stdout に載るので、この判定は行順で決まる。
                     let startup = !*init_ready_tx.borrow();
                     pump_title.receive(&name, startup);
+                    continue;
+                }
+                if let Some(commands) = commands_changed(&line) {
+                    let slots = std::iter::once(&pump_catalog).chain(catalog_sink.as_ref());
+                    for slot in slots {
+                        if let Some(catalog) = slot.lock().expect("catalog lock").as_mut() {
+                            catalog.commands = commands.clone();
+                        }
+                    }
                     continue;
                 }
                 crate::usage::passive::observe_claude_line(&line);
@@ -1066,6 +1143,14 @@ fn set_permission_mode_json(request_id: &str, mode: &str) -> serde_json::Value {
         "type": "control_request",
         "request_id": request_id,
         "request": { "subtype": "set_permission_mode", "mode": mode }
+    })
+}
+
+fn output_style_json(request_id: &str, style: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "apply_flag_settings", "settings": { "outputStyle": style } }
     })
 }
 
@@ -1811,6 +1896,7 @@ mod tests {
             settings: crate::conversation::claude_settings::ClaudeSettings {
                 model: Some("haiku".to_string()),
                 effort: None,
+                ..Default::default()
             },
             claude_cli_path: None,
         })
@@ -1869,6 +1955,7 @@ mod tests {
             settings: crate::conversation::claude_settings::ClaudeSettings {
                 model: Some("haiku".to_string()),
                 effort: None,
+                ..Default::default()
             },
             claude_cli_path: None,
         })
@@ -2005,10 +2092,12 @@ done
         let current = ClaudeSettings {
             model: Some("opus".into()),
             effort: Some("low".into()),
+            ..Default::default()
         };
         let desired = ClaudeSettings {
             model: Some("sonnet".into()),
             effort: Some("high".into()),
+            ..Default::default()
         };
         let err = handle
             .apply_settings(&current, &desired)

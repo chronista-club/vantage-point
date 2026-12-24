@@ -173,6 +173,8 @@ pub struct LaneSessionEntryWire {
     pub model_choices: Vec<ChoiceWire>,
     #[serde(default)]
     pub effort_choices: Vec<ChoiceWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_style_choices: Vec<ChoiceWire>,
     #[serde(default)]
     pub settings: Option<serde_json::Value>,
     #[serde(default)]

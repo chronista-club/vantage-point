@@ -3241,38 +3241,25 @@ pub fn build_acp_settings_payload(
     Some(serde_json::json!({ key: Value::Object(map) }))
 }
 
-/// Build `EngineSettings::Claude` JSON payload preserving the other field.
+/// Build `EngineSettings::Claude` JSON payload: `key` だけを変え、保存済みの他の項目は残す。
+/// 空文字はその項目を既定に戻す。
 #[must_use]
 pub fn build_claude_settings_payload(
     current_settings: Option<&Value>,
-    model: Option<Option<&str>>,
-    effort: Option<Option<&str>>,
+    key: &str,
+    value: &str,
 ) -> Value {
-    let prev = current_settings
+    let mut next = current_settings
         .and_then(|v| v.get("claude"))
-        .and_then(Value::as_object);
-    let mut next_model = prev
-        .and_then(|o| o.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let mut next_effort = prev
-        .and_then(|o| o.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some(m) = model {
-        next_model = m.filter(|s| !s.is_empty()).map(str::to_string);
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if value.is_empty() {
+        next.remove(key);
+    } else {
+        next.insert(key.into(), value.into());
     }
-    if let Some(e) = effort {
-        next_effort = e.filter(|s| !s.is_empty()).map(str::to_string);
-    }
-    let mut obj = serde_json::Map::new();
-    if let Some(m) = next_model {
-        obj.insert("model".into(), Value::String(m));
-    }
-    if let Some(e) = next_effort {
-        obj.insert("effort".into(), Value::String(e));
-    }
-    serde_json::json!({ "claude": Value::Object(obj) })
+    serde_json::json!({ "claude": next })
 }
 
 /// Build `EngineSettings::Codex` JSON payload (`{"codex": {"model": ..., "effort": ...}}`).
@@ -4115,11 +4102,21 @@ mod tests {
         );
         assert_eq!(
             build_claude_settings_payload(
-                Some(&json!({"claude": {"model": "opus", "effort": "low"}})),
-                None,
-                Some(Some("high")),
+                Some(
+                    &json!({"claude": {"model": "opus", "effort": "low", "output_style": "Concise"}})
+                ),
+                "effort",
+                "high",
             ),
-            json!({"claude": {"model": "opus", "effort": "high"}})
+            json!({"claude": {"model": "opus", "effort": "high", "output_style": "Concise"}})
+        );
+        assert_eq!(
+            build_claude_settings_payload(
+                Some(&json!({"claude": {"model": "opus", "output_style": "Concise"}})),
+                "output_style",
+                "",
+            ),
+            json!({"claude": {"model": "opus"}})
         );
         assert_eq!(
             build_codex_settings_payload("gpt-5", "medium"),

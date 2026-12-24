@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::board;
+use super::claude_control_ops;
 use super::conversation_ops;
 use super::conversation_replay;
 use super::editor_bridge;
@@ -83,6 +84,15 @@ pub(crate) async fn dispatch_repo_method(
         "conversation_set_permission_mode" => {
             conversation_ops::handle_conversation_set_permission_mode(state, payload).await
         }
+        "conversation_file_suggestions" => {
+            claude_control_ops::handle_file_suggestions(state, payload).await
+        }
+        "conversation_commands" => claude_control_ops::handle_commands(state, payload).await,
+        "conversation_mcp_status" => claude_control_ops::handle_mcp_status(state, payload).await,
+        "conversation_mcp_reconnect" => {
+            claude_control_ops::handle_mcp_reconnect(state, payload).await
+        }
+        "conversation_mcp_toggle" => claude_control_ops::handle_mcp_toggle(state, payload).await,
         "conversation_session_list" => {
             conversation_ops::handle_conversation_session_list(state, payload).await
         }

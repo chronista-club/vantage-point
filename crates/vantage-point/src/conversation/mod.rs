@@ -3,6 +3,7 @@ pub mod acp_host;
 pub mod agy_settings;
 pub mod bokka_settings;
 pub mod claude_context;
+mod claude_queries;
 pub mod claude_settings;
 mod claude_title_sync;
 pub mod claude_translate;

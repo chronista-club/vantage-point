@@ -654,6 +654,10 @@ pub struct ChatUiState {
     pub pending_codex_full_access: Option<(String, u32, String)>,
     /// Slash Commands 補完の選択行と Esc 閉鎖（ペインごと。並列表示で連動させない）。
     pub slash_panes: HashMap<ChatPaneKey, SlashPaneState>,
+    /// Claude の CLI が報告した command 一覧（ペインごと）。
+    pub engine_commands: HashMap<ChatPaneKey, Vec<SlashCommandCandidate>>,
+    pub at_mentions: HashMap<ChatPaneKey, super::at_mention::AtMentionState>,
+    pub mcp_panes: HashMap<ChatPaneKey, super::mcp_panel::McpPaneState>,
     /// live の候補が無い engine 向けの Skills スキャン結果（ペインごと）。
     pub slash_fallback: HashMap<ChatPaneKey, SlashFallbackCache>,
     /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
@@ -704,6 +708,9 @@ impl Default for ChatUiState {
             fork_menu: None,
             pending_codex_full_access: None,
             slash_panes: HashMap::new(),
+            engine_commands: HashMap::new(),
+            at_mentions: HashMap::new(),
+            mcp_panes: HashMap::new(),
             slash_fallback: HashMap::new(),
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
@@ -906,6 +913,9 @@ impl ChatUiState {
         self.plan_collapsed.retain(|(l, s)| keep(l, *s));
         self.fork_menu.take_if(|(l, s, _)| !keep(l, *s));
         self.slash_panes.retain(|(l, s), _| keep(l, *s));
+        self.engine_commands.retain(|(l, s), _| keep(l, *s));
+        self.at_mentions.retain(|(l, s), _| keep(l, *s));
+        self.mcp_panes.retain(|(l, s), _| keep(l, *s));
         self.slash_fallback.retain(|(l, s), _| keep(l, *s));
         self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
     }
@@ -1047,6 +1057,7 @@ pub(crate) fn render_chat_view(
     }
     let chat_input = shell.chat_input_for(lane, session_key, cx);
     sync_composer_max_rows(shell, lane, session_key, &chat_input, window, cx);
+    shell.sync_at_mention(lane, session_key, &chat_input, window, cx);
 
     // ピルの Settle: このペインの描画回を進める（見えていなかったピルの稼働中の記録はここで捨てる）
     let settle_now = crate::ui::ambient_path::ambient_elapsed_secs();
@@ -4771,6 +4782,17 @@ fn render_slash_popup(
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(format!("/{}", cand.name))),
             );
+        if let Some(hint) = &cand.argument_hint {
+            row = row.child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(hint.clone())),
+            );
+        }
         if let Some(desc) = &cand.description {
             row = row.child(
                 div()
@@ -4832,6 +4854,7 @@ impl SlashPopup {
 #[must_use]
 pub fn compute_slash_popup(
     text: &str,
+    engine_commands: &[SlashCommandCandidate],
     chat: Option<&ChatState>,
     pane: Option<&SlashPaneState>,
     fallback: Option<&crate::ui::agent_skills::AgentSkillsSnapshot>,
@@ -4841,7 +4864,12 @@ pub fn compute_slash_popup(
         return None;
     }
     let chat = chat?;
-    let all = resolve_composer_slash_candidates(&chat.slash_commands, &chat.command_docs, fallback);
+    let all = resolve_composer_slash_candidates(
+        engine_commands,
+        &chat.slash_commands,
+        &chat.command_docs,
+        fallback,
+    );
     let hits = filter_slash_commands(&all, query);
     if hits.is_empty() {
         return None;
@@ -4893,6 +4921,16 @@ fn render_composer(
     // Slash Commands 補完（行頭 `/`）。添付・入力欄の上に出す。
     if let Some(popup) = shell.slash_popup(lane, session_key, cx) {
         wrapper = wrapper.child(render_slash_popup(&popup, lane, session_key, &theme, cx));
+    }
+    if let Some(popup) = shell
+        .chat_ui
+        .at_mentions
+        .get(&(lane.to_string(), session_key))
+        .and_then(|st| {
+            super::claude_control::render_at_mention_popup(st, lane, session_key, &theme, cx)
+        })
+    {
+        wrapper = wrapper.child(popup);
     }
 
     // Attachment chips row (scoped to the active `(lane, session)`).
@@ -5155,7 +5193,10 @@ fn render_composer(
             if !guard_up(shell, cx) {
                 return;
             }
-            if let Some(popup) = shell.slash_popup(&lane_up, session_key, cx) {
+            if shell.at_mention_move(&lane_up, session_key, -1) {
+                cx.notify();
+                cx.stop_propagation();
+            } else if let Some(popup) = shell.slash_popup(&lane_up, session_key, cx) {
                 let len = popup.visible().len();
                 shell
                     .chat_ui
@@ -5168,7 +5209,10 @@ fn render_composer(
             if !guard_down(shell, cx) {
                 return;
             }
-            if let Some(popup) = shell.slash_popup(&lane_down, session_key, cx) {
+            if shell.at_mention_move(&lane_down, session_key, 1) {
+                cx.notify();
+                cx.stop_propagation();
+            } else if let Some(popup) = shell.slash_popup(&lane_down, session_key, cx) {
                 let len = popup.visible().len();
                 shell
                     .chat_ui
@@ -5183,7 +5227,9 @@ fn render_composer(
                     return;
                 }
                 // 確定したら on_submit（誤送信）へ流さない。
-                if shell.slash_accept(&lane_enter, session_key, None, window, cx) {
+                if shell.at_mention_accept(&lane_enter, session_key, None, window, cx)
+                    || shell.slash_accept(&lane_enter, session_key, None, window, cx)
+                {
                     cx.stop_propagation();
                 }
             },
@@ -5209,6 +5255,20 @@ fn render_composer(
                 return;
             }
             // Tab / Esc は CreoTextarea に bind が無いので key_down で受ける（修飾キー無しのみ）。
+            if shell.chat_ui.voice_phase == VoiceUiPhase::Idle
+                && !ev.keystroke.modifiers.modified()
+                && match ev.keystroke.key.as_str() {
+                    "tab" => {
+                        shell.at_mention_accept(&lane_paste_key, session_key, None, window, cx)
+                    }
+                    "escape" => shell.at_mention_dismiss(&lane_paste_key, session_key),
+                    _ => false,
+                }
+            {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if shell.chat_ui.voice_phase == VoiceUiPhase::Idle
                 && !ev.keystroke.modifiers.modified()
                 && matches!(ev.keystroke.key.as_str(), "tab" | "escape")
@@ -5452,10 +5512,18 @@ impl VpShell {
         let agent = self.session_display_agent(lane, session);
         // live が空なら候補そのもの、live があれば説明の補助として使う（候補は増やさない）。
         let fallback = self.slash_fallback_snapshot(lane, session, &agent);
+        let key = (lane.to_string(), session);
+        let engine_commands = self
+            .chat_ui
+            .engine_commands
+            .get(&key)
+            .filter(|_| agent == "claude")
+            .map_or(&[][..], Vec::as_slice);
         compute_slash_popup(
             &text,
+            engine_commands,
             chat,
-            self.chat_ui.slash_panes.get(&(lane.to_string(), session)),
+            self.chat_ui.slash_panes.get(&key),
             fallback,
         )
     }
@@ -5469,14 +5537,27 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_ui.slash_query_changed(lane, session, query);
-        if query.is_some() {
-            self.ensure_slash_fallback_scan(lane, session, cx);
+        match query {
+            None => {}
+            // 開いた時に取り直す。続きの打鍵では、まだ取れていない時だけ。
+            Some(q) if self.session_display_agent(lane, session) == "claude" => {
+                let key = (lane.to_string(), session);
+                if q.is_empty() || !self.chat_ui.engine_commands.contains_key(&key) {
+                    self.refresh_engine_commands(lane, session, cx);
+                }
+            }
+            Some(_) => self.ensure_slash_fallback_scan(lane, session, cx),
         }
     }
 
     /// live の slash 候補が無い engine のために、Skills スキャンを 1 回だけ裏で起こす。
     /// `discover_agent_skills` は同期 FS スキャンなので UI スレッドでは呼ばない（spawn_blocking）。
-    fn ensure_slash_fallback_scan(&mut self, lane: &str, session: u32, cx: &mut Context<Self>) {
+    pub(super) fn ensure_slash_fallback_scan(
+        &mut self,
+        lane: &str,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) {
         let live = self
             .ui
             .chat_models
@@ -7616,12 +7697,12 @@ mod tests {
     #[test]
     fn slash_popup_opens_only_on_leading_slash_with_hits() {
         let chat = chat_with_commands(&["compact", "clear"]);
-        let popup = compute_slash_popup("/co", Some(&chat), None, None).expect("open");
+        let popup = compute_slash_popup("/co", &[], Some(&chat), None, None).expect("open");
         assert_eq!(popup.hits[0].name, "compact");
         assert_eq!(popup.selected, 0);
-        assert!(compute_slash_popup("co", Some(&chat), None, None).is_none());
-        assert!(compute_slash_popup("/zzz", Some(&chat), None, None).is_none());
-        assert!(compute_slash_popup("/co", None, None, None).is_none());
+        assert!(compute_slash_popup("co", &[], Some(&chat), None, None).is_none());
+        assert!(compute_slash_popup("/zzz", &[], Some(&chat), None, None).is_none());
+        assert!(compute_slash_popup("/co", &[], None, None, None).is_none());
     }
 
     #[test]
@@ -7631,8 +7712,8 @@ mod tests {
             selected: 0,
             dismissed_query: Some("co".to_string()),
         };
-        assert!(compute_slash_popup("/co", Some(&chat), Some(&st), None).is_none());
-        assert!(compute_slash_popup("/com", Some(&chat), Some(&st), None).is_some());
+        assert!(compute_slash_popup("/co", &[], Some(&chat), Some(&st), None).is_none());
+        assert!(compute_slash_popup("/com", &[], Some(&chat), Some(&st), None).is_some());
     }
 
     #[test]
@@ -7644,7 +7725,7 @@ mod tests {
             selected: 15,
             dismissed_query: None,
         };
-        let popup = compute_slash_popup("/", Some(&chat), Some(&st), None).expect("open");
+        let popup = compute_slash_popup("/", &[], Some(&chat), Some(&st), None).expect("open");
         // engine の 20 件 + VP 組み込みの `/rename`
         assert_eq!(popup.hits.len(), 21);
         assert_eq!(popup.hits[0].name, "rename");
