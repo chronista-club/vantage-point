@@ -787,8 +787,8 @@ moody-blues は 5 巡とも PASS、codex（Sticky Fingers）は 5 巡とも FAIL
   （Board で見ているものを奪わない）。「承認して進める」は承認の文を送る。入力欄に書きかけや添付があれば混ぜて送らず、
   文を足すだけにする。「フィードバックを書く」は対象の path を入れてフォーカスする。その後にユーザーが何か発言したら
   返事は済んだとみなし、導線を消す。書き直されたら、また出す
-- 読むのは `.gemini/antigravity-cli/brain/<会話 id>/` の下だけ。`..` と、symlink で外へ抜ける path は、本文も
-  `metadata.json` も断る。上限は本文 4 MiB、`metadata.json` 64 KiB
+- 読むのは `.gemini/antigravity-cli/brain/<会話 id>/` の下だけ。`..` と、symlink で外や別の会話へ抜ける
+  path は、本文も `metadata.json` も断る。上限は本文 4 MiB、`metadata.json` 64 KiB
 
 ### 常駐ステップ（`crates/vp-app/src/chat/plan_checklist.rs`）
 
@@ -809,6 +809,9 @@ agy の `update_steps` と Claude の `TodoWrite` は、どちらも `Conversati
 
 ### 知っておくこと
 
+- Board の item を見分ける鍵は title（会話 id の全桁を含む）と種別だけ。人や別の agent が、まったく同じ title の item を
+  手で作っていれば、それを更新する。完全に防ぐには、markdown / html の item が元の path を持つ必要がある（daemon の変更）
+- `metadata.json` は 1 回読んで失敗したら読み直さない。引数に付帯情報があればカードは出るが、更新時刻は出ない
 - `.html` の Artifact が読み込む外部の script（agy の雛形が使う gstatic の Tailwind）と、agy の色の変数は、Board の CSP と
   テーマには無い。Board では見た目が崩れることがある
 - `WaitMsBeforeAsync`（上限 10 秒）を過ぎて background に回る workflow は測っていない。tool が先に終わるなら、Dock の

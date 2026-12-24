@@ -159,7 +159,7 @@ pub fn artifact_writes(items: &[ChatItem]) -> Vec<ArtifactWrite> {
                     continue;
                 };
                 // 読むだけの tool（`read_file`）も `Path` を持つ。書く tool だけが持つ欄で見分ける
-                if ["ArtifactMetadata", "Content", "Edits"]
+                if ["ArtifactMetadata", "Content", "Edits", "Replacement"]
                     .iter()
                     .all(|key| input.get(key).is_none())
                     || split_brain_path(path).is_none()
@@ -248,10 +248,13 @@ fn cursor_body(item_id: &str, lane: Option<&str>) -> Value {
     json!({"scope": "lane", "lane": lane, "item_id": item_id})
 }
 
-/// 会話の置き場の下にあると確かめた実体の path（I/O）。symlink で外へ抜ける path は断る。
+/// 会話の置き場の下にあると確かめた実体の path（I/O）。symlink で置き場の外や別の会話・別の file へ
+/// 抜ける path は断る。
 fn resolve_in_brain(path: &Path) -> Result<PathBuf, String> {
     let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if split_brain_path(&canonical).is_none() {
+    if split_brain_path(&canonical).is_none()
+        || split_brain_path(&canonical) != split_brain_path(path)
+    {
         return Err(format!(
             "agy の Artifact ではありません: {}",
             canonical.display()
@@ -744,6 +747,31 @@ mod tests {
         );
     }
 
+    /// `edit_file` には `Target` / `Replacement` だけの形もある。
+    #[test]
+    fn single_replacement_edit_counts_as_a_write_but_read_does_not() {
+        let mut state = ChatState::new();
+        for (id, extra) in [
+            ("1", json!({"Target": "a", "Replacement": "b"})),
+            ("2", json!({})),
+        ] {
+            let mut input = json!({"Path": brain(&format!("{id}.md"))});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            state.fold_event(
+                &json!({"kind": "tool_call", "id": id, "name": "File", "input": input}),
+            );
+            state.fold_event(
+                &json!({"kind": "tool_call_update", "tool_use_id": id, "content": "ok"}),
+            );
+        }
+        let found = artifact_writes(&state.items);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].path.ends_with("1.md"));
+    }
+
     #[test]
     fn unfinished_and_failed_writes_are_ignored_and_a_later_message_answers() {
         let mut state = ChatState::new();
@@ -875,5 +903,13 @@ mod tests {
         std::fs::remove_file(&sidecar).unwrap();
         std::os::unix::fs::symlink(&outside, &sidecar).unwrap();
         assert_eq!(read_sidecar(&plan), None, "付帯情報も同じ");
+
+        // 別の会話の Artifact を指す symlink も、この会話のものとして出さない
+        let other = dir.with_file_name("99999999-0000-0000-0000-000000000000");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("plan.md"), "別").unwrap();
+        let cross = dir.join("cross.md");
+        std::os::unix::fs::symlink(other.join("plan.md"), &cross).unwrap();
+        assert!(read_artifact(&cross, ArtifactKind::Markdown).is_err());
     }
 }
