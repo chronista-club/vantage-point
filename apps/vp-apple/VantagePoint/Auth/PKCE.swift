@@ -19,6 +19,14 @@ struct OIDCConfig: Sendable {
         userInfoEndpoint: URL(string: "https://id.creo-memories.in/userinfo")!,
         clientID: "KF9BRED9ZVWEI7YDqbncNQ0LhX9QoUYm", audience: "https://hub.chronista.club",
         scope: "openid profile email offline_access", callbackPort: 32800)
+
+    /// Creo のアカウント API 用。1 回の操作にだけ使うので、refresh token は求めない。
+    static let creoAccountAPI: OIDCConfig = {
+        var config = creoID
+        config.audience = "https://id.anycreative.tech"
+        config.scope = "openid profile email"
+        return config
+    }()
 }
 
 struct PKCE: Sendable {
@@ -32,7 +40,8 @@ struct AuthorizationRequest: Sendable {
     let state: String
 
     /// `forceLogin` は、認証側に残っているサインインを使わず、選び直させる。
-    static func make(config: OIDCConfig, forceLogin: Bool = false) -> AuthorizationRequest {
+    /// `loginHint` は入力欄に入るだけで、別の人としてサインインすることもできる。
+    static func make(config: OIDCConfig, forceLogin: Bool = false, loginHint: String? = nil) -> AuthorizationRequest {
         let pkce = PKCE(verifier: randomBytes(48).base64URL), state = randomBytes(24).base64URL
         var parts = URLComponents(url: config.authorizeEndpoint, resolvingAgainstBaseURL: false)!
         parts.queryItems = [
@@ -42,6 +51,7 @@ struct AuthorizationRequest: Sendable {
             .init(name: "code_challenge_method", value: "S256"), .init(name: "state", value: state),
         ]
         if forceLogin { parts.queryItems?.append(.init(name: "prompt", value: "login")) }
+        if let loginHint, !loginHint.isEmpty { parts.queryItems?.append(.init(name: "login_hint", value: loginHint)) }
         return AuthorizationRequest(url: parts.url!, pkce: pkce, state: state)
     }
 

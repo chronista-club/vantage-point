@@ -42,7 +42,8 @@ final class CockpitStore {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let auth: CreoAuth
     @ObservationIgnored private let discoverWorlds: Discover
-    @ObservationIgnored private let signInFlow = WebSignIn()
+    @ObservationIgnored private let signInFlow: WebSignIn
+    @ObservationIgnored private let deletion: AccountDeletionService
     @ObservationIgnored private var session: (any WorldSession)?
     @ObservationIgnored private var pump: Task<Void, Never>?
     @ObservationIgnored private var signInTask: Task<Void, Never>?
@@ -69,11 +70,17 @@ final class CockpitStore {
     typealias Discover = @Sendable (HostPort, String) async throws -> [World]
 
     init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard, auth: CreoAuth? = nil,
+         deletion: AccountDeletionService? = nil,
          discoverWorlds: @escaping Discover = { try await HubDirectory.discover(hub: $0, accessToken: $1) }) {
         self.secrets = secrets
         self.defaults = defaults
         self.auth = auth ?? CreoAuth(config: .creoID, secrets: secrets)
         self.discoverWorlds = discoverWorlds
+        let signInFlow = WebSignIn()
+        self.signInFlow = signInFlow
+        self.deletion = deletion ?? AccountDeletionService(authorize: {
+            try await signInFlow.authorizeOnce(config: .creoAccountAPI, ephemeral: $0, loginHint: $1)
+        })
         savedWorlds = defaults.data(forKey: Self.savedWorldsKey).flatMap { try? JSONDecoder().decode([World].self, from: $0) } ?? []
     }
 
@@ -81,7 +88,8 @@ final class CockpitStore {
 
     var isSignedIn: Bool { activeAccountID != nil }
     var isDiscovering: Bool { discovering == account }
-    var activeAccountEmail: String? { savedAccounts.first { $0.id == activeAccountID }?.email }
+    var activeAccount: CreoAccount? { savedAccounts.first { $0.id == activeAccountID } }
+    var activeAccountEmail: String? { activeAccount?.email }
     var isDemo: Bool { world?.id == Self.demoWorld.id }
     var selectedLane: LaneInfo? { lanes.first { $0.key == selectedLaneKey } }
     var conversation: ConversationState? { target.flatMap { conversations[$0] } }
@@ -149,6 +157,14 @@ final class CockpitStore {
 
     func signOutAccount(_ id: String) async {
         await changeAccount { try await $0.signOutAccount(id: id) }
+    }
+
+    /// 削除の申請が受け付けられた時だけ、この端末からもサインアウトする。
+    func deleteAccount(_ account: CreoAccount, forceLogin: Bool) async throws -> AccountDeletionResult {
+        let (sub, result) = try await deletion.delete(account, forceLogin: forceLogin)
+        // 誰か分からない枠から始めた時は、認証した本人の枠が別にありうる。本人の枠を消すと、分からない枠も一緒に消える。
+        await signOutAccount(savedAccounts.contains { $0.id == sub } ? sub : account.id)
+        return result
     }
 
     /// 誰に替わるかを先に決めつけず、済んだ後の状態を見て、替わっていたら探し直す。
