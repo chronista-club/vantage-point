@@ -265,4 +265,96 @@ private func state(_ events: [String]) -> ConversationState {
         let plan = state([#"{"kind":"permission_request","request_id":"p","tool_name":"ExitPlanMode","input":{"plan":"計画"}}"#])
         #expect(plan.prompt("p")?.permission?.details == "")
     }
+
+    // MARK: - 作業のグループ化
+
+    private static let thought = #"{"kind":"thought_chunk","text":"方針を考える\n細部"}"#
+    private static func call(_ id: String, _ command: String) -> String {
+        #"{"kind":"tool_call","id":"\#(id)","name":"Bash","input":{"command":"\#(command)"}}"#
+    }
+    private static func finish(_ id: String, failed: Bool = false) -> String {
+        #"{"kind":"tool_call_update","tool_use_id":"\#(id)","content":"","is_error":\#(failed)}"#
+    }
+    private static let turnEnd = #"{"kind":"turn_completed","session_id":"s"}"#
+
+    @Test func consecutiveActivityBecomesOneGroupAndALoneItemStaysSingle() {
+        let grouped = state([Self.thought, Self.call("t1", "ls"), Self.call("t2", "pwd")])
+        #expect(grouped.timeline.count == 1)
+        #expect(grouped.groups.first?.items == grouped.items)
+        #expect(grouped.groups.first?.summary.hasThinking == true)
+        for lone in [Self.thought, Self.call("t1", "ls")] {
+            let s = state([lone])
+            #expect(s.timeline == [.single(s.items[0])])
+        }
+        #expect(ConversationState().timeline.isEmpty)
+    }
+
+    @Test func everythingButActivitySplitsGroupsAndStaysVisible() {
+        let boundaries = [
+            #"{"kind":"user_message","text":"u"}"#, #"{"kind":"message_chunk","text":"a"}"#, Self.ask,
+            #"{"kind":"permission_request","request_id":"p1","tool_name":"Bash","input":{}}"#,
+            #"{"kind":"notice","message":"n"}"#, #"{"kind":"error","message":"e"}"#,
+        ]
+        for boundary in boundaries {
+            let s = state([Self.call("t1", "a"), Self.call("t2", "b"), boundary, Self.call("t3", "c"), Self.call("t4", "d")])
+            #expect(s.timeline.count == 3 && s.groups.map(\.items.count) == [2, 2], "\(boundary)")
+            #expect(s.timeline[1] == .single(s.items[2]), "\(boundary)")
+            // 片側が 1 件だけなら、境界をまたいで束ねない。
+            let split = state([Self.call("t1", "a"), boundary, Self.call("t2", "b")])
+            #expect(split.timeline == split.items.map(TimelineSegment.single), "\(boundary)")
+        }
+    }
+
+    @Test func groupKeepsItsIDWhileStreamingAndTheSummaryFollows() {
+        var s = state([Self.call("t1", "one"), Self.call("t2", "two")])
+        let id = s.timeline[0].id
+        #expect(id == "group-\(s.items[0].id)")
+        #expect(s.groups[0].summary == ActivitySummary(totalTools: 2, doneTools: 0, failedTools: 0, hasThinking: false, isRunning: true, preview: "Bash two"))
+        #expect(s.groups[0].summary.label == "ツール 0/2")
+
+        s.apply(json(Self.finish("t2")))
+        #expect(s.groups[0].summary.preview == "Bash one", "まだ動いている tool を見せる")
+        s.apply(json(Self.finish("t1", failed: true)))
+        #expect(s.groups[0].summary.isRunning, "tool の合間でも、応答が続く間は完了にしない")
+        #expect(s.groups[0].summary.label == "ツール 2/2 · 失敗 1")
+        s.apply(json(Self.thought))
+        #expect(s.groups[0].summary.preview == "方針を考える")
+        s.apply(json(Self.call("t3", "three")))
+        s.apply(json(Self.finish("t3")))
+        #expect(s.timeline.map(\.id) == [id])
+
+        s.apply(json(Self.turnEnd))
+        #expect(s.timeline.map(\.id) == [id])
+        #expect(s.groups[0].summary == ActivitySummary(totalTools: 3, doneTools: 3, failedTools: 1, hasThinking: true, isRunning: false, preview: "Bash one"))
+        #expect(s.groups[0].summary.label == "ツール 3 件 · 失敗 1")
+    }
+
+    @Test func finishedPreviewShowsTheLastFailure() {
+        let s = state([
+            Self.call("t1", "one"), Self.call("t2", "two"), Self.call("t3", "three"),
+            Self.finish("t1", failed: true), Self.finish("t2", failed: true), Self.finish("t3"), Self.turnEnd,
+        ])
+        #expect(s.groups[0].summary.preview == "Bash two" && s.groups[0].summary.failedTools == 2)
+    }
+
+    @Test func onlyTheTailGroupFollowsStreaming() {
+        let s = state([
+            Self.call("t1", "one"), Self.call("t2", "two"), Self.finish("t1"), Self.finish("t2"),
+            #"{"kind":"message_chunk","text":"続けます"}"#,
+        ])
+        #expect(s.isStreaming && s.groups[0].summary.isRunning == false)
+        #expect(s.groups[0].summary.label == "ツール 2 件" && s.groups[0].summary.preview == "Bash two")
+    }
+
+    @Test func thinkingOnlyGroupIsLabeledAsThinking() {
+        let s = state([Self.thought, Self.turnEnd, #"{"kind":"thought_chunk","text":"\n  次の案\n詳細"}"#, Self.turnEnd])
+        #expect(s.groups.count == 1 && s.groups[0].summary.label == "思考")
+        #expect(s.groups[0].summary.preview == "次の案" && !s.groups[0].summary.isRunning)
+    }
+}
+
+private extension ConversationState {
+    var groups: [ActivityGroup] {
+        timeline.compactMap { if case .group(let group) = $0 { group } else { nil } }
+    }
 }

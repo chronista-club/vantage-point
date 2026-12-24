@@ -13,7 +13,12 @@ struct ChatTimeline: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if !conversation.plan.isEmpty { PlanCard(entries: conversation.plan) }
-                    ForEach(conversation.items) { item in ChatItemView(item: item) }
+                    ForEach(conversation.timeline) { segment in
+                        switch segment {
+                        case .single(let item): ChatItemView(item: item)
+                        case .group(let group): ActivityGroupView(group: group)
+                        }
+                    }
                     ForEach(conversation.codexInteractions) { CodexCard(request: $0).id($0.id) }
                     if store.isWaitingWithoutCard {
                         Label("この lane は返事を待っています。ここを開く前に出た質問は届かないため、Mac で回答してください。", systemImage: "hand.raised")
@@ -64,6 +69,48 @@ private struct ChatItemView: View {
         case .notice(let text): Label(text, systemImage: "info.circle").creoText(.bodyCaption).foregroundStyle(theme.textSecondary)
         case .error(let text): Label(text, systemImage: "exclamationmark.triangle").creoText(.bodyHelper).foregroundStyle(theme.semanticError)
         }
+    }
+}
+
+/// 続いた作業を 1 行にたたむ。開くと、1 件ずつの行が並ぶ。
+private struct ActivityGroupView: View {
+    let group: ActivityGroup
+    @State private var isOpen = false
+    @Environment(\.creoTheme) private var theme
+
+    var body: some View {
+        let summary = group.summary
+        VStack(alignment: .leading, spacing: 6) {
+            Button { isOpen.toggle() } label: {
+                HStack(spacing: 8) {
+                    if summary.isRunning {
+                        ProgressView().controlSize(.mini)
+                    } else if summary.failedTools > 0 {
+                        Image(systemName: "xmark").foregroundStyle(theme.semanticError)
+                    } else {
+                        Image(systemName: "checkmark").foregroundStyle(theme.semanticSuccess)
+                    }
+                    Text(summary.label).font(.footnote.bold()).lineLimit(1).layoutPriority(1)
+                    Text(summary.preview).font(.footnote.monospaced()).foregroundStyle(theme.textTertiary).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.caption2).foregroundStyle(theme.textTertiary)
+                }
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .background(theme.surfaceBgSubtle, in: .rect(cornerRadius: CreoUITokens.radiusM))
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("activity-group")
+            .accessibilityValue(isOpen ? "開いています" : "閉じています")
+            if isOpen {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(group.items) { item in ChatItemView(item: item) }
+                }
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { Rectangle().fill(theme.surfaceBorder).frame(width: 1) }
+                .padding(.leading, 12)
+            }
+        }.foregroundStyle(theme.textSecondary)
     }
 }
 
