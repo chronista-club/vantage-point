@@ -59,6 +59,14 @@ impl RunningShells {
     }
 }
 
+/// 走っている shell の event を、止まった時の形にする。
+pub(crate) fn stopped_shell(mut event: ConversationEvent) -> ConversationEvent {
+    if let ConversationEvent::ShellTask { status, .. } = &mut event {
+        *status = "stopped".to_string();
+    }
+    event
+}
+
 /// 来た field だけで上書きする（None は前の値を保つ）。
 fn merge(known: &mut ConversationEvent, next: &ConversationEvent) {
     if let (

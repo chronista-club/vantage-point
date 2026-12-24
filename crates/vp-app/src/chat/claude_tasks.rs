@@ -124,6 +124,8 @@ pub struct ClaudeLive {
     thinking_tokens: Option<u64>,
     outcome: Option<TurnOutcome>,
     shells: Vec<ShellTask>,
+    /// 一覧から外した、終わった shell。遅れて届く配り直しで生き返らせないために覚える。
+    forgotten: BTreeSet<String>,
 }
 
 impl ClaudeLive {
@@ -157,6 +159,7 @@ impl ClaudeLive {
                     "engine_exited" => {
                         self.clear_status();
                         self.shells.clear();
+                        self.forgotten.clear();
                     }
                     "replay_start" => *self = Self::default(),
                     _ => {}
@@ -173,6 +176,9 @@ impl ClaudeLive {
     }
 
     fn upsert(&mut self, task: ShellTask) {
+        if self.forgotten.contains(&task.task_id) {
+            return;
+        }
         match self.shells.iter_mut().find(|t| t.task_id == task.task_id) {
             Some(known) => known.merge(task),
             None => self.shells.push(task),
@@ -185,7 +191,10 @@ impl ClaudeLive {
             .saturating_sub(MAX_FINISHED);
         self.shells.retain(|t| {
             let drop = excess > 0 && !t.is_running();
-            excess -= usize::from(drop);
+            if drop {
+                excess -= 1;
+                self.forgotten.insert(t.task_id.clone());
+            }
             !drop
         });
     }
@@ -284,7 +293,10 @@ impl ShellDockState {
 
     fn finish_stop(&mut self, task_id: &str, result: Result<(), String>) {
         self.stopping.remove(task_id);
-        self.stop_error = result.err();
+        // 別の task の成功で、先の失敗の理由を消さない。
+        if let Err(e) = result {
+            self.stop_error = Some(e);
+        }
     }
 }
 
@@ -705,6 +717,12 @@ mod tests {
             .map(|t| t.task_id.as_str())
             .collect();
         assert_eq!(ids, ["keep", "3", "4", "5", "6", "7"]);
+        c.fold_event(&started("0", true));
+        assert_eq!(
+            c.claude_live.shells.len(),
+            1 + MAX_FINISHED,
+            "一覧から外した shell も生き返らない"
+        );
         c.fold_event(&json!({"kind": "engine_exited", "message": "x"}));
         assert!(c.claude_live.shells.is_empty());
     }

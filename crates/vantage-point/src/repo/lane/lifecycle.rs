@@ -911,13 +911,14 @@ pub async fn restart_lane_orchestrated(
 ) -> Result<serde_json::Value, String> {
     adopt_lightweight_sub_inner(state, &addr, None, None, false).await?;
     // ⚠️ `drop_root_entities` も reconcile も不在で静かに返るので、実在確認はここでしかできない。
-    {
-        let mut pool = state.lane_pool.write().await;
+    drop_closing_shells(state, &addr, |pool| {
         if !pool.contains(&addr) {
             return Err(format!("Lane not found: {addr}"));
         }
         pool.drop_root_entities(&addr);
-    }
+        Ok(())
+    })
+    .await?;
     converge_lane(state, addr).await
 }
 
@@ -926,13 +927,41 @@ pub async fn reset_lane_orchestrated(
     addr: LaneAddress,
 ) -> Result<serde_json::Value, String> {
     adopt_lightweight_sub_inner(state, &addr, None, None, false).await?;
-    state
-        .lane_pool
-        .write()
+    drop_closing_shells(state, &addr, |pool| pool.reset_lane(&addr))
         .await
-        .reset_lane(&addr)
         .map_err(|e| e.to_string())?;
     converge_lane(state, addr).await
+}
+
+/// engine を落とし、一緒に終わった shell を client で閉じる。
+/// 意図して落とすと pump も止まるので、`EngineExited` は client に届かない。
+pub(crate) async fn drop_closing_shells<T>(
+    state: &RepoState,
+    addr: &LaneAddress,
+    drop_engines: impl FnOnce(&mut super::LanePool) -> T,
+) -> T {
+    let (result, ended) = {
+        let mut pool = state.lane_pool.write().await;
+        let mut ended = pool.lane_running_shells(addr);
+        let result = drop_engines(&mut pool);
+        let alive = pool.lane_running_shells(addr);
+        ended.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
+        (result, ended)
+    };
+    for (session, shells) in ended {
+        for event in shells {
+            state
+                .topic_router
+                .route(crate::protocol::RepoMessage::ConversationEvent {
+                    lane: addr.canonical(),
+                    session,
+                    event: crate::conversation::stopped_shell(event),
+                    context_breakdown: Vec::new(),
+                })
+                .await;
+        }
+    }
+    result
 }
 
 /// `reconcile_lane` は冪等なので、再試行はもう一度呼ぶだけでよい。

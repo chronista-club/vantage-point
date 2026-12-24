@@ -1149,6 +1149,19 @@ impl LanePool {
             .unwrap_or_default()
     }
 
+    /// engine のある session ごとの、走っている shell。
+    pub(crate) fn lane_running_shells(
+        &self,
+        addr: &LaneAddress,
+    ) -> Vec<(SessionKey, Vec<crate::conversation::ConversationEvent>)> {
+        self.chat_engines
+            .get(addr)
+            .into_iter()
+            .flatten()
+            .map(|(key, slot)| (*key, slot.host.running_shell_events()))
+            .collect()
+    }
+
     /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
     pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
         if let Some(link) = self

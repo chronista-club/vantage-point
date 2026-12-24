@@ -896,6 +896,36 @@ async fn running_shells_are_redelivered_after_replay_and_finished_ones_are_not()
     }
 }
 
+/// restart / reset は pump ごと落とすので `EngineExited` が届かない。shell は個別に閉じる。
+#[tokio::test]
+async fn dropping_the_engine_closes_its_shells_on_the_client() {
+    let rig = Rig::new("drop-shells").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(
+        &rig,
+        &[
+            shell_started("b1", true),
+            shell_started("b2", true),
+            shell_ended("b2", "completed"),
+        ],
+    )
+    .await;
+    while feed.next("shell_task").await["event"]["status"] != "completed" {}
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |_| ()).await;
+    assert!(feed.0.try_recv().is_err(), "engine が残るなら閉じない");
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    let closed = feed.next("shell_task").await;
+    assert_eq!(closed["event"]["task_id"], "b1");
+    assert_eq!(closed["event"]["status"], "stopped");
+    assert!(
+        feed.0.try_recv().is_err(),
+        "終わっていた shell は閉じ直さない"
+    );
+}
+
 /// 無音の背景 Bash が走る engine を寝かせると、その Bash の結果が失われる。
 #[tokio::test]
 async fn background_shell_keeps_the_idle_engine_awake() {

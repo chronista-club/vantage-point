@@ -172,7 +172,7 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 |---|---|
 | `task_started` | `task_id` / `tool_use_id` / `description` / `is_backgrounded` / `task_type: "local_bash"`。subagent は `task_type: "local_agent"` と `subagent_type` を持つ。`Monitor` も `local_bash` |
 | `task_updated` | `patch` だけ。`{"status":"completed" / "failed" / "killed","end_time":…}`、前景から背景へ移った時は `{"is_backgrounded":true}`。種別は持たない |
-| `task_notification` | `status`（`completed` / `failed` / `stopped`）、`summary`（終了コードを含む文）、`duration_ms`、`output_file` |
+| `task_notification` | `status`（`completed` / `failed` / `stopped`）、`summary`（背景 Bash の完了・失敗では終了コードを含む文、停止と前景では `description` と同じ）、`duration_ms`、`output_file` |
 | `task_progress` | Bash では届かなかった |
 | `background_tasks_changed` | 走っている背景 task の全件。個別の行と重複するので使わない |
 
@@ -188,6 +188,8 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   走っているものが無く、一覧も閉じていれば何も出さない。出力は端末の制御列を落として見せる。
 - **開き直し**: 走っている shell は transcript に無いので、host が持つ一覧を replay の後に配り直す。配る間に終わると
   終わりの event が先に届き得るため、GUI は終わった task を `running` に戻さない。
+- **restart / reset**: engine を意図して落とすと pump も止まり、`EngineExited` は GUI に届かない。一緒に終わった shell は、
+  落とす側が `stopped` として配る。
 - **休眠**: 背景 Bash は無音で走る。走っている間は、購読が無くても idle の engine を寝かせない。
 - **interrupt**: turn の外で送った `interrupt` は、背景 Bash も止めた（実測）。turn の途中では、背景 Bash は残った。
 - **`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`**: stdin が閉じた後の待ちの上限で、背景 Bash には掛からない（5000 を指定しても、

@@ -83,7 +83,7 @@ pub const RESUME_INTERRUPTED_TURN_ENV: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TU
 ///
 /// VP は stdin を開いたまま使うので、稼働中の会話には効かない。効くのは daemon が落ちて process が残った
 /// 時だけ。`0`（無制限）にすると、その process がいつまでも居残り得る。
-/// CLI の既定と同じ長さだが、明示した時だけ、予約された起床を待つ間にも上限が掛かる（公式 docs）。
+/// CLI の既定と同じ長さで、VP が上限を外していないことを明示する。
 const BG_WAIT_CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
 pub(crate) const BG_WAIT_CEILING_MS: &str = "600000";
 
