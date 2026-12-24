@@ -232,6 +232,12 @@ async fn replay_once(
                 .chat_session_init(addr, Some(resolved.key)),
         );
         route_conversation(state, lane, resolved.key, events).await;
+        // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
+        state
+            .lane_pool
+            .read()
+            .await
+            .refresh_claude_context(addr, resolved.key);
         tracing::info!(
             "conversation replay-log: {count} events を配送 (lane={lane}, session={})",
             resolved.key
@@ -264,6 +270,12 @@ async fn replay_once(
 
     let count = events.len();
     route_conversation(state, lane, resolved.key, events).await;
+    // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
+    state
+        .lane_pool
+        .read()
+        .await
+        .refresh_claude_context(addr, resolved.key);
     tracing::info!(
         "conversation transcript replay: {count} events を配送 (lane={lane}, session={}, in-flight tail={tail_len})",
         resolved.key
@@ -388,6 +400,7 @@ async fn route_conversation(
                 lane: lane.to_string(),
                 session,
                 event,
+                context_breakdown: Vec::new(),
             })
             .await;
     }
@@ -467,6 +480,7 @@ mod tests {
                     lane,
                     session,
                     event,
+                    ..
                 },
             )) = rx.try_recv()
             {

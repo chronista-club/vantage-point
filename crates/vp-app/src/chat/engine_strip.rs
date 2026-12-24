@@ -821,6 +821,31 @@ fn group_digits(n: u64) -> String {
     out
 }
 
+/// 内訳の 1 行。知らない項目は engine の表示名のまま出す。
+fn context_category_line(c: &crate::chat::model::ContextCategory, window: u64) -> String {
+    let label = match c.id.as_str() {
+        "system_prompt" => "システムプロンプト",
+        "system_tools" => "ツール",
+        "mcp_tools" => "MCP ツール",
+        "mcp_instructions" => "MCP の説明",
+        "custom_agents" => "カスタムエージェント",
+        "memory_files" => "メモリファイル",
+        "skills" => "スキル",
+        "messages" => "会話",
+        "autocompact_buffer" => "自動圧縮の予約",
+        "free_space" => "空き",
+        "system_tools_deferred" => "ツール",
+        "mcp_tools_deferred" => "MCP ツール",
+        _ => c.name.as_str(),
+    };
+    let tokens = group_digits(c.tokens);
+    if c.kind == "deferred" {
+        return format!("{label} {tokens}（未ロード・合計外）");
+    }
+    let pct = c.tokens as f64 / window.max(1) as f64 * 100.0;
+    format!("{label} {tokens}（{pct:.1}%）")
+}
+
 /// Context メーターの hover に出す行。内訳は engine が報告した項目だけ。
 fn context_detail_lines(chat: &ChatState) -> Vec<String> {
     let (Some(tokens), Some(window)) = (chat.context_tokens, chat.context_window) else {
@@ -843,6 +868,12 @@ fn context_detail_lines(chat: &ChatState) -> Vec<String> {
             .filter_map(|(label, n)| n.map(|n| format!("{label} {}", group_digits(n)))),
         );
     }
+    lines.extend(
+        chat.context_breakdown
+            .iter()
+            .filter(|c| c.tokens > 0)
+            .map(|c| context_category_line(c, window)),
+    );
     lines
 }
 
@@ -1024,6 +1055,33 @@ mod tests {
                 "Context 999 / 1,048,576 tokens",
                 "入力 11,000",
                 "キャッシュ読取 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn context_details_show_the_category_breakdown() {
+        let mut chat = ChatState::new();
+        chat.fold_event(&serde_json::json!({
+            "kind": "context_usage", "context_tokens": 162_542, "context_window": 1_000_000,
+            "context_breakdown": [
+                {"id": "system_prompt", "name": "System prompt", "tokens": 5_747, "kind": "used"},
+                {"id": "mcp_tools_deferred", "name": "MCP tools (deferred)", "tokens": 224, "kind": "deferred"},
+                {"id": "messages", "name": "Messages", "tokens": 144_603, "kind": "used"},
+                {"id": "brand_new", "name": "Brand new", "tokens": 500, "kind": "used"},
+                {"id": "skills", "name": "Skills", "tokens": 0, "kind": "used"},
+                {"id": "free_space", "name": "Free space", "tokens": 804_458, "kind": "free"}
+            ]
+        }));
+        assert_eq!(
+            context_detail_lines(&chat),
+            [
+                "Context 162,542 / 1,000,000 tokens",
+                "システムプロンプト 5,747（0.6%）",
+                "MCP ツール 224（未ロード・合計外）",
+                "会話 144,603（14.5%）",
+                "Brand new 500（0.1%）",
+                "空き 804,458（80.4%）"
             ]
         );
     }

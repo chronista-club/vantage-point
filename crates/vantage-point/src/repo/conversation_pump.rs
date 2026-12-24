@@ -90,6 +90,7 @@ pub fn spawn_recovering_conversation_pump(
         recover,
         replay,
         None,
+        None,
     )
 }
 
@@ -106,6 +107,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     recover: Option<HistoryRecovery>,
     mut replay: Option<ReplayPort>,
     title_watcher: Option<Arc<SessionTitleHandle>>,
+    context: Option<crate::conversation::ContextLink>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     tokio::spawn(async move {
@@ -159,13 +161,16 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     topic_router
                         .conversation_progress
                         .observe_engine(&lane, session, generation, &event);
-                    activity.store(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    // ゲージの更新は会話の活動ではない（GUI を開き直しただけでも届く）。
+                    if !matches!(event, ConversationEvent::ContextUsage { .. }) {
+                        activity.store(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     match &event {
                         ConversationEvent::ReplayStart => replaying = true,
                         ConversationEvent::ReplayEnd { .. } => replaying = false,
@@ -203,11 +208,19 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     if let Some(tap) = tap.as_mut() {
                         tap.on_event(&event);
                     }
+                    let context_breakdown = context
+                        .as_ref()
+                        .and_then(|link| link.snapshot())
+                        // 保持した値が先に進んでいたら添えない（その値の event が後から届く）。
+                        .filter(|latest| latest.event() == event)
+                        .map(|latest| latest.categories)
+                        .unwrap_or_default();
                     topic_router
                         .route(RepoMessage::ConversationEvent {
                             lane: lane.clone(),
                             session,
                             event,
+                            context_breakdown,
                         })
                         .await;
                 }
@@ -284,6 +297,7 @@ async fn deliver_replay(
                     lane: target.clone(),
                     session,
                     event,
+                    context_breakdown: Vec::new(),
                 })
                 .await;
         }
@@ -552,6 +566,37 @@ mod tests {
         assert!(!active.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    /// GUI を開き直すと Context を取り直す。それを会話の活動に数えると、止まった lane が動いて見える。
+    #[tokio::test]
+    async fn context_usage_is_not_conversation_activity() {
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut events) = router
+            .subscribe("repo/conversation/data/vp~root/event")
+            .await;
+        let (tx, rx) = broadcast::channel(16);
+        let activity = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let _pump = spawn_lane_conversation_pump(
+            "vp/root".into(),
+            1,
+            rx,
+            router,
+            None,
+            Arc::clone(&activity),
+            Default::default(),
+        );
+        tx.send(ConversationEvent::ContextUsage {
+            context_tokens: 1,
+            context_window: 2,
+            turn_usage: None,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(activity.load(std::sync::atomic::Ordering::Relaxed), 7);
+    }
+
     #[tokio::test]
     async fn test_pump_routes_conversation_event_to_per_lane_topic() {
         let router = Arc::new(TopicRouter::new());
@@ -597,6 +642,7 @@ mod tests {
                 lane,
                 session,
                 event,
+                ..
             } => {
                 assert_eq!(lane, "vp/root");
                 assert_eq!(session, 2, "session は message の別 field で運ぶ");
@@ -1568,6 +1614,7 @@ mod tests {
             None,
             None,
             Some(watcher),
+            None,
         );
 
         // 1. Replay 中のイベントは完全に無視されること

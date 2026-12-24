@@ -24,6 +24,7 @@ crates/vantage-point/src/usage/
   service.rs  calc+act  いつ問い合わせるか / 値の重ね方 / watch で配信 / state zone へ保存
   probe.rs    act       CLI・file に問い合わせる（trait — test は偽物を注入）
   passive.rs  act       会話中の rate limit 通知を流し込む口
+  live.rs     act       稼働中の ClaudeHost の名簿（probe が相乗りする）
 ```
 
 配信は push channel `daemon-usage`（`daemon/server.rs` の `register_usage_channel`）。
@@ -40,13 +41,16 @@ event loop が window へ振り分ける前に拾い、tray と全 window の `S
 
 | engine | 能動（probe） | 受動 |
 |---|---|---|
-| claude | hook 無効の `control_request/get_usage` → kill。`~/.claude.json` の `oauthAccount` で plan / tier を補完、取得失敗時は `cachedUsageUtilization` に fallback（`CLAUDE_CONFIG_DIR` を尊重） | VP の chat（gui）の stream-json に流れる `rate_limit_event`（`conversation/host.rs` の stdout ポンプで translator の手前で覗く） |
+| claude | 稼働中の `ClaudeHost` があれば、その stdin に `control_request/get_usage`（spawn なし）。無い・答えない・窓が読めない時だけ、hook 無効の CLI を起こして同じ要求 → kill。`~/.claude.json` の `oauthAccount` で plan / tier を補完、取得失敗時は `cachedUsageUtilization` に fallback（`CLAUDE_CONFIG_DIR` を尊重） | VP の chat（gui）の stream-json に流れる `rate_limit_event`（`conversation/host.rs` の stdout ポンプで translator の手前で覗く） |
 | codex | `codex app-server` → `initialize` → `account/rateLimits/read {excludeResetCreditDetails:true}` → kill | `account/rateLimits/updated`（`conversation/codex_host.rs` の notification 分岐。sparse なので窓 id で重ねる） |
 | agy | `agy usage --json`（会話を作らない。契約の情報は入っていない） | plan / tier だけ: VP の chat の `session/new` / `session/load` 応答の `_meta.antigravity.tier`（`conversation/acp_host.rs` の `on_session_meta`） |
 | muse | `muse usage --json` の allowance（5h / weekly / tier / asOfMs） | — |
 | grok | `grok agent stdio` → ACP `initialize` → `_x.ai/billing` → kill（`subscription_tier` もこの応答に入るので、メールアドレスを含む `_x.ai/auth/check_subscription` は呼ばない） | — |
 
-- Claude は `--settings '{"disableAllHooks":true}'` と `--no-session-persistence` を必須とし、
+- 稼働中の host への問い合わせは最後に起きた 1 つだけに、応答待ち 5 秒で行う（会話の turn は起こさない）。
+  名簿は process に 1 つ（`usage::live::CLAUDE_HOSTS`）で、host の起動時に載り、stdout が閉じた時と参照時に
+  終了済みを外す。応答は CLI を起こした時と同じ `parse::claude_from_get_usage` に通す
+- Claude の CLI を起こす時は `--settings '{"disableAllHooks":true}'` と `--no-session-persistence` を必須とし、
   `get_usage` に `skip_behaviors: true` を付ける。user turn は送らない。CLI が更新する cache は利用するが、
   Keychain の OAuth token で `/api/oauth/usage` を直接叩かない（認証の更新は CLI に任せる）
 - probe の子プロセスは cwd = temp dir（project 単位の MCP / hook を拾わない）。継承 env は、daemon が
@@ -61,13 +65,14 @@ event loop が window へ振り分ける前に拾い、tray と全 window の `S
 
 | engine | daemon 起動時 | 定期 | 手動 Refresh |
 |---|---|---|---|
-| claude | spawn | 10 分ごと（購読者がいる間だけ） | 30 秒以内の連打はまとめる |
+| claude | 稼働中の host、無ければ spawn | 10 分ごと（購読者がいる間だけ） | 30 秒以内の連打はまとめる |
 | codex | spawn | 15 分ごと（購読者がいる間だけ） | 30 秒以内の連打はまとめる |
 | agy | spawn | 10 分ごと（購読者がいる間だけ） | 30 秒以内の連打はまとめる |
 | grok | しない | しない | 60 秒以内の連打はまとめる |
 | muse | spawn | 10 分ごと（購読者がいる間だけ） | 30 秒以内の連打はまとめる |
 
-- 受動の通知が来た engine は、定期 poll の時計を進める（通知で足りている間は spawn しない）
+- 受動の通知が来た engine は、定期 poll の時計を進める（通知で足りている間は spawn しない）。Claude は
+  進めない: 通知は turn のたびに届くが全体枠しか運ばないので、進めると会話が続く間 model 別の枠が古いまま残る
 - 定期の間隔には 30 秒の余裕を持たせる（tick が数 ms 揺れただけで 1 tick = 60 秒遅れないように）
 - snapshot は `~/.local/state/vp/usage-snapshot.json`（dev は `vp-dev`）に保存し、daemon 再起動後は
   cache として出す。grok は手動の時しか問い合わせないので、これが無いと再起動のたびに `—` に戻る
@@ -90,7 +95,7 @@ event loop が window へ振り分ける前に拾い、tray と全 window の `S
 | 入力 | 使用率 | リセット |
 |---|---|---|
 | Claude `get_usage` / `cachedUsageUtilization` | 0–100 | ISO 8601 |
-| Claude `rate_limit_event` | **0–1** | epoch **秒** |
+| Claude `rate_limit_event` | **0–1**（`unifiedWindows.<窓>.utilization`。旧版はトップレベルの `utilization` に 1 窓） | epoch **秒** |
 | Codex `account/rateLimits/*` | 0–100 | epoch **秒** |
 | agy `usage --json` | **残量**の 0–1 | ISO 8601 |
 | Grok `_x.ai/billing` | 0–100 | ISO 8601（期間の終わり） |
@@ -139,3 +144,7 @@ tray 用）と TS（`webview/src/sidebar/usage.ts::summaryWindow`）の 2 か所
   agy 1.6.4 の実測で `conversation_id` は空・`num_turns` は 0、`command.data.groups` の形は従来と同じ
   （起動込みで 4 回とも 8 秒前後。timeout は 25 秒のまま）。プラン名は ACP の session から補う
   （[design 88 §11](88-agy-acp-host.md)）。
+- 2026-12-24: `mem_1Ci62rQRBrARyuDGPAE4Ug`。Claude の poll を稼働中の `ClaudeHost` に相乗りさせた。
+  2.1.355 の実測で `rate_limit_event` のトップレベルに `utilization` が無く、受動の反映が止まっていたので、
+  `unifiedWindows` を読むようにした。`get_usage` は同じ process に続けて聞くと直前の値を返す
+  （3 秒後は同値、65 秒後は取り直し）。10 分ごとの poll には影響しない。

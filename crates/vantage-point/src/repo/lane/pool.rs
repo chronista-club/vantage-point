@@ -1093,6 +1093,18 @@ impl LanePool {
             .session_init()
     }
 
+    /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
+    pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
+        if let Some(link) = self
+            .chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .and_then(|slot| slot.host.context_link())
+        {
+            link.request_refresh();
+        }
+    }
+
     pub fn chat_commit_seq(&self, addr: &LaneAddress, session: Option<SessionKey>) -> Option<u64> {
         let resolved = self.resolve_chat_session(addr, session).ok()?;
         self.chat_engines
@@ -1184,6 +1196,7 @@ impl LanePool {
                     event: crate::conversation::ConversationEvent::Error {
                         message: error.to_string(),
                     },
+                    context_breakdown: Vec::new(),
                 })
                 .await;
         }
@@ -1453,6 +1466,7 @@ impl LanePool {
                 history_recovery,
                 host.take_replay_port(),
                 Some(std::sync::Arc::clone(&title_watcher)),
+                host.context_link(),
             );
         // lane の代表 pid は focused session に紐づける（非 focused の spawn は sidebar を動かさない）。
         let pid = host.pid();

@@ -45,7 +45,8 @@ impl CliProbe {
                 PathBuf::from("/usr/local/bin/claude"),
             ],
         );
-        claude_with_command(
+        claude_live_or_command(
+            &super::live::CLAUDE_HOSTS,
             claude_command(&program),
             &claude_config_path(),
             QUICK_TIMEOUT,
@@ -320,6 +321,39 @@ fn claude_command(program: &str) -> tokio::process::Command {
     cmd
 }
 
+/// 稼働中の host に聞き、居ない・答えない・窓が読めない時だけ CLI を起こす。
+async fn claude_live_or_command(
+    hosts: &super::live::LiveClaudeHosts,
+    cmd: tokio::process::Command,
+    path: &std::path::Path,
+    timeout: Duration,
+) -> EngineUsage {
+    if let Some(host) = hosts.latest() {
+        let error = match host.get_usage().await {
+            Ok(body) => {
+                let config = read_claude_config(path).await;
+                let usage = parse::claude_from_get_usage(&body, config.as_ref());
+                match usage.error {
+                    None if !usage.windows.is_empty() => return usage,
+                    None => "窓がありません".to_string(),
+                    Some(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+        tracing::debug!(
+            "usage: 稼働中の Claude から取れず CLI を起こす: {}",
+            redact_emails(&error)
+        );
+    }
+    claude_with_command(cmd, path, timeout).await
+}
+
+async fn read_claude_config(path: &std::path::Path) -> Option<Value> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 async fn claude_with_command(
     cmd: tokio::process::Command,
     path: &std::path::Path,
@@ -327,10 +361,7 @@ async fn claude_with_command(
 ) -> EngineUsage {
     let response = claude_control_response(cmd, timeout).await;
     // CLI 自身が cache を更新するので応答の後に読む。設定が無くても能動取得は使える。
-    let config = tokio::fs::read(path)
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let config = read_claude_config(path).await;
     let mut usage = match response {
         Ok(v) => parse::claude_from_get_usage(&v, config.as_ref()),
         Err(e) => EngineUsage::failed(UsageEngine::Claude, e),
@@ -349,6 +380,11 @@ async fn claude_with_command(
     usage
 }
 
+/// `skip_behaviors` は手元の transcript の集計（重い）を省く。
+pub(crate) fn get_usage_request() -> Value {
+    serde_json::json!({ "subtype": "get_usage", "skip_behaviors": true })
+}
+
 async fn claude_control_response(
     mut cmd: tokio::process::Command,
     timeout: Duration,
@@ -361,7 +397,7 @@ async fn claude_control_response(
     let mut stdin = child.stdin.take().ok_or("stdin が取れません")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("stdout が取れません")?).lines();
     let exchange = async {
-        let request = serde_json::json!({"type":"control_request","request_id":"usage-1","request":{"subtype":"get_usage","skip_behaviors":true}});
+        let request = serde_json::json!({"type":"control_request","request_id":"usage-1","request":get_usage_request()});
         stdin
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -379,7 +415,16 @@ async fn claude_control_response(
                 continue;
             };
             if msg["type"] == "control_response" && msg["response"]["request_id"] == "usage-1" {
-                return Ok(msg);
+                let response = &msg["response"];
+                return if response["subtype"] == "success" {
+                    Ok(response["response"].clone())
+                } else {
+                    Err(response["error"]
+                        .as_str()
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or("get_usage に失敗しました")
+                        .to_string())
+                };
             }
         }
         Err("get_usage の応答の前に終了しました".into())
@@ -601,6 +646,118 @@ mod tests {
         let usage =
             claude_with_command(cmd, &tmp.path().join("missing"), Duration::from_secs(2)).await;
         assert_eq!(usage.error.as_deref(), Some("login <redacted> failed"));
+    }
+
+    /// 起動した ClaudeHost が `get_usage` に `body` で答える（None = 答えない）。
+    #[cfg(unix)]
+    fn fake_host(dir: &std::path::Path, reply: Option<&str>) -> crate::conversation::ClaudeHost {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-claude");
+        let reply = reply.unwrap_or(":");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$*" in *--input-format*) ;; *) exit 1 ;; esac
+while IFS= read -r line; do
+  rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in *'"get_usage"'*) {reply} ;; esac
+done
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::conversation::ClaudeHost::spawn(crate::conversation::ClaudeHostConfig {
+            cwd: dir.to_string_lossy().into_owned(),
+            repo: "usage".into(),
+            lane: "lead".into(),
+            lane_label: "lead".into(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: Default::default(),
+            claude_cli_path: Some(script.to_string_lossy().into_owned()),
+        })
+        .expect("spawn")
+    }
+
+    /// 呼ばれたら `spawned` を残し、42% と答える CLI。
+    #[cfg(unix)]
+    fn marking_cli(dir: &std::path::Path) -> tokio::process::Command {
+        let mut cmd = base_command("/bin/sh");
+        cmd.args(["-c", r#"
+            touch "$1/spawned"
+            read l
+            echo '{"type":"control_response","response":{"request_id":"usage-1","subtype":"success","response":{"rate_limits":{"five_hour":{"utilization":42}}}}}'
+        "#, "test"]).arg(dir);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_host_answers_usage_without_spawning_the_cli() {
+        let state = crate::test_env::state_dir_async().await;
+        let dir = state.path();
+        let config = dir.join("config.json");
+        std::fs::write(
+            &config,
+            r#"{"oauthAccount":{"planDisplayName":"Ultra","organizationRateLimitTier":"t20"}}"#,
+        )
+        .unwrap();
+        let mut host = fake_host(
+            dir,
+            Some(
+                r#"printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"subscription_type":"max","rate_limits":{"five_hour":{"utilization":18}}}}}\n' "$rid""#,
+            ),
+        );
+        let hosts = super::super::live::LiveClaudeHosts::new();
+        hosts.register(host.config_handle());
+        let ask = || claude_live_or_command(&hosts, marking_cli(dir), &config, QUICK_TIMEOUT);
+
+        let usage = ask().await;
+        assert_eq!(usage.windows[0].used_pct, 18.0);
+        assert_eq!(usage.source, super::super::model::UsageSource::Poll);
+        assert_eq!(usage.plan.as_deref(), Some("Ultra"), "account の補完は同じ");
+        assert_eq!(usage.tier.as_deref(), Some("t20"));
+        assert!(!dir.join("spawned").exists(), "CLI を起こさない");
+
+        host.stop().await.unwrap();
+        let handle = host.config_handle();
+        while !handle.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(ask().await.windows[0].used_pct, 42.0);
+        assert!(dir.join("spawned").exists(), "終了後は CLI に戻る");
+        assert!(hosts.latest().is_none(), "終了した host は名簿に残らない");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_host_failure_falls_back_to_the_cli() {
+        let state = crate::test_env::state_dir_async().await;
+        let error = r#"printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Unsupported"}}\n' "$rid""#;
+        let no_windows = r#"printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits":{}}}}\n' "$rid""#;
+        let no_limits = r#"printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid""#;
+        for reply in [
+            None,
+            Some(error),
+            Some(no_limits),
+            Some(no_windows),
+            Some("exit 0"),
+        ] {
+            let dir = tempfile::tempdir_in(state.path()).unwrap();
+            let host = fake_host(dir.path(), reply);
+            let hosts = super::super::live::LiveClaudeHosts::new();
+            hosts.register(host.config_handle());
+            let usage = claude_live_or_command(
+                &hosts,
+                marking_cli(dir.path()),
+                &dir.path().join("missing"),
+                QUICK_TIMEOUT,
+            )
+            .await;
+            assert_eq!(usage.windows[0].used_pct, 42.0, "{reply:?}");
+        }
     }
 
     #[cfg(unix)]

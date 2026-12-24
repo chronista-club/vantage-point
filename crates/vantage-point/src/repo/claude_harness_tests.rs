@@ -36,6 +36,19 @@ while IFS= read -r line; do
       fi
       frame "$t"
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'"subtype":"get_context_usage"'*)
+      if [ -f '@DIR@/hold' ]; then
+        rm '@DIR@/hold'
+        printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/context.json')" > '@DIR@/held-reply'
+        continue
+      fi
+      [ -f '@DIR@/context-error' ] && printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"busy"}}\n' "$rid" && continue
+      [ -f '@DIR@/context.json' ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/context.json')" ;;
+    *'"subtype":"set_model"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid" ;;
+    *'"text":"turn"'*)
+      cat '@DIR@/turn.jsonl'
+      [ -f '@DIR@/held-reply' ] && cat '@DIR@/held-reply' && rm '@DIR@/held-reply' ;;
     *'"text":"die"'*) exit 0 ;;
     *'/rename '*)
       frame "$(printf '%s\n' "$line" | sed -n 's/.*\/rename \([^"]*\)".*/\1/p')" ;;
@@ -75,8 +88,14 @@ impl Rig {
 
     /// host を起こして pool に載せ、initialize の応答（= catalog 通知 1 回）まで待つ。
     async fn start(&self) {
+        let host = self.spawn_host();
+        let pump = tokio::spawn(async {});
+        self.attach(host, pump).await;
+    }
+
+    fn spawn_host(&self) -> ClaudeHost {
         let notified = Arc::clone(&self.notified);
-        let host = ClaudeHost::spawn_with_projection_observer(
+        ClaudeHost::spawn_with_projection_observer(
             ClaudeHostConfig {
                 cwd: self.dir.to_string_lossy().into_owned(),
                 repo: self.addr.repo.clone(),
@@ -92,7 +111,10 @@ impl Rig {
                 notified.fetch_add(1, Ordering::SeqCst);
             })),
         )
-        .expect("spawn");
+        .expect("spawn")
+    }
+
+    async fn attach(&self, host: ClaudeHost, pump: tokio::task::JoinHandle<()>) {
         self.state
             .lane_pool
             .write()
@@ -102,7 +124,7 @@ impl Rig {
                 1,
                 ChatEngineSlot {
                     host: ChatHost::Claude(host),
-                    pump: tokio::spawn(async {}),
+                    pump,
                     last_event_at: Default::default(),
                     turn_active: Default::default(),
                 },
@@ -397,4 +419,193 @@ async fn rejected_rename_settles_on_name_left_in_engine() {
     rig.settle().await;
     assert_eq!(rig.renames(), ["VP 側"], "再送を連鎖させない");
     assert_eq!(rig.notified(), before + 1);
+}
+
+/// context の event だけを読む購読者。
+struct ContextFeed(tokio::sync::mpsc::Receiver<(String, crate::protocol::RepoMessage)>);
+
+impl ContextFeed {
+    /// GUI に渡る JSON で、次の `kind` を待つ。
+    async fn next(&mut self, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, message) = self.0.recv().await.expect("router");
+                let message = serde_json::to_value(message).unwrap();
+                if message["event"]["kind"] == kind {
+                    return message;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{kind} が届かない"))
+    }
+
+    fn assert_no_context(&mut self) {
+        while let Ok((_, message)) = self.0.try_recv() {
+            let message = serde_json::to_value(message).unwrap();
+            assert_ne!(message["event"]["kind"], "context_usage", "{message}");
+        }
+    }
+}
+
+/// `start` と同じだが、本物の pump で router まで流す。
+async fn start_with_feed(rig: &Rig) -> ContextFeed {
+    let router = Arc::clone(&rig.state.topic_router);
+    let topic = format!(
+        "repo/conversation/data/{}/event",
+        rig.addr.canonical().replace('/', "~")
+    );
+    let (_, rx) = router.subscribe(&topic).await;
+    let host = rig.spawn_host();
+    let pump =
+        crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
+            rig.addr.canonical(),
+            1,
+            host.subscribe(),
+            router,
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+            None,
+            None,
+            Some(host.context_link()),
+        );
+    rig.attach(host, pump).await;
+    ContextFeed(rx)
+}
+
+fn context_response(tokens: u64, window: u64) -> String {
+    json!({
+        "totalTokens": tokens, "maxTokens": window, "rawMaxTokens": window,
+        "categories": [{"id": "messages", "name": "Messages", "tokens": tokens, "kind": "used"}],
+    })
+    .to_string()
+}
+
+fn assert_context(message: &Value, tokens: u64, window: u64) {
+    assert_eq!(message["event"]["context_tokens"], tokens, "{message}");
+    assert_eq!(message["event"]["context_window"], window, "{message}");
+    assert_eq!(message["context_breakdown"][0]["id"], "messages");
+    assert_eq!(message["context_breakdown"][0]["tokens"], tokens);
+}
+
+#[tokio::test]
+async fn context_arrives_before_the_first_turn_and_after_each_turn() {
+    let rig = Rig::new("ctx").await;
+    std::fs::write(rig.dir.join("context.json"), context_response(300, 900)).unwrap();
+    let mut feed = start_with_feed(&rig).await;
+    assert_context(&feed.next("context_usage").await, 300, 900);
+    assert!(rig.users().is_empty(), "turn を起こさない");
+
+    // 開き直した GUI には、内訳を消す ReplayStart より後に、取り直した値が届く。
+    std::fs::write(rig.dir.join("context.json"), context_response(350, 900)).unwrap();
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    feed.next("replay_end").await;
+    assert_context(&feed.next("context_usage").await, 350, 900);
+
+    std::fs::write(rig.dir.join("context.json"), context_response(400, 900)).unwrap();
+    std::fs::write(
+        rig.dir.join("turn.jsonl"),
+        concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s","modelUsage":{"m":{"contextWindow":1000}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+    let done = feed.next("turn_completed").await;
+    assert_eq!(
+        done["event"]["context_window"], 900,
+        "分母は get_context_usage に揃える"
+    );
+    assert!(done.get("context_breakdown").is_none());
+    assert_context(&feed.next("context_usage").await, 400, 900);
+
+    // model を替えると分母が変わるので、turn を待たずに取り直す。
+    std::fs::write(rig.dir.join("context.json"), context_response(400, 200)).unwrap();
+    let engine = rig
+        .state
+        .lane_pool
+        .read()
+        .await
+        .claude_live_config_handle(&rig.addr, 1)
+        .unwrap();
+    engine.set_model(Some("haiku")).await.unwrap();
+    assert_context(&feed.next("context_usage").await, 400, 200);
+}
+
+/// 取り直しに失敗したら、前の turn の値を開き直した GUI に配らない。
+#[tokio::test]
+async fn stale_context_is_not_replayed_after_a_failed_refresh() {
+    let rig = Rig::new("ctxstale").await;
+    std::fs::write(rig.dir.join("context.json"), context_response(300, 900)).unwrap();
+    let mut feed = start_with_feed(&rig).await;
+    feed.next("context_usage").await;
+    std::fs::write(rig.dir.join("context-error"), "").unwrap();
+    std::fs::write(
+        rig.dir.join("turn.jsonl"),
+        concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+    feed.next("turn_completed").await;
+    rig.settle().await;
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    feed.next("replay_end").await;
+    rig.settle().await;
+    feed.assert_no_context();
+}
+
+/// turn の前に頼んだ応答が turn の後に届いても、進んだゲージを戻さない（次の取り直しが失敗しても）。
+#[tokio::test]
+async fn context_requested_before_the_turn_ended_is_discarded() {
+    let rig = Rig::new("ctxlate").await;
+    std::fs::write(rig.dir.join("context.json"), context_response(300, 900)).unwrap();
+    std::fs::write(rig.dir.join("hold"), "").unwrap();
+    std::fs::write(rig.dir.join("context-error"), "").unwrap();
+    std::fs::write(
+        rig.dir.join("turn.jsonl"),
+        concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let mut feed = start_with_feed(&rig).await;
+    rig.until("応答の保留", |r| r.dir.join("held-reply").exists())
+        .await;
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+    feed.next("turn_completed").await;
+    rig.until("応答の放出", |r| !r.dir.join("held-reply").exists())
+        .await;
+    rig.settle().await;
+    feed.assert_no_context();
+}
+
+/// `get_context_usage` を知らない CLI では、従来どおり turn 完了の値だけが届く。
+#[tokio::test]
+async fn context_falls_back_to_turn_completed_without_support() {
+    let rig = Rig::new("ctxold").await;
+    std::fs::write(
+        rig.dir.join("turn.jsonl"),
+        concat!(
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s","modelUsage":{"m":{"contextWindow":1000}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let mut feed = start_with_feed(&rig).await;
+    rig.call("conversation_submit", json!({"prompt": "turn"}))
+        .await;
+    let done = feed.next("turn_completed").await;
+    assert_eq!(done["event"]["context_window"], 1000);
 }

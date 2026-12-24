@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use super::claude_context::ClaudeContext;
 use super::claude_settings::{
     ClaudeCatalog, ClaudeSettings, normalized_effort, normalized_non_default_model,
 };
@@ -19,6 +20,8 @@ use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
 const INIT_REQUEST_ID: &str = "vp-init-1";
 // Claude CLI 2.1.307+ の set_model は API 側の確認と過負荷リトライで最大 15〜18 秒待つため余裕を持たせる。
 const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+// 実測は 1 秒未満。答えない host は諦めて、usage は CLI の起動へ、ゲージは turn 完了の値へ倒す。
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 type ControlReceiver = oneshot::Receiver<Result<serde_json::Value, String>>;
@@ -106,10 +109,46 @@ pub struct ClaudeHost {
     exited: Arc<AtomicBool>,
     // SessionInit は一度しか流れず transcript にも無いため、GUI 再接続用に保持する。
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
+    context: ContextLink,
+    query_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Context の最新値と、取り直しの合図。
+#[derive(Clone)]
+pub(crate) struct ContextLink {
+    latest: Arc<Mutex<Option<ClaudeContext>>>,
+    // 強い sender は stdout ポンプだけが持つ。process が終われば取り直しの task も終わる。
+    refresh: mpsc::WeakSender<()>,
+}
+
+impl ContextLink {
+    fn latest(&self) -> std::sync::MutexGuard<'_, Option<ClaudeContext>> {
+        self.latest.lock().expect("context lock")
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<ClaudeContext> {
+        self.latest().clone()
+    }
+
+    /// 進行中の取り直しがあれば、その後にもう 1 回だけ走る（容量 1 の channel にまとめる）。
+    pub(crate) fn request_refresh(&self) {
+        if let Some(tx) = self.refresh.upgrade() {
+            let _ = tx.try_send(());
+        }
+    }
+
+    /// 持っている値を古いものとして捨て、取り直す。`latest` の lock の中で呼ぶ: 進行中だった取り直しの応答は、
+    /// 同じ lock の中で合図の有無を見て捨てられる。
+    fn invalidate(&self, latest: &mut Option<ClaudeContext>) {
+        *latest = None;
+        self.request_refresh();
+    }
 }
 
 #[derive(Clone)]
 pub struct ClaudeConfigHandle {
+    context: ContextLink,
+    query_gate: Arc<tokio::sync::Mutex<()>>,
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
@@ -266,14 +305,59 @@ impl ClaudeConfigHandle {
 
     async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
         let (request_id, rx) = self.begin_control(request).await?;
-        match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, rx).await {
+        self.await_control(&request_id, rx, CONTROL_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// サブスクの使用率（`get_usage` の応答の中身）。turn は起こさない。
+    pub async fn get_usage(&self) -> Result<serde_json::Value, String> {
+        self.query(crate::usage::probe::get_usage_request()).await
+    }
+
+    /// Context の使用量と内訳。turn は起こさない。
+    pub async fn get_context_usage(&self) -> Result<ClaudeContext, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "get_context_usage" }))
+            .await?;
+        ClaudeContext::from_response(&response)
+            .ok_or_else(|| "get_context_usage の応答に使用量がありません".to_string())
+    }
+
+    /// stdin が詰まった host でも時間内に戻る。書き込みは別 task に預けて最後まで走らせる:
+    /// 途中で捨てると stdin に半端な行が残り、次の発話まで壊れる。書き終わるまで次の問い合わせは始めないので、
+    /// 詰まった host に溜まる task は 1 つだけ。
+    async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let handle = self.clone();
+        let exchange = async move {
+            let writing = handle.query_gate.clone().lock_owned().await;
+            tokio::spawn(async move {
+                let sent = handle.begin_control(request).await;
+                drop(writing);
+                let (request_id, rx) = sent?;
+                handle.await_control(&request_id, rx, QUERY_TIMEOUT).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Claude への問い合わせが落ちました: {e}")))
+        };
+        tokio::time::timeout(QUERY_TIMEOUT, exchange)
+            .await
+            .unwrap_or_else(|_| Err("Claude が時間内に答えません".to_string()))
+    }
+
+    async fn await_control(
+        &self,
+        request_id: &str,
+        rx: ControlReceiver,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("Claude engine が終了しました".to_string()),
             Err(_) => {
                 self.pending_controls
                     .lock()
                     .expect("pending_controls lock")
-                    .remove(&request_id);
+                    .remove(request_id);
                 Err("Claude の設定応答がタイムアウトしました".to_string())
             }
         }
@@ -298,6 +382,8 @@ impl ClaudeConfigHandle {
         {
             *init_model = Some(resolved.to_string());
         }
+        // 分母は model で変わる。前の model の値を turn 完了や replay に使わせない。
+        self.context.invalidate(&mut self.context.latest());
         Ok(payload)
     }
 
@@ -550,6 +636,11 @@ impl ClaudeHost {
             on_projection.clone(),
         ));
         let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
+        let (refresh_tx, mut refresh_rx) = mpsc::channel::<()>(1);
+        let context = ContextLink {
+            latest: Arc::default(),
+            refresh: refresh_tx.downgrade(),
+        };
         let (init_ready_tx, init_ready) = watch::channel(false);
         let exited = Arc::new(AtomicBool::new(false));
 
@@ -589,6 +680,7 @@ impl ClaudeHost {
         let pump_exited = exited.clone();
         let pump_session_init = session_init.clone();
         let pump_title = title.clone();
+        let pump_context = context.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -596,6 +688,11 @@ impl ClaudeHost {
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(frame) = classify_control_frame(&line) {
+                    let initialized = matches!(
+                        &frame,
+                        ControlFrame::ControlResponse { request_id: Some(id), .. }
+                            if id == INIT_REQUEST_ID
+                    );
                     handle_control_frame(
                         frame,
                         &tx,
@@ -606,6 +703,9 @@ impl ClaudeHost {
                         on_projection.as_ref(),
                         &init_ready_tx,
                     );
+                    if initialized {
+                        pump_context.request_refresh();
+                    }
                     continue;
                 }
                 if let Some(name) = title_changed(&line) {
@@ -644,11 +744,32 @@ impl ClaudeHost {
                         // 載らない = 保持しないと GUI 再起動で永久に失われる）。
                         *pump_session_init.lock().expect("session_init lock") = Some(event.clone());
                     }
-                    let _ = tx.send(event);
+                    if matches!(
+                        event,
+                        ConversationEvent::TurnCompleted { .. } | ConversationEvent::Error { .. }
+                    ) {
+                        // 送信までを lock に含め、turn の前に取った値がこの event の後に流れないようにする。
+                        let mut latest = pump_context.latest();
+                        // `modelUsage.contextWindow` は圧縮の方針を含まない。分母を揃えないと turn ごとに針が動く。
+                        if let ConversationEvent::TurnCompleted {
+                            context_window: Some(window),
+                            ..
+                        } = &mut event
+                            && let Some(context) = latest.as_ref()
+                        {
+                            *window = context.window;
+                        }
+                        pump_context.invalidate(&mut latest);
+                        let _ = tx.send(event);
+                    } else {
+                        let _ = tx.send(event);
+                    }
                 }
             }
             tracing::debug!("ClaudeHost stdout ポンプ終了（repo={repo}, lane={lane}）");
             pump_exited.store(true, Ordering::Release);
+            crate::usage::live::CLAUDE_HOSTS.prune();
+            drop(refresh_tx);
             let _ = init_ready_tx.send(true);
             for (_, responder) in pump_controls.lock().expect("pending_controls lock").drain() {
                 let _ = responder.send(Err("Claude engine が終了しました".to_string()));
@@ -689,9 +810,35 @@ impl ClaudeHost {
             init_ready,
             exited,
             session_init,
+            context,
+            query_gate: Arc::default(),
         };
         // 休眠中に VP で変えた名前を渡す。
         host.config_handle().spawn_title_sync();
+        crate::usage::live::CLAUDE_HOSTS.register(host.config_handle());
+        let handle = host.config_handle();
+        let tx = host.event_tx.clone();
+        tokio::spawn(async move {
+            while refresh_rx.recv().await.is_some() {
+                let context = handle.get_context_usage().await;
+                let mut latest = handle.context.latest();
+                if !refresh_rx.is_empty() {
+                    // 待つ間に turn か model が進んだ。この応答は古いので、次の応答に任せる。
+                    continue;
+                }
+                match context {
+                    Ok(context) => {
+                        let event = context.event();
+                        *latest = Some(context);
+                        let _ = tx.send(event);
+                    }
+                    Err(e) => {
+                        *latest = None;
+                        tracing::debug!("conversation: Context の内訳を取れず: {e}");
+                    }
+                }
+            }
+        });
         Ok(host)
     }
 
@@ -711,6 +858,8 @@ impl ClaudeHost {
             title: self.title.clone(),
             catalog: self.catalog.clone(),
             session_init: self.session_init.clone(),
+            context: self.context.clone(),
+            query_gate: self.query_gate.clone(),
             init_ready: self.init_ready.clone(),
             exited: self.exited.clone(),
         }
@@ -726,6 +875,10 @@ impl ClaudeHost {
 
     pub fn session_init(&self) -> Option<ConversationEvent> {
         self.session_init.lock().expect("session_init lock").clone()
+    }
+
+    pub(crate) fn context_link(&self) -> ContextLink {
+        self.context.clone()
     }
 
     pub fn commit_seq(&self) -> u64 {
@@ -1072,6 +1225,43 @@ fn handle_control_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// stdin を読まない host に聞き続けても、待つ task と未決の要求を溜めない。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queries_to_a_stuck_host_give_up_without_piling_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::test_env::state_dir_async().await;
+        let script = state.path().join("stuck-claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$*\" in *--input-format*) exec sleep 60 ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = Arc::new(
+            ClaudeHost::spawn(ClaudeHostConfig {
+                cwd: state.path().to_string_lossy().into_owned(),
+                repo: "stuck".into(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                resume_session_id: None,
+                settings: Default::default(),
+                claude_cli_path: Some(script.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        );
+        let writer = host.clone();
+        let blocked = tokio::spawn(async move { writer.submit(&"x".repeat(1 << 20)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let handle = host.config_handle();
+        let (a, b, c) = tokio::join!(handle.get_usage(), handle.get_usage(), handle.get_usage());
+        assert!(a.is_err() && b.is_err() && c.is_err());
+        assert_eq!(host.pending_controls.lock().unwrap().len(), 1);
+        assert!(!blocked.is_finished(), "stdin は詰まったまま");
+        blocked.abort();
+    }
 
     fn tail_after(lines: &[&str]) -> InFlight {
         let mut translator = ClaudeTranslator::new();
