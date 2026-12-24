@@ -1,8 +1,8 @@
-# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳
+# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP
 
 > **Status**: Draft
-> **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`
-> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/lane/`
+> **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`、`mem_1Ci62rUYVfY2SnLLxUaKfJ`
+> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `mcp_panel.rs` / `slash.rs` / `engine_strip.rs`）
 
 ## Abstract
 
@@ -32,7 +32,7 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - 稼働中の `ClaudeHost`（`!is_finished()`）が存在する状態で `conversation_set_settings` が呼ばれた場合:
   1. `lane_pool` のロックを解放した上で `ClaudeConfigHandle::lock_apply`（host 単位の非同期 Mutex）を獲得し、同一 session への並行呼び出しに対して `current` 読取・`apply_settings`・`session_registry` 保存を一貫して直列化する。
   2. モデル変更に伴い、前のモデルから持ち越された `effort` が新モデルで非対応になった場合は `effort: None` に正規化する。同一モデルに対する非対応 `effort` の明示指定、およびモデル変更と同時に新しく指定された非対応 `effort` は送信前にエラーで拒否する。
-  3. 差分に応じて `set_model`（未指定時は `"default"`）と `apply_flag_settings`（`{"effortLevel": <level|null>}`）を送り、`subtype == "success"`（欠落・他値はエラー扱い）を確認する。タイムアウトは Claude CLI 2.1.307+ の API 確認・リトライ窓（15〜18 秒）を上回る 25 秒とする。後段の `apply_flag_settings` が失敗した場合は `set_model` のベストエフォート巻き戻しを試み、失敗時は警告ログを残す。カタログ未着（旧版 CLI または `initialize` 待機タイムアウト）時は静的候補表へは戻さず `ClaudeSettings::normalized` と engine 側の応答検査に委ねる。
+  3. 差分に応じて `set_model`（未指定時は `"default"`）と `apply_flag_settings`（変わった key だけ。`{"effortLevel": <level|null>, "outputStyle": <name|null>}`）を送り、`subtype == "success"`（欠落・他値はエラー扱い）を確認する。タイムアウトは Claude CLI 2.1.307+ の API 確認・リトライ窓（15〜18 秒）を上回る 25 秒とする。後段の `apply_flag_settings` が失敗した場合は `set_model` のベストエフォート巻き戻しを試み、失敗時は警告ログを残す。カタログ未着（旧版 CLI または `initialize` 待機タイムアウト）時は静的候補表へは戻さず `ClaudeSettings::normalized` と engine 側の応答検査に委ねる。
   4. `claude -p` はプロセス起動後に一度しか `system/init` を出さないため、`set_model` 応答の解決済み `response.model` で保持中の `SessionInit.model` を更新し、稼働中の `conversation_progress` や `in_flight` をリセットしないよう `topic_router` へ直接 `SessionInit` を再配信する（GPUI の `ChatState.header_model`・サイドバー表示・再接続 replay を即座に追従させる）。
   5. 成功した設定だけを `session_registry` に保存し、`emit_lane_update` で投影を配信する。`drop_chat_engine` は呼ばず、同一 PID を維持する。
   6. engine が `subtype == "error"`・`subtype` 欠落・タイムアウト・終了を返した場合は `Err` を返し、`session_registry` の既存設定を上書きしない。
@@ -81,12 +81,69 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   置き換える。揃えないと turn のたびに針が動く。`set_model` の成功で直前の値を捨て、前の model の分母を使わない。
 - **未対応の CLI / 失敗**: 応答待ちは 5 秒。取れなければ従来どおり `TurnCompleted` の値だけで動く（内訳は出ない）。
 
+### 5. `/` command の一覧
+
+`initialize` 応答の `commands[]` を候補の正本にする（Claude Code 2.1.355 で実測）。
+
+| 項目 | 実測 |
+|---|---|
+| `name` / `description` / `argumentHint` | 全件にある。`argumentHint` は空文字のことがある。plugin は `plugin:name` |
+| `aliases` | ある時だけ付く（`clear` → `reset` / `new`、`chronista-style:tdd` → `tdd`） |
+| `menuDescription` | 組み込み skill の一部にだけ付く人向けの短文。`description` が model 向けの長文なので、あればこちらを使う |
+| `system/init` の `slash_commands` | 最初の turn まで届かない。件数は `commands[]` と同じで、一部の名前だけが修飾名（`anthropic-skills:docs` と `docs`）。両方を混ぜると重複する |
+| `{"type":"system","subtype":"commands_changed","commands":[…]}` | command ファイルを足すと、turn を待たずに全件が届く |
+
+- 一覧は `ClaudeCatalog.commands` に持つ。大きいので lane 投影には載せず、GUI が `/` を開いた時に RPC
+  `conversation_commands` で取る。眠っている session でも、同じ repo で直近に観測した一覧を返す。
+- 一覧が空（未観測・旧版 CLI・取得の失敗）なら、従来の `slash_commands` → FS スキャンの順に倒す。
+- 別名は絞り込みにだけ使い、確定時は正式名を入れる。
+
+### 6. `@` ファイル補完
+
+`control_request` `{"subtype":"file_suggestions","query":<string>}` →
+`{"suggestions":[{"path":…}],"cwd":…}`（2.1.355 で実測）。
+
+- 絞り込みと並び順は CLI のものをそのまま使う。空の `query` は cwd 直下の一覧。ディレクトリは末尾が `/`。
+  `~/.claude/` 配下の絶対 path が混ざることがある。`limit` は無視される。
+- 空白を含む path は `@"…"` と書くと CLI が展開する。`@` は文頭か空白の直後だけで開く。
+- 操作: `↑` / `↓` で選び、`Tab` / `Enter` / クリックで確定、`Esc` でその `@` を離れるまで閉じる。ディレクトリを
+  選ぶと中へ進み、同じ行をもう一度選ぶとディレクトリ自体の指定として閉じる。IME の変換中はキーを奪わない。
+- 問い合わせは pane ごとに同時に 1 つ。待つ間の打鍵は、応答の後に最後の語だけを問い合わせる。
+- 眠っている engine は起こさない（起こすと中断した turn が再開し得る）。候補の代わりに理由を 1 行で出す。
+
+### 7. Output style
+
+`initialize` 応答の `available_output_styles`（名前の配列。独自 style を含む）と `output_style`（今の値）を使う。
+変更は `apply_flag_settings` の `{"outputStyle": <name|null>}` で、次の turn から効く（独自 style の出力で確認）。
+
+- **CLI は存在しない名前も success で受ける**。VP が一覧と照合して拒否する。保存後に style のファイルが消えた
+  場合は、その名前を選択肢に残し、ほかの設定の変更を止めない。
+- **起動引数で渡さない**。`null` は「上書きをやめる」だが、`--settings` で渡した値には戻ってしまい、既定へ戻せない。
+  保存済みの style は、起動時に `initialize` の直後・最初の発話より前に同じ frame で送る。
+- 選択肢は、空文字 = `Default (<設定ファイルの style>)`、`default` = `Standard`（CLI 標準の明示）、その他は名前のまま。
+- TUI の session には渡さない（`flag_pairs` に含めない）。
+
+### 8. MCP の状態と操作
+
+| request | 応答（2.1.355 で実測） |
+|---|---|
+| `{"subtype":"mcp_status"}` | `mcpServers[]`: `name` / `status`（`connected` / `failed` / `needs-auth` / `pending` / `disabled`）/ `error` / `scope` / `tools[]` / `config` ほか |
+| `{"subtype":"mcp_reconnect","serverName":<string>}` | 成功に中身は無い。接続できなければ理由つきの error。応答しない server は 30 秒で error。`disabled` の server は拒否 |
+| `{"subtype":"mcp_toggle","serverName":<string>,"enabled":<bool>}` | 成功に中身は無い。`~/.claude.json` の project ごとの `disabledMcpServers` に保存され、次の起動にも効く |
+
+- `config` は env・ヘッダ・起動引数を含み得るので、daemon の外へ出さない（`McpServerStatus` に写した項目だけを返す）。
+- Engine Control Strip の MCP チップ（接続中 / 有効な数）を押すとパネルが開き、その時に状態を取る。手当てが要る
+  server（失敗・要ログイン）を先に並べ、操作は pane ごとに 1 つずつ。操作の後は成否によらず取り直す。
+- 再接続の待ちは CLI の 30 秒を上回る 40 秒（GUI は 45 秒）。ログインは扱わない（Console の `/mcp` で行う）。
+
 ## やってはいけない
 
 - `EngineKind::Claude` にモデルや effort の固定候補表を復活させない。
 - `control_response` の `subtype == "success"` を確認する前に `session_registry` へ新しい `ClaudeSettings` を永続化しない。
 - 稼働中の `ClaudeHost` があるときに設定変更で `drop_chat_engine` を呼ばない（背景 agent が落ちる）。
 - `control_request` の応答待ち中に `RepoState::lane_pool` のロックを保持しない。
+- output style を `--settings` などの起動引数で渡さない（稼働中に既定へ戻せなくなる）。
+- `mcp_status` の応答をそのまま GUI やログへ流さない（`config` に秘密値が入り得る）。
 - `session_title_changed` を受けた処理から `rename_session` を送らない。また、echo を `session_registry::set_title` で保存しない（`Auto` が `Manual` に変わる）。
 
 ## Status log
@@ -94,3 +151,4 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - 2026-12-16: Claude Code 2.1.346 の `initialize` / `set_model` / `apply_flag_settings` 実測（`mem_1Ci4SZf1LzuvRDKGDLWnKq`）に基づき初版設計・実装を作成。次ターン API 要求への実反映と稼働中背景 subagent の継続は実機確認項目として分離。
 - 2026-12-24: §3 セッション名の双方向同期を追加（`mem_1Ci62rLYn5kbffxLjZVSGq`、2.1.355 で frame を実測）。GUI での反映は実機確認待ち。
 - 2026-12-24: §4 Context メーターと内訳を追加（`mem_1Ci62rQRBrARyuDGPAE4Ug`、2.1.355 で応答を実測）。GUI での表示は実機確認待ち。
+- 2026-12-24: §5〜§8 入力補完・output style・MCP を追加（`mem_1Ci62rUYVfY2SnLLxUaKfJ`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。

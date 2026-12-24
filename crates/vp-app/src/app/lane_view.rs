@@ -58,6 +58,7 @@ pub(crate) fn session_list_payload(
                 "image_capable": s.image_capable,
                 "model_choices": s.model_choices,
                 "effort_choices": s.effort_choices,
+                "output_style_choices": s.output_style_choices,
                 "settings": s.settings,
                 "permission_choices": s.permission_choices,
                 "acp_config": s.acp_config,

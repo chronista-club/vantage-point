@@ -99,6 +99,7 @@ mod tests {
                     image_capable: false,
                     model_choices: vec![],
                     effort_choices: vec![],
+                    output_style_choices: vec![],
                     settings: None,
                     permission_choices: vec![],
                     last_activity_at: None,

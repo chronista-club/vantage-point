@@ -25,7 +25,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
       [ -f '@DIR@/startup-title' ] && frame "$(cat '@DIR@/startup-title')"
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"default","displayName":"Default"}]}}}\n' "$rid" ;;
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"default","displayName":"Default"}],"commands":[{"name":"clear","description":"Start over","argumentHint":"[name]","aliases":["reset"]}],"output_style":"Learning","available_output_styles":["default","Learning","Concise"]}}}\n' "$rid" ;;
     *'"subtype":"rename_session"'*)
       t=$(printf '%s\n' "$line" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')
       if [ -f '@DIR@/interleave' ]; then frame "$(cat '@DIR@/interleave')"; rm '@DIR@/interleave'; fi
@@ -46,6 +46,18 @@ while IFS= read -r line; do
       [ -f '@DIR@/context.json' ] && printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/context.json')" ;;
     *'"subtype":"set_model"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid" ;;
+    *'"subtype":"apply_flag_settings"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'"subtype":"file_suggestions"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"suggestions":[{"path":"src/"},{"path":"docs/a b.md"}],"cwd":"/x"}}}\n' "$rid" ;;
+    *'"subtype":"mcp_status"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcpServers":[{"name":"db","status":"failed","error":"ENOENT","config":{"env":{"TOKEN":"s3cret"}},"scope":"user"}]}}}\n' "$rid" ;;
+    *'"serverName":"nope"'*)
+      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Server not found: nope"}}\n' "$rid" ;;
+    *'"subtype":"mcp_reconnect"'*|*'"subtype":"mcp_toggle"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'"text":"add-command"'*)
+      printf '{"type":"system","subtype":"commands_changed","commands":[{"name":"clear"},{"name":"late","description":"new"}],"session_id":"s"}\n' ;;
     *'"text":"turn"'*)
       cat '@DIR@/turn.jsonl'
       [ -f '@DIR@/held-reply' ] && cat '@DIR@/held-reply' && rm '@DIR@/held-reply' ;;
@@ -94,6 +106,13 @@ impl Rig {
     }
 
     fn spawn_host(&self) -> ClaudeHost {
+        self.spawn_host_with(Default::default())
+    }
+
+    fn spawn_host_with(
+        &self,
+        settings: crate::conversation::claude_settings::ClaudeSettings,
+    ) -> ClaudeHost {
         let notified = Arc::clone(&self.notified);
         ClaudeHost::spawn_with_projection_observer(
             ClaudeHostConfig {
@@ -103,7 +122,7 @@ impl Rig {
                 lane_label: "lead".into(),
                 session_key: 1,
                 resume_session_id: None,
-                settings: Default::default(),
+                settings,
                 claude_cli_path: Some(self.dir.join("fake-claude").to_string_lossy().into()),
             },
             None,
@@ -181,11 +200,24 @@ impl Rig {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    async fn call(&self, method: &str, mut payload: Value) -> Value {
-        payload["lane"] = json!(self.addr.canonical());
-        dispatch_repo_method(&self.state, method, payload)
+    async fn call(&self, method: &str, payload: Value) -> Value {
+        self.try_call(method, payload)
             .await
             .unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    async fn try_call(&self, method: &str, mut payload: Value) -> Result<Value, String> {
+        payload["lane"] = json!(self.addr.canonical());
+        dispatch_repo_method(&self.state, method, payload).await
+    }
+
+    /// 送った `subtype` の request（届いた順）。
+    fn requests(&self, subtype: &str) -> Vec<Value> {
+        self.stdin()
+            .into_iter()
+            .map(|v| v["request"].clone())
+            .filter(|r| r["subtype"] == subtype)
+            .collect()
     }
 }
 
@@ -757,4 +789,245 @@ async fn request_withdrawn_by_the_engine_is_closed_refused_and_not_redelivered()
     assert_ne!(progress.phase, ProgressPhase::Requesting);
     assert!(answer(&rig, "p1").await.is_err());
     assert_eq!(cards_after_replay(&rig, &mut feed).await, []);
+}
+
+#[tokio::test]
+async fn file_suggestions_and_mcp_reach_the_live_host() {
+    let rig = Rig::new("query").await;
+    rig.start().await;
+    let found = rig
+        .call(
+            "conversation_file_suggestions",
+            json!({"session": 1, "query": "a b"}),
+        )
+        .await;
+    assert_eq!(found["paths"], json!(["src/", "docs/a b.md"]));
+    assert_eq!(rig.requests("file_suggestions")[0]["query"], "a b");
+
+    let status = rig
+        .call("conversation_mcp_status", json!({"session": 1}))
+        .await;
+    assert_eq!(status["servers"][0]["name"], "db");
+    assert_eq!(status["servers"][0]["error"], "ENOENT");
+    assert!(!status.to_string().contains("s3cret"), "{status}");
+
+    rig.call(
+        "conversation_mcp_reconnect",
+        json!({"session": 1, "server": "db"}),
+    )
+    .await;
+    rig.call(
+        "conversation_mcp_toggle",
+        json!({"session": 1, "server": "db", "enabled": false}),
+    )
+    .await;
+    assert_eq!(
+        rig.requests("mcp_reconnect"),
+        [json!({"subtype": "mcp_reconnect", "serverName": "db"})]
+    );
+    assert_eq!(
+        rig.requests("mcp_toggle"),
+        [json!({"subtype": "mcp_toggle", "serverName": "db", "enabled": false})]
+    );
+    let err = rig
+        .try_call(
+            "conversation_mcp_reconnect",
+            json!({"session": 1, "server": "nope"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("Server not found"), "CLI の理由を返す: {err}");
+}
+
+#[tokio::test]
+async fn queries_validate_and_never_wake_a_sleeping_engine() {
+    let rig = Rig::new("asleep").await;
+    for (method, payload) in [
+        (
+            "conversation_file_suggestions",
+            json!({"session": 1, "query": ""}),
+        ),
+        ("conversation_mcp_status", json!({"session": 1})),
+        ("conversation_file_suggestions", json!({"session": 1})),
+        ("conversation_file_suggestions", json!({"query": "x"})),
+        ("conversation_mcp_reconnect", json!({"session": 1})),
+        (
+            "conversation_mcp_toggle",
+            json!({"session": 1, "server": "db"}),
+        ),
+    ] {
+        assert!(
+            rig.try_call(method, payload.clone()).await.is_err(),
+            "{method} {payload}"
+        );
+    }
+    let none = rig
+        .call("conversation_commands", json!({"session": 1}))
+        .await;
+    assert_eq!(none["commands"], json!([]));
+    assert!(rig.stdin().is_empty());
+}
+
+#[tokio::test]
+async fn commands_follow_the_changes_the_cli_announces() {
+    let rig = Rig::new("commands").await;
+    rig.start().await;
+    let first = rig
+        .call("conversation_commands", json!({"session": 1}))
+        .await;
+    assert_eq!(
+        first["commands"],
+        json!([{"name": "clear", "description": "Start over", "argument_hint": "[name]", "aliases": ["reset"]}])
+    );
+    rig.call("conversation_submit", json!({"prompt": "add-command"}))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = rig
+            .call("conversation_commands", json!({"session": 1}))
+            .await;
+        if now["commands"][1]["name"] == "late" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{now}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn output_style_switches_live_and_returns_to_the_inherited_one() {
+    let rig = Rig::new("style").await;
+    rig.start().await;
+    let set = |claude: Value| json!({"session": 1, "settings": {"claude": claude}});
+    let saved = |rig: &Rig| {
+        rig.entry()
+            .settings
+            .and_then(|s| s.claude().cloned())
+            .and_then(|c| c.output_style)
+    };
+    rig.call(
+        "conversation_set_settings",
+        set(json!({"output_style": "Concise"})),
+    )
+    .await;
+    assert_eq!(saved(&rig).as_deref(), Some("Concise"));
+
+    let err = rig
+        .try_call(
+            "conversation_set_settings",
+            set(json!({"output_style": "Nope"})),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("Nope"), "{err}");
+    assert_eq!(saved(&rig).as_deref(), Some("Concise"));
+
+    rig.call("conversation_set_settings", set(json!({}))).await;
+    assert_eq!(saved(&rig), None);
+    let sent: Vec<Value> = rig
+        .requests("apply_flag_settings")
+        .into_iter()
+        .map(|r| r["settings"].clone())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"outputStyle": "Concise"}),
+            json!({"outputStyle": null})
+        ],
+        "変えた key だけを送り、CLI が黙って受ける未知の style は送らない"
+    );
+}
+
+/// 保存済みの style は、最初の発話より先に、`initialize` の後で渡す。
+#[tokio::test]
+async fn saved_output_style_is_applied_before_the_first_prompt() {
+    let rig = Rig::new("boot-style").await;
+    let host = rig.spawn_host_with(crate::conversation::claude_settings::ClaudeSettings {
+        output_style: Some("Concise".into()),
+        ..Default::default()
+    });
+    host.submit("最初の発話").await.unwrap();
+    rig.until("発話", |r| r.users().len() == 1).await;
+    let order: Vec<String> = rig
+        .stdin()
+        .iter()
+        .filter(|v| v["request"]["subtype"] != "get_context_usage")
+        .map(|v| {
+            let subtype = v["request"]["subtype"].as_str();
+            subtype.or(v["type"].as_str()).unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(order, ["initialize", "apply_flag_settings", "user"]);
+}
+
+/// 実 CLI との契約。turn は起こさない。使い捨ての cwd なので `mcp_toggle` の保存先も使い捨てになる。
+#[tokio::test]
+#[ignore = "requires claude CLI"]
+async fn real_cli_answers_the_control_requests_we_depend_on() {
+    use crate::conversation::claude_settings::ClaudeSettings;
+    let _state = crate::test_env::state_dir_async().await;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("docs/日本語 メモ.md", "x");
+    write(
+        ".mcp.json",
+        r#"{"mcpServers":{"vp-broken":{"command":"/nonexistent/x"}}}"#,
+    );
+    write(
+        ".claude/settings.json",
+        r#"{"enableAllProjectMcpServers":true,"outputStyle":"Concise"}"#,
+    );
+    let host = ClaudeHost::spawn(ClaudeHostConfig {
+        cwd: dir.path().to_string_lossy().into_owned(),
+        repo: "real-cli".into(),
+        lane: "lead".into(),
+        lane_label: "lead".into(),
+        session_key: 1,
+        resume_session_id: None,
+        settings: ClaudeSettings {
+            output_style: Some("Learning".into()),
+            ..Default::default()
+        },
+        claude_cli_path: None,
+    })
+    .unwrap();
+    let handle = host.config_handle();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let catalog = loop {
+        if let Some(catalog) = handle.catalog() {
+            break catalog;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "initialize の応答");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(catalog.default_output_style.as_deref(), Some("Concise"));
+    assert!(catalog.output_styles.iter().any(|s| s == "Learning"));
+    let clear = catalog.commands.iter().find(|c| c.name == "clear").unwrap();
+    assert!(!clear.description.is_empty() && !clear.aliases.is_empty());
+
+    let current = ClaudeSettings {
+        output_style: Some("Learning".into()),
+        ..Default::default()
+    };
+    let inherit = ClaudeSettings::default();
+    let cleared = handle.apply_settings(&current, &inherit).await;
+    assert_eq!(cleared, Ok(inherit));
+
+    let paths = handle.file_suggestions("日本").await.unwrap();
+    assert_eq!(paths, ["docs/日本語 メモ.md"]);
+
+    let status = async || {
+        let servers = handle.mcp_status().await.unwrap();
+        let found = servers.into_iter().find(|s| s.name == "vp-broken");
+        found.expect("project の MCP server").status
+    };
+    assert!(handle.mcp_reconnect("vp-broken").await.is_err());
+    assert_eq!(status().await, "failed");
+    handle.mcp_toggle("vp-broken", false).await.unwrap();
+    assert_eq!(status().await, "disabled");
 }

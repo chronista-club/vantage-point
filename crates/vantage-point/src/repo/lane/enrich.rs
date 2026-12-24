@@ -67,13 +67,15 @@ pub(crate) fn apply_claude_catalog(
         if EngineKind::from_agent(&s.agent) != Some(EngineKind::Claude) {
             continue;
         }
-        let selected_model = s
+        let settings = s
             .settings
             .as_ref()
-            .and_then(crate::conversation::EngineSettings::claude)
-            .and_then(|c| c.model.as_deref());
+            .and_then(crate::conversation::EngineSettings::claude);
+        let selected_model = settings.and_then(|c| c.model.as_deref());
         s.model_choices = catalog.model_choices_for(selected_model);
         s.effort_choices = catalog.effort_choices_for(selected_model);
+        s.output_style_choices =
+            catalog.output_style_choices_for(settings.and_then(|c| c.output_style.as_deref()));
     }
 }
 
@@ -96,6 +98,7 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
                     image_capable: kind.is_some_and(EngineKind::image_capable),
                     model_choices: kind.map(EngineKind::model_choices).unwrap_or_default(),
                     effort_choices: kind.map(EngineKind::effort_choices).unwrap_or_default(),
+                    output_style_choices: Vec::new(),
                     settings: s.settings.clone(),
                     permission_choices: kind
                         .map(EngineKind::permission_choices)
@@ -186,6 +189,8 @@ mod tests {
                     supported_effort_levels: vec![],
                 },
             ],
+            output_styles: vec!["default".into(), "Explanatory".into()],
+            ..Default::default()
         };
         apply_claude_catalog(&mut info, Some(&catalog));
         let sessions = &info.sessions.unwrap().sessions;
@@ -197,6 +202,8 @@ mod tests {
         assert_eq!(s1_efforts, ["", "low", "high"]);
         assert!(sessions[1].effort_choices.is_empty());
         assert!(sessions[2].model_choices.is_empty());
+        assert_eq!(sessions[0].output_style_choices.len(), 3);
+        assert!(sessions[2].output_style_choices.is_empty());
     }
 
     #[test]

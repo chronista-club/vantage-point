@@ -8,6 +8,9 @@
 //!   subagent dock, Codex queue, multi-line `CreoTextarea` composer, image attachment, voice).
 //! - [`user_icon`]: ユーザー発言ヘッダーの「自分」アイコンのプリセット（Settings で選ぶ）。
 //! - [`slash`]: Composer 先頭 `/` の Slash Commands 補完（純粋ロジック）。
+//! - [`at_mention`]: Composer の `@` ファイル補完（純粋ロジック）。
+//! - [`claude_control`]: 稼働中の Claude への問い合わせ（`@` / `/` の候補、MCP）と `@` 補完の描画。
+//! - [`mcp_panel`]: Engine Control Strip の MCP パネル。
 //! - [`engine_strip`]: Composer 直上の Engine Control Strip（Context スピードメーター +
 //!   engine 設定チップ + その場で上に開く選択肢）。
 //! - [`composer_input`]: Pattern B の 2 段デッキ上段（`CreoTextarea`）の高さ計算と動的 `max_rows` 適用。
@@ -17,11 +20,14 @@
 //!   ライトボックス・Board ピン・外部で開く、の計算と I/O。
 //! - [`thumb_cache`]: 添付画像の縮小サムネイル生成（展開爆弾ガード付き）と `scratch/chat-thumbs` 軽量キャッシュ。
 
+pub mod at_mention;
+pub(crate) mod claude_control;
 pub mod composer_input;
 pub mod engine_strip;
 pub mod guided_button;
 pub mod interaction_cards;
 pub mod markdown;
+pub mod mcp_panel;
 pub mod media;
 pub mod media_view;
 pub mod model;

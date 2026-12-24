@@ -117,6 +117,8 @@ pub struct LaneSessionView {
     pub model_choices: Vec<crate::conversation::engine::Choice>,
     #[serde(default)]
     pub effort_choices: Vec<crate::conversation::engine::Choice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_style_choices: Vec<crate::conversation::engine::Choice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<crate::conversation::EngineSettings>,
     #[serde(default)]

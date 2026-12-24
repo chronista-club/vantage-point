@@ -3,7 +3,8 @@
 //! 旧 WebView 実装（`webview/slash.ts`）の判断をそのまま Rust に移し、候補の出どころに
 //! Hybrid フォールバックを足したもの:
 //! - 第一候補は engine が `system/init` 等で通知した `slash_commands`（CLI 側で絞り込み済み）。
-//! - それが空のときだけ、Rrail Skills タブと同じ FS スキャン結果（`AgentSkillsSnapshot`）を候補にする。
+//! - Claude は CLI の一覧（引数の説明・別名つき）を daemon から取り、あればそれだけを使う。
+//! - それらが空のときだけ、Rrail Skills タブと同じ FS スキャン結果（`AgentSkillsSnapshot`）を候補にする。
 //!   live があるときのスキャン結果は、同名 command の説明を補うだけで候補は増やさない。
 //!
 //! GPUI に依存しない data / calculations だけを置き、UI とキー操作は `view.rs` が担う。
@@ -23,10 +24,42 @@ const MAX_DESCRIPTION_CHARS: usize = 160;
 const LIVE_SESSION_SCOPE: &str = "live session";
 
 /// 補完候補 1 件。`name` は先頭 `/` を含まない。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlashCommandCandidate {
     pub name: String,
     pub description: Option<String>,
+    /// 引数の書き方（`[name]` など）。
+    pub argument_hint: Option<String>,
+    /// 別名。絞り込みに使い、確定時は `name` を入れる。
+    pub aliases: Vec<String>,
+}
+
+/// daemon の `conversation_commands` の一覧を候補にする（CLI の並び順のまま）。
+#[must_use]
+pub fn parse_engine_commands(commands: &serde_json::Value) -> Vec<SlashCommandCandidate> {
+    let mut seen = HashSet::new();
+    commands
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let name = normalize_name(c["name"].as_str()?);
+            if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            Some(SlashCommandCandidate {
+                name: name.to_string(),
+                description: c["description"].as_str().and_then(one_line),
+                argument_hint: c["argument_hint"].as_str().and_then(one_line),
+                aliases: c["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(|a| normalize_name(a).to_string()))
+                    .collect(),
+            })
+        })
+        .collect()
 }
 
 /// 補完の絞り込み語（`/` 抜き）。行頭の `/` でしか開かず、空白（改行含む）が来たら引数なので閉じる。
@@ -89,6 +122,7 @@ pub fn resolve_slash_candidates(
             out.push(SlashCommandCandidate {
                 name: norm.to_string(),
                 description: doc,
+                ..Default::default()
             });
         }
         return out;
@@ -111,6 +145,7 @@ pub fn resolve_slash_candidates(
         out.push(SlashCommandCandidate {
             name: norm.to_string(),
             description: skill.description.as_deref().and_then(one_line),
+            ..Default::default()
         });
     }
     out
@@ -125,20 +160,28 @@ fn vp_builtin_slash_candidates() -> Vec<SlashCommandCandidate> {
     vec![SlashCommandCandidate {
         name: VP_RENAME_COMMAND.to_string(),
         description: Some("現在のセッション名を変更（空でリセット）".to_string()),
+        ..Default::default()
     }]
 }
 
-/// Composer に出す候補 = VP 組み込み + [`resolve_slash_candidates`]（重複は組み込みが勝つ）。
+/// Composer に出す候補 = VP 組み込み + engine の一覧（重複は組み込みが勝つ）。
+/// `engine_commands` が空の時だけ [`resolve_slash_candidates`] に倒す。
 #[must_use]
 pub fn resolve_composer_slash_candidates(
+    engine_commands: &[SlashCommandCandidate],
     live_slash_commands: &[String],
     live_command_docs: &HashMap<String, String>,
     fallback_skills: Option<&AgentSkillsSnapshot>,
 ) -> Vec<SlashCommandCandidate> {
     let mut out = vp_builtin_slash_candidates();
     let builtin: HashSet<String> = out.iter().map(|c| c.name.to_ascii_lowercase()).collect();
-    out.extend(
+    let engine = if engine_commands.is_empty() {
         resolve_slash_candidates(live_slash_commands, live_command_docs, fallback_skills)
+    } else {
+        engine_commands.to_vec()
+    };
+    out.extend(
+        engine
             .into_iter()
             .filter(|c| !builtin.contains(&c.name.to_ascii_lowercase())),
     );
@@ -168,7 +211,7 @@ pub fn parse_rename_command(text: &str) -> Option<Option<String>> {
 
 /// 絞り込み語に近い順に並べ替える。
 ///
-/// rank 0 = 名前の前方一致、1 = `plugin:skill` の `:` の後ろの前方一致、2 = 部分一致。
+/// rank 0 = 名前の前方一致、1 = 別名か `plugin:skill` の `:` の後ろの前方一致、2 = 名前の部分一致。
 /// 同順位は短い順（1 打目で長い `plugin:skill` が組み込みを追い越さないように）、最後に辞書順。
 #[must_use]
 pub fn filter_slash_commands(
@@ -179,12 +222,13 @@ pub fn filter_slash_commands(
         return all.to_vec();
     }
     let q = query.to_lowercase();
-    let rank = |name: &str| -> Option<u8> {
-        let n = name.to_lowercase();
+    let rank = |c: &SlashCommandCandidate| -> Option<u8> {
+        let n = c.name.to_lowercase();
         let tail = n.split_once(':').map_or(n.as_str(), |(_, t)| t);
         if n.starts_with(&q) {
             Some(0)
-        } else if tail.starts_with(&q) {
+        } else if tail.starts_with(&q) || c.aliases.iter().any(|a| a.to_lowercase().starts_with(&q))
+        {
             Some(1)
         } else if n.contains(&q) {
             Some(2)
@@ -192,10 +236,8 @@ pub fn filter_slash_commands(
             None
         }
     };
-    let mut ranked: Vec<(u8, &SlashCommandCandidate)> = all
-        .iter()
-        .filter_map(|c| rank(&c.name).map(|r| (r, c)))
-        .collect();
+    let mut ranked: Vec<(u8, &SlashCommandCandidate)> =
+        all.iter().filter_map(|c| rank(c).map(|r| (r, c))).collect();
     ranked.sort_by(|(ra, a), (rb, b)| {
         (ra, a.name.len(), a.name.as_str()).cmp(&(rb, b.name.len(), b.name.as_str()))
     });
@@ -318,7 +360,7 @@ mod tests {
             .iter()
             .map(|n| SlashCommandCandidate {
                 name: (*n).to_string(),
-                description: None,
+                ..Default::default()
             })
             .collect()
     }
@@ -510,15 +552,46 @@ mod tests {
     #[test]
     fn composer_candidates_always_lead_with_rename_and_hide_engine_duplicate() {
         let live = vec!["/compact".to_string(), "/Rename".to_string()];
-        let got = resolve_composer_slash_candidates(&live, &HashMap::new(), None);
+        let got = resolve_composer_slash_candidates(&[], &live, &HashMap::new(), None);
         assert_eq!(names(&got), vec!["rename", "compact"]);
         assert_eq!(
             got[0].description.as_deref(),
             Some("現在のセッション名を変更（空でリセット）")
         );
         // engine の候補が無くても出る
-        let none = resolve_composer_slash_candidates(&[], &HashMap::new(), None);
+        let none = resolve_composer_slash_candidates(&[], &[], &HashMap::new(), None);
         assert_eq!(names(&none), vec!["rename"]);
+    }
+
+    #[test]
+    fn engine_commands_replace_every_other_source() {
+        let engine = parse_engine_commands(&serde_json::json!([
+            {"name": "clear", "description": "Start over", "argument_hint": "[name]", "aliases": ["reset", "new"]},
+            {"name": "/rename"},
+            {"name": "CLEAR"},
+            {"description": "no name"}
+        ]));
+        assert_eq!(names(&engine), ["clear", "rename"]);
+        let snap = snapshot(false, vec![skill("scanned", None)]);
+        let live = ["from-init".to_string()];
+        let got = resolve_composer_slash_candidates(&engine, &live, &HashMap::new(), Some(&snap));
+        assert_eq!(names(&got), ["rename", "clear"]);
+        assert_eq!(got[1].argument_hint.as_deref(), Some("[name]"));
+        let fallback = resolve_composer_slash_candidates(&[], &[], &HashMap::new(), Some(&snap));
+        assert_eq!(names(&fallback), ["rename", "scanned"]);
+    }
+
+    #[test]
+    fn alias_finds_the_command_after_names_that_match() {
+        let all = parse_engine_commands(&serde_json::json!([
+            {"name": "clear", "aliases": ["reset", "new"]},
+            {"name": "news"}
+        ]));
+        assert_eq!(
+            names(&filter_slash_commands(&all, "new")),
+            ["news", "clear"]
+        );
+        assert_eq!(names(&filter_slash_commands(&all, "res")), ["clear"]);
     }
 
     #[test]

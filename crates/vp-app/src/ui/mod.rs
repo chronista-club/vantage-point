@@ -1737,12 +1737,16 @@ impl VpShell {
         let mut last_send_gate = (true, false);
         // Slash 補完の絞り込み語。打鍵ごとに変わるので、送信可否とは別に観測して再描画する。
         let mut last_slash_query: Option<String> = None;
+        let mut had_at = false;
         let observe_lane = lane.to_string();
         cx.observe(&input, move |shell, textarea, cx| {
             let ta = textarea.read(cx);
             let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
             let next_query = crate::chat::slash::slash_query(ta.text()).map(str::to_owned);
-            let mut dirty = false;
+            // `@` 補完は caret の移動でも語が変わる（語の抽出は描画時に行う）。
+            // 消した直後にも 1 回描き直し、閉じたことを反映する。
+            let has_at = ta.text().contains('@');
+            let mut dirty = std::mem::replace(&mut had_at, has_at) || has_at;
             if next_gate != last_send_gate {
                 last_send_gate = next_gate;
                 dirty = true;

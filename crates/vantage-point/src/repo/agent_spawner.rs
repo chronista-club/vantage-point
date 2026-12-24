@@ -964,6 +964,7 @@ mod tests {
         crate::conversation::claude_settings::ClaudeSettings {
             model: Some(m.to_string()),
             effort: None,
+            ..Default::default()
         }
     }
 
@@ -972,6 +973,7 @@ mod tests {
         let s = crate::conversation::claude_settings::ClaudeSettings {
             model: Some("sonnet".into()),
             effort: Some("high".into()),
+            ..Default::default()
         };
         let resume = claude_command(Some("abc-123"), &s, WIRE_HOOKS);
         assert_eq!(
@@ -984,6 +986,7 @@ mod tests {
             &crate::conversation::claude_settings::ClaudeSettings {
                 model: None,
                 effort: Some("max".into()),
+                ..Default::default()
             },
             WIRE_HOOKS,
         );
@@ -1000,6 +1003,7 @@ mod tests {
             &crate::conversation::claude_settings::ClaudeSettings {
                 model: None,
                 effort: Some("ultra; rm -rf /".into()),
+                ..Default::default()
             },
             WIRE_HOOKS,
         );

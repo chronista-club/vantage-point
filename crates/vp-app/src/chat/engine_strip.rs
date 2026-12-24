@@ -4,7 +4,7 @@
 //!   実行中だけ、エリア上縁を 1 本の淡い光が左端から右端へ横切る（[`render_composer_sweep_band`]）
 //! - 左に Context スピードメーター（下部の欠けた 270° ドーナツの 2 層の弧 + `{pct}%`、70% / 85% で色が変わる）
 //! - その右に Agent アイコンと、engine の設定を地トーンの常時チップで並べる
-//!   （Claude / VP Code: Model / Effort / Permission、Codex: Model / Effort / Permissions、
+//!   （Claude / VP Code: Model / Effort / Permission、Claude はさらに Style / MCP、Codex: Model / Effort / Permissions、
 //!   ACP: 動的 options、候補が未着なら読み取り専用ラベル）
 //! - チップを押すとその場で上向きに選択肢が開き、1 クリックで適用して閉じる。Codex の
 //!   `full-access` は確認を挟む
@@ -113,12 +113,13 @@ pub(crate) enum EngineChipApply {
         opt_id: String,
         snapshot: Vec<AcpConfigOption>,
     },
-    ClaudeModel {
+    /// Claude の保存済み設定のうち `key` だけを変える。
+    Claude {
+        key: &'static str,
         settings: Option<Value>,
     },
-    ClaudeEffort {
-        settings: Option<Value>,
-    },
+    /// 選択肢でなく MCP パネルを開く。
+    ClaudeMcp,
     VpcodeModel,
     /// Claude / VP Code の permission mode。
     Permission,
@@ -158,7 +159,7 @@ impl EngineChip {
     pub(crate) fn is_interactive(&self) -> bool {
         match self.apply {
             EngineChipApply::ReadOnly => false,
-            EngineChipApply::CodexLoadPermissions { .. } => true,
+            EngineChipApply::CodexLoadPermissions { .. } | EngineChipApply::ClaudeMcp => true,
             _ => !self.options.is_empty(),
         }
     }
@@ -280,7 +281,8 @@ pub(crate) fn build_engine_strip(
                 apply: if agent == "vpcode" {
                     EngineChipApply::VpcodeModel
                 } else {
-                    EngineChipApply::ClaudeModel {
+                    EngineChipApply::Claude {
+                        key: "model",
                         settings: entry.settings.clone(),
                     }
                 },
@@ -299,7 +301,27 @@ pub(crate) fn build_engine_strip(
                 current: label_for(&options, &current_value),
                 current_value: Some(current_value),
                 options,
-                apply: EngineChipApply::ClaudeEffort {
+                apply: EngineChipApply::Claude {
+                    key: "effort",
+                    settings: entry.settings.clone(),
+                },
+            });
+        }
+        if !entry.output_style_choices.is_empty() && agent == "claude" {
+            let options: Vec<EngineChipOption> = entry
+                .output_style_choices
+                .iter()
+                .map(|c| EngineChipOption::new(c.value.clone(), c.label.clone()))
+                .collect();
+            let current_value = setting("output_style");
+            model.chips.push(EngineChip {
+                id: "output-style".into(),
+                title: "Style".into(),
+                current: label_for(&options, &current_value),
+                current_value: Some(current_value),
+                options,
+                apply: EngineChipApply::Claude {
+                    key: "output_style",
                     settings: entry.settings.clone(),
                 },
             });
@@ -474,6 +496,17 @@ pub(crate) fn build_engine_strip(
     model
 }
 
+fn mcp_chip(state: &super::mcp_panel::McpPaneState) -> EngineChip {
+    EngineChip {
+        id: "mcp".into(),
+        title: "MCP".into(),
+        current: state.summary(),
+        current_value: None,
+        options: Vec::new(),
+        apply: EngineChipApply::ClaudeMcp,
+    }
+}
+
 /// Codex の permission で、適用前に確認を挟む選択肢か。
 #[must_use]
 pub(crate) fn codex_permission_needs_confirmation(choice_id: &str) -> bool {
@@ -511,12 +544,8 @@ pub(crate) fn apply_engine_chip(
                 shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
             }
         }
-        EngineChipApply::ClaudeModel { settings } => {
-            let payload = build_claude_settings_payload(settings.as_ref(), Some(Some(value)), None);
-            shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
-        }
-        EngineChipApply::ClaudeEffort { settings } => {
-            let payload = build_claude_settings_payload(settings.as_ref(), None, Some(Some(value)));
+        EngineChipApply::Claude { key, settings } => {
+            let payload = build_claude_settings_payload(settings.as_ref(), key, value);
             shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
         }
         EngineChipApply::VpcodeModel => {
@@ -561,7 +590,7 @@ pub(crate) fn apply_engine_chip(
                 cx,
             );
         }
-        EngineChipApply::ReadOnly => {}
+        EngineChipApply::ClaudeMcp | EngineChipApply::ReadOnly => {}
     }
 }
 
@@ -638,6 +667,9 @@ fn render_chip(
         {
             None
         } else {
+            if matches!(apply, EngineChipApply::ClaudeMcp) {
+                shell.load_mcp_status(&lane_owned, session_key, cx);
+            }
             Some(key)
         };
         cx.notify();
@@ -909,7 +941,16 @@ pub(crate) fn render_engine_strip(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = shell.creo_theme(cx);
-    let model = build_engine_strip(entry, chat);
+    let mut model = build_engine_strip(entry, chat);
+    let mcp = shell
+        .chat_ui
+        .mcp_panes
+        .get(&(lane.to_string(), session_key))
+        .cloned()
+        .unwrap_or_default();
+    if model.agent == "claude" {
+        model.chips.push(mcp_chip(&mcp));
+    }
 
     let mut row = div()
         .w_full()
@@ -998,7 +1039,11 @@ pub(crate) fn render_engine_strip(
         .gap(logical_px(2.0));
 
     if let Some(chip) = open_chip {
-        strip = strip.child(render_chip_picker(chip, lane, session_key, &theme, cx));
+        strip = strip.child(if matches!(chip.apply, EngineChipApply::ClaudeMcp) {
+            super::mcp_panel::render_mcp_panel(&mcp, lane, session_key, &theme, cx)
+        } else {
+            render_chip_picker(chip, lane, session_key, &theme, cx)
+        });
     }
     if let Some((p_lane, p_sess, p_tid)) = shell.chat_ui.pending_codex_full_access.as_ref()
         && p_lane == lane
@@ -1114,9 +1159,26 @@ mod tests {
         assert!(m.chips.iter().all(EngineChip::is_interactive));
         assert!(matches!(
             m.chips[0].apply,
-            EngineChipApply::ClaudeModel { .. }
+            EngineChipApply::Claude { key: "model", .. }
         ));
         assert!(matches!(m.chips[2].apply, EngineChipApply::Permission));
+    }
+
+    #[test]
+    fn claude_style_chip_shows_the_inherited_style_until_one_is_chosen() {
+        let mut e = entry("claude");
+        e.output_style_choices = choices(&[
+            ("", "Default (Explanatory)"),
+            ("default", "Standard"),
+            ("Concise", "Concise"),
+        ]);
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(ids(&m), ["output-style"]);
+        assert_eq!(m.chips[0].current, "Default (Explanatory)");
+        e.settings = Some(serde_json::json!({ "claude": { "output_style": "Concise" } }));
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(m.chips[0].current, "Concise");
+        assert!(mcp_chip(&Default::default()).is_interactive());
     }
 
     #[test]

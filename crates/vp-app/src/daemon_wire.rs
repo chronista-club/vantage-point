@@ -174,6 +174,8 @@ pub struct LaneSessionEntryWire {
     #[serde(default)]
     pub effort_choices: Vec<ChoiceWire>,
     #[serde(default)]
+    pub output_style_choices: Vec<ChoiceWire>,
+    #[serde(default)]
     pub settings: Option<serde_json::Value>,
     #[serde(default)]
     pub permission_choices: Vec<ChoiceWire>,
