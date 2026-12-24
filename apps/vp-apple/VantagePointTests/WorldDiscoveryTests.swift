@@ -18,6 +18,36 @@ import Testing
         #expect(worlds[0].endpoints == [HostPort(host: "192.168.1.5", port: 32001)])
     }
 
+    private func endpoints(handle: String, _ advertised: [String], mine: Bool = true) -> [String]? {
+        let node: JSONValue = .object([
+            "node_id": "n", "handle": .string(handle), "endpoints": .array(advertised.map { .string($0) }),
+        ].merging(mine ? ["audience": .null] : [:]) { $1 })
+        return WorldDiscovery.worlds(from: ["nodes": .array([node])]).first?.endpoints.map(\.description)
+    }
+
+    /// Mac は LAN の住所を Hub に載せないので、同じ LAN にいる時のために mDNS の名前を最後に試す。
+    @Test func localHandleIsTriedAfterEveryAdvertisedEndpoint() {
+        #expect(endpoints(handle: "mito-mba.local", ["[2001:db8::1]:32005", "203.0.113.9:32006"])
+            == ["[2001:db8::1]:32005", "203.0.113.9:32006", "mito-mba.local:32005"])
+        #expect(endpoints(handle: "Mito-MBA.LOCAL", ["[2001:db8::1]:32001"]) == ["[2001:db8::1]:32001", "Mito-MBA.LOCAL:32001"])
+        #expect(endpoints(handle: "mac.local", []) == ["mac.local:32001"])
+        #expect(endpoints(handle: "mac.local", ["Mac.Local:32001"]) == ["Mac.Local:32001"], "同じ住所を二度試さない")
+    }
+
+    @Test(arguments: ["mac", "mac.local.example", ".local", "a b.local", "evil:1.local", "user@mac.local"])
+    func otherHandlesAddNothing(handle: String) {
+        #expect(endpoints(handle: handle, []) == nil)
+        #expect(endpoints(handle: handle, ["192.168.1.5:32001"]) == ["192.168.1.5:32001"])
+    }
+
+    @Test func someoneElsesLocalNodeStaysOut() {
+        #expect(endpoints(handle: "mac.local", [], mine: false) == nil)
+        #expect(endpoints(handle: "mac.local", ["192.168.1.5:32001"], mine: false) == nil)
+    }
+
+    /// Mac の `~/.config/vp/config.kdl` の hub-addr と同じ番号。
+    @Test func hubAddressMatchesTheMac() { #expect(HubDirectory.defaultAddress.description == "hub.chronista.club:12879") }
+
     @Test(arguments: [
         ("192.168.1.5:32001", "192.168.1.5", 32001), ("[::1]:32000", "::1", 32000), ("[fd00::1]", "fd00::1", 32001),
         ("mac.local", "mac.local", 32001), (" mac.tail.ts.net:9 ", "mac.tail.ts.net", 9), ("fd00::1", "fd00::1", 32001),

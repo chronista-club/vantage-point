@@ -218,6 +218,136 @@ private actor ScriptedSession: WorldSession {
     }
 }
 
+/// どの token で探されたかを、World の名前にして返す Hub。
+private actor FakeHub {
+    private var held: [CheckedContinuation<Void, Never>] = []
+    private var holds = false
+    var heldCount: Int { held.count }
+    func hold() { holds = true }
+    func releaseAll() {
+        holds = false
+        held.forEach { $0.resume() }
+        held = []
+    }
+    func discover(_ token: String) async -> [World] {
+        if holds { await withCheckedContinuation { held.append($0) } }
+        return [World(id: token, name: token, endpoints: [], credential: .creoID)]
+    }
+}
+
+@MainActor
+@Suite struct AccountSwitchTests {
+    private let hub = FakeHub(), id = FakeCreoID()
+
+    /// a と b がいて、b が選ばれている。
+    private func signedIn() async throws -> CockpitStore {
+        let secrets = MemorySecretStore()
+        let auth = CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) })
+        for who in ["a", "b"] { try await auth.exchange(code: who, verifier: "v") }
+        return CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!, auth: auth,
+                            discoverWorlds: { [hub] _, token in await hub.discover(token) })
+    }
+
+    @Test func switchingReplacesWorldsAndLeavesTheOldConnection() async throws {
+        let store = try await signedIn()
+        await store.bootstrap()
+        #expect(store.activeAccountEmail == "b@example.com" && store.hubWorlds.map(\.name) == ["b-0"])
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await store.switchAccount("a")
+        #expect(store.world == nil && store.activeAccountEmail == "a@example.com" && store.hubWorlds.map(\.name) == ["a-0"])
+    }
+
+    @Test func pairedWorldStaysConnectedAcrossASwitch() async throws {
+        let store = try await signedIn()
+        await store.bootstrap()
+        store.begin(World(id: "p", name: "p", endpoints: [], credential: .pairing), ScriptedSession())
+        await store.switchAccount("a")
+        #expect(store.world?.id == "p")
+    }
+
+    /// 画面がまだ仮の id を見せている間に、使っている本人の枠へ統合されていた。
+    @Test func signingOutByAStaleIDStillClosesThePreviousConnection() async throws {
+        let secrets = MemorySecretStore()
+        try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
+        let auth = CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) })
+        let stale = try #require(await auth.accounts.activeID)
+        for who in ["c", "a"] { try await auth.exchange(code: who, verifier: "v") }
+        await id.setUserInfo(false)
+        let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!, auth: auth,
+                                 discoverWorlds: { [hub] _, token in await hub.discover(token) })
+        await store.bootstrap()
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await id.setUserInfo(true)
+        await auth.resolveProfiles()
+        await store.signOutAccount(stale)
+        #expect(store.world == nil && store.activeAccountID == "c" && store.hubWorlds.map(\.name) == ["c-0"])
+    }
+
+    /// 仮の id が本人の id に替わるだけなら、つないだまま続ける。
+    @Test func promotionKeepsTheConnection() async throws {
+        let secrets = MemorySecretStore()
+        try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
+        await id.setUserInfo(false)
+        let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!,
+                                 auth: CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) }),
+                                 discoverWorlds: { [hub] _, token in await hub.discover(token) })
+        await store.bootstrap()
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await id.setUserInfo(true)
+        await store.reload()
+        #expect(store.activeAccountID == "a" && store.world != nil && store.hubWorlds.count == 1)
+    }
+
+    /// 使っている枠が誰か分からない間に、別の枠をサインアウトすると、使っている枠も一緒に消える。
+    @Test func losingTheActiveAccountClosesItsConnection() async throws {
+        let secrets = MemorySecretStore()
+        try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
+        let auth = CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) })
+        let old = try #require(await auth.accounts.activeID)
+        try await auth.exchange(code: "a", verifier: "v")
+        try await auth.switchAccount(id: old)
+        await id.setUserInfo(false)
+        let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!, auth: auth,
+                                 discoverWorlds: { [hub] _, token in await hub.discover(token) })
+        await store.bootstrap()
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await store.signOutAccount("a")
+        #expect(!store.isSignedIn && store.world == nil && store.hubWorlds.isEmpty)
+    }
+
+    /// 前の人の探索が終わるのを待たずに探し、遅れて戻った結果は捨てる。
+    @Test func slowDiscoveryOfThePreviousAccountIsDropped() async throws {
+        let store = try await signedIn()
+        await hub.hold()
+        let first = Task { await store.bootstrap() }
+        while await hub.heldCount < 1 { await Task.yield() }
+        let second = Task { await store.switchAccount("a") }
+        while await hub.heldCount < 2 { await Task.yield() }
+        #expect(store.isDiscovering && store.hubWorlds.isEmpty)
+        await hub.releaseAll()
+        await first.value
+        await second.value
+        #expect(store.hubWorlds.map(\.name) == ["a-0"] && !store.isDiscovering)
+    }
+
+    @Test func signingOutTheActiveAccountLooksForTheNextOnesWorlds() async throws {
+        let store = try await signedIn()
+        await store.bootstrap()
+        await store.signOutAccount("b")
+        #expect(store.activeAccountID == "a" && store.hubWorlds.map(\.name) == ["a-0"])
+    }
+
+    @Test func signingOutAnIdleAccountKeepsTheConnection() async throws {
+        let store = try await signedIn()
+        await store.bootstrap()
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await store.signOutAccount("a")
+        #expect(store.world != nil && store.savedAccounts.map(\.id) == ["b"], "使っていない人を消しても、接続は切らない")
+        await store.signOutAccount("b")
+        #expect(store.world == nil && !store.isSignedIn && store.hubWorlds.isEmpty && store.savedAccounts.isEmpty)
+    }
+}
+
 @Suite struct ReauthenticationTests {
     private actor Log { var calls: [String] = []; func add(_ s: String) -> Int { calls.append(s); return calls.count } }
 

@@ -3,7 +3,7 @@ import UnisonClient
 
 /// Hub から自分の World を引く。Hub は公開 server なので、OS の証明書検証を必ず通す。
 enum HubDirectory {
-    static let defaultAddress = HostPort(host: "hub.chronista.club", port: 443)
+    static let defaultAddress = HostPort(host: "hub.chronista.club", port: 12879)
 
     static func discover(hub: HostPort, accessToken: String) async throws -> [World] {
         do {

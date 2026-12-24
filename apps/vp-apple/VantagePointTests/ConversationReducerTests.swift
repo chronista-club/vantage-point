@@ -193,6 +193,26 @@ private func state(_ events: [String]) -> ConversationState {
         #expect(began && s.prompt("q1")?.phase == .answered)
     }
 
+    /// daemon は回答を受け付けると全員へ取り消しを流す。それが、答えた端末への返答より先に届くことがある。
+    @Test func cancelBroadcastBeforeTheReplyStillEndsAsAnswered() {
+        var s = state([Self.ask])
+        let began = s.beginResponse("q1", summary: "赤")
+        s.apply(json(#"{"kind":"permission_cancelled","request_id":"q1"}"#))
+        s.finishResponse("q1")
+        #expect(began && s.prompt("q1")?.phase == .answered && s.prompt("q1")?.summary == "赤")
+    }
+
+    @Test func cardClosedElsewhereIsNotShownAsMyAnswer() {
+        var s = state([Self.ask, #"{"kind":"permission_cancelled","request_id":"q1"}"#])
+        s.finishResponse("q1")
+        #expect(s.prompt("q1")?.phase == .expired)
+        var refused = state([Self.ask])
+        let began = refused.beginResponse("q1", summary: "赤")
+        refused.apply(json(#"{"kind":"permission_cancelled","request_id":"q1"}"#))
+        refused.failResponse("q1", error: "処理済み")
+        #expect(began && refused.prompt("q1")?.phase == .expired)
+    }
+
     @Test func unconfirmedAnswerCannotBePressedAgainUntilTheDaemonStateDecides() {
         for (requesting, expected) in [(true, PromptCard.Phase.open), (false, .answered)] {
             var s = state([Self.ask])

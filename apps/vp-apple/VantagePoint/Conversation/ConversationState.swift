@@ -198,7 +198,8 @@ struct ConversationState: Sendable, Equatable {
     mutating func finishResponse(_ requestID: String) {
         // codex は解決すると次の snapshot から消えるので、ここでは何もしない。
         _ = updatePrompt(requestID) { card in
-            guard card.phase == .sending else { return false }
+            // daemon は回答を受け付けると全員へ取り消しを流す。それが返答より先に届くと、もう閉じている。
+            guard card.phase == .sending || (card.phase == .expired && card.summary != nil) else { return false }
             card.phase = .answered
             return true
         }

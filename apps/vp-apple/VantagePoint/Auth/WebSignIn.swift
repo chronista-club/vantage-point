@@ -8,14 +8,16 @@ final class WebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding
         var errorDescription: String? { "認証画面を開けませんでした。" }
     }
 
-    func run(config: OIDCConfig, auth: CreoAuth) async throws {
-        let request = AuthorizationRequest.make(config: config)
+    /// `ephemeral` は Safari の Cookie を使わない。前と違う Creo ID を選ぶ時に使う。
+    func run(config: OIDCConfig, auth: CreoAuth, ephemeral: Bool = false) async throws {
+        let request = AuthorizationRequest.make(config: config, forceLogin: ephemeral)
         let server = try await LoopbackCallbackServer.start(port: config.callbackPort, state: request.state)
         // callback は loopback で受けるので custom scheme は使わない。閉じた時の通知だけを受け取る。
         let session = ASWebAuthenticationSession(url: request.url, callbackURLScheme: nil) { @Sendable _, _ in
             Task { await server.stop() }
         }
         session.presentationContextProvider = self
+        session.prefersEphemeralWebBrowserSession = ephemeral
         defer { session.cancel() }
         guard session.start() else {
             await server.stop()

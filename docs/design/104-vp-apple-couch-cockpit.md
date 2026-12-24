@@ -1,6 +1,6 @@
 # 104. iOS Couch Cockpit（`apps/vp-apple`）— ソファーから会話・決定・Board を回す
 
-> Status: Step 1（LAN / Tailscale 直結）実装。Memory: `mem_1CiL32hoJF1ckzbUGhXYTj`
+> Status: Step 1（LAN / Tailscale 直結）実装。Memory: `mem_1CiL32hoJF1ckzbUGhXYTj` / `mem_1CiLc2hjus5MwMU6ueYgUZ`
 
 ## 目的
 
@@ -14,7 +14,7 @@ iPhone の片手操作で、Mac の `vp daemon` にいる agent と **話す・�
 | `Wire/` | daemon と交わす JSON。送る形は vp-app の写し |
 | `Conversation/` | `ConversationEvent` を表示状態へ畳む（I/O なし） |
 | `Worlds/` | 接続先の発見・pair URL・指紋の計算（I/O なし） |
-| `Auth/` | Creo ID の PKCE、loopback の受け口、Keychain |
+| `Auth/` | Creo ID の PKCE とアカウントの切り替え、loopback の受け口、Keychain |
 | `Session/` | `WorldSession`（本物 = `LiveWorldSession`、`DemoWorldSession`） |
 | `Store/` | 画面の状態と操作の入口 |
 | `Board/` `Views/` | 描画 |
@@ -25,6 +25,7 @@ Rust は使わない。transport は `UnisonClient`、見た目は `CreoUI`。�
 
 1. Creo ID でサインインし、Hub の `nodes` / `Discover` から World を引く（OS の証明書検証を必ず通す）。
    Discover は他人の公開 node も返す。Hub は自分の node にだけ `audience` を付けるので、**無いものは候補に出さない**。
+   Hub の既定は `hub.chronista.club:12879`（Mac の `config.kdl` の `hub-addr` と同じ番号）。設定で替えられる。
 2. World へは、証明書を確かめてから `unison.auth` に credential を送る。
    - `CertificateProbe` が leaf 証明書だけを読み、検証失敗で閉じる。何も送らない。
    - 指紋は leaf DER の SHA-256（小文字 hex 64 文字、`cert_sha256`）。
@@ -36,10 +37,52 @@ Rust は使わない。transport は `UnisonClient`、見た目は `CreoUI`。�
 4. token の期限が過ぎると、daemon は新しい channel の最初の要求を `unauthenticated` で断る。
    token を更新して同じ接続で認証し直し、断られた要求を 1 回だけ送り直す（処理の前に断られるので、二重にはならない）。
 
+### 同じ LAN にいる時の `.local`
+
+Mac は LAN の IPv4 と Tailscale の住所を Hub に載せない。載るのが IPv6 だけだと、IPv6 の経路が無い Wi-Fi からは届かない。
+そこで handle が `….local`（mDNS の名前）なら、`<handle>:<最初に載っている住所の port、無ければ 32001>` を候補の**最後**に足す。
+
+- 載っている住所を先に試すので、同じ LAN でも、そちらが届かない間は 1 件につき最長 5 秒待つ。
+- 住所が 1 つも載っていない World も、`.local` があれば一覧に出す。
+- 名前は同じ LAN の誰でも名乗れる。上の証明書の照合を同じように通すので、credential は照合の前に出ない。
+- mDNS が届かない所（外出先、端末どうしの通信を禁じた Wi-Fi）では役に立たない。それは Step 2 の relay で扱う。
+
+### 照合の例外
+
 例外は Simulator の loopback だけ。daemon が loopback に認証を求めないので、credential を送らず証明書も見ない。
 この経路は実機向けの build に入らない。
 
 pair URL は誰でも作れるので、内容を見せて本人が確かめてから保存する。
+
+## 複数の Creo ID
+
+使い分ける人だけが設定で触れればよいので、一覧の画面には今のメールを小さく出すだけにする。
+
+- token は人ごとに Keychain の `creo-id.tokens.<sub>` へ、並びと選択は `creo-id.accounts` へ置く。
+  切り替えは保存済みの token を選び直すだけで、ブラウザを開かない。
+- 人を足す時は `prompt=login` と、Safari の Cookie を使わない認証画面で開く。前の人のまま通り抜けないため。
+- 誰かは id_token の中身で見分け、メールが無ければ `/userinfo` に聞く。id_token の署名は確かめない。
+  token endpoint から TLS で直接受け取ったものを、画面と保存先の区別にだけ使う。権限は daemon と Hub が access token で決める。
+- 1 人分しか持てなかった頃の `creo-id.tokens` は、`sub` が分かるまでその場所のまま使い、分かったら移す。
+  確かめられない間もサインインは続く。
+
+### 前の人の token を、後の人の所へ混ぜない
+
+- 接続は、始めた時の Creo ID に結び付ける。その人が選ばれていない間は token を渡さない。
+  切り替えると Creo ID での接続は畳む。ペアリングの接続は人に付かないので残す。
+- 走っている token の更新は、切り替えても止めない。待っている側には渡さず、元の人の枠にだけ保存する。
+  rotation が有効だと、捨てた時にサーバー側だけが進み、戻った時にサインインし直しになるため。
+  サインアウトとサインインし直しの後に届いた分は捨てる。
+- 更新した token を Keychain に保存できなくても使い続け、次に使う時に保存し直す。その前にアプリが終わると、
+  認証側では古い refresh token が使用済みになっていることがあり、サインインし直しになる。端末側では防げない。
+- 使っている人をサインアウトすると、残りの先頭へ移る。
+  token が失効した時は移らない（本人が選んでいないため）。
+- 誰か分かっている人をサインアウトすると、誰か分からないままの枠も一緒に消す。消した本人の古いサインインが、後で戻ってこないため。
+  別の人だった時は、その人のサインインし直しが要る（`/userinfo` に確かめられない間だけ起こる）。
+- 誰か分からない枠と、同じ人と分かっている枠を統合する時は、分かっている方を新しいとみなして残す。
+  サインインし直した時に id_token が返らず、`/userinfo` にも確かめられないと、この前提が外れて新しい方を捨て、古い token に戻る。
+  scope に `openid` があり id_token は通常返るので、既知の制約として残した。別の人の token が混ざることは無い。
+- サインアウトは端末から消すだけで、発行済みの token を認証側で失効させない。
 
 ## 会話
 
@@ -92,17 +135,23 @@ script で描く Blueprint は、script が動く前の姿で見える。
 ## Step 1 の範囲外と、わかっている制約
 
 - `#1–#8` の並びは端末の中だけに持つ。vp-app の pin は daemon の口に出ていないので同期しない。
-- **要求ごとの状態は daemon 側の責務で、この実装の範囲外（後続 `mem_1CiLAjhQgvhFvYudg3kMMj`）。** iOS は推測で補わない。
-  - (a) `ReplayEnd` の後に未回答の要求を送り直さない。lane を開く前に出た Claude 系の要求はカードにならず、
-    iOS は「返事を待っている」ことだけを示して Mac での回答を促す。
-  - (b) ある端末で答えても、ほかの端末へ `PermissionCancelled` を送らない。iOS のカードは turn の終わりまで残る。
-  - (c) `ClaudeHost::respond_permission` は、知らない・処理済みの `request_id` でも成功を返す。
-    (b) の間に答えると、効かなかった回答が「許可しました」と見える。
+- 要求ごとの状態は daemon が正本（#1492）。未回答の要求は `ReplayEnd` の後に送り直され、回答を受け付けると
+  全端末へ `PermissionCancelled` が流れ、待っていない要求への回答は断られる。
+  取り消しは、答えた端末への返答より先に届くことがある。その時も、返答が成功なら「回答済み」として見せる。
+  古い daemon には送り直しが無いので、カードの無い待ちには Mac での回答を促す表示を残している。
 - Hub の `Discover` は `cert_sha256` を運ばない。届けば自動照合に使うが、今は初回の承認が要る。
 - `UnisonClient` の event の受信箱は 256 件で、溢れた分は知らせずに捨てる。受信と描画を切り離して避けているが、
   1 回の受信に 256 件を超えて詰まると欠けうる。根本の対応は SDK 側。
 - codex の入力フォーム付き要求、`.drawio`、縮小版の無い画像は Mac で扱う。
 - 外出先（Hub の relay）は Step 2。
+
+## レビューの経緯（複数の Creo ID、2026-12-24）
+
+独立した 2 者のレビューを上限の 5 巡まで行い、最後の巡は片方が PASS、もう片方が上の統合の制約 1 件で FAIL。lead が制約として受け入れた。
+途中の指摘が「誰か分からない枠が残る」状態に集まったので、例外を足す代わりに次の 2 つの形へ替えた。
+
+- サインアウトで、誰か分からない枠も一緒に消す（消した id を覚えておく方法は、再起動をまたげなかった）。
+- 前の人の接続を畳むかどうかは、操作の前に予想せず、済んだ後の状態で決める（予想は、仮の id が `sub` に替わる間に外れた）。
 
 ## 手元で動かす
 

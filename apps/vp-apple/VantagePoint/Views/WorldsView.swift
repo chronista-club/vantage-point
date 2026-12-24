@@ -31,18 +31,21 @@ struct WorldsView: View {
         .toolbar {
             Button("設定", systemImage: "gearshape") { showsSettings = true }
         }
-        .refreshable { if store.isSignedIn { await store.discover() } }
+        .refreshable { if store.isSignedIn { await store.reload() } }
         .sheet(isPresented: $showsSettings) { SettingsView() }
     }
 
     @ViewBuilder private var account: some View {
         if store.isSignedIn {
+            if let email = store.activeAccountEmail {
+                Text(email).creoText(.bodyCaption).foregroundStyle(theme.textTertiary).accessibilityLabel("サインイン中の Creo ID: \(email)")
+            }
             HStack {
                 Text(store.isDiscovering ? "探しています…" : store.hubWorlds.isEmpty ? "見つかった World はありません。" : "Creo ID で見つけた World")
                     .creoText(.bodyHelper).foregroundStyle(theme.textSecondary)
                 Spacer()
                 if store.isDiscovering { ProgressView() } else {
-                    Button("再読み込み", systemImage: "arrow.clockwise") { Task { await store.discover() } }
+                    Button("再読み込み", systemImage: "arrow.clockwise") { Task { await store.reload() } }
                         .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
                 }
             }
@@ -54,6 +57,9 @@ struct WorldsView: View {
                         .creoText(.bodyHelper).foregroundStyle(theme.textSecondary)
                     CreoButton(store.isSigningIn ? "サインイン中…" : "Creo ID でサインイン") { store.signIn() }
                         .disabled(store.isSigningIn)
+                    Button("別のアカウントを選んでサインイン") { store.signIn(chooseAccount: true) }
+                        .buttonStyle(.plain).creoText(.bodyHelper).foregroundStyle(theme.textSecondary)
+                        .frame(minHeight: 44).disabled(store.isSigningIn)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -130,9 +136,7 @@ private struct SettingsView: View {
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     if hubInvalid { Text("「住所:番号」の形で入力してください。").foregroundStyle(.red) }
                 }
-                if store.isSignedIn {
-                    Button("サインアウト", role: .destructive) { Task { await store.signOut() } }
-                }
+                accounts
             }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
@@ -143,6 +147,35 @@ private struct SettingsView: View {
                 }
             }
             .onAppear { hub = store.hubAddress }
+        }
+    }
+
+    @ViewBuilder private var accounts: some View {
+        if !store.savedAccounts.isEmpty {
+            Section("Creo ID") {
+                ForEach(store.savedAccounts) { account in
+                    let isActive = account.id == store.activeAccountID
+                    Button { Task { await store.switchAccount(account.id) } } label: {
+                        HStack {
+                            Text(account.label).foregroundStyle(Color.primary)
+                            Spacer()
+                            if isActive { Image(systemName: "checkmark").accessibilityHidden(true) }
+                        }
+                    }
+                    .accessibilityAddTraits(isActive ? .isSelected : [])
+                    .swipeActions(allowsFullSwipe: false) { signOutButton(account) }
+                    .contextMenu { signOutButton(account) }
+                }
+                Button(store.isSigningIn ? "サインイン中…" : "別のアカウントを追加", systemImage: "plus") { store.signIn(chooseAccount: true) }
+                if let error = store.worldsError { Text(error).font(.footnote).foregroundStyle(.red) }
+            }
+            .disabled(store.isSigningIn)
+        }
+    }
+
+    private func signOutButton(_ account: CreoAccount) -> some View {
+        Button("サインアウト", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+            Task { await store.signOutAccount(account.id) }
         }
     }
 }
