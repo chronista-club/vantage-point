@@ -6,9 +6,9 @@ import Observation
 @Observable
 final class CockpitStore {
     // MARK: World
-    private(set) var isSignedIn = false
+    private(set) var savedAccounts: [CreoAccount] = []
+    private(set) var activeAccountID: String?
     private(set) var isSigningIn = false
-    private(set) var isDiscovering = false
     private(set) var hubWorlds: [World] = []
     private(set) var savedWorlds: [World]
     var worldsError: String?
@@ -41,6 +41,7 @@ final class CockpitStore {
     @ObservationIgnored private let secrets: any SecretStore
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let auth: CreoAuth
+    @ObservationIgnored private let discoverWorlds: Discover
     @ObservationIgnored private let signInFlow = WebSignIn()
     @ObservationIgnored private var session: (any WorldSession)?
     @ObservationIgnored private var pump: Task<Void, Never>?
@@ -49,8 +50,10 @@ final class CockpitStore {
     @ObservationIgnored private var epoch = 0
     /// 最後に頼んだ Board の取得。遅れて戻った古い結果で上書きしない。
     @ObservationIgnored private var boardRequest = 0
-    /// サインインとサインアウトのたびに進める。
-    @ObservationIgnored private var account = 0
+    /// 使う Creo ID が替わるたびに進める。前の人の結果を、後の人の画面に出さない。
+    private var account = 0
+    /// 探している最中の `account`。
+    private var discovering: Int?
     /// lane ごとに最後に開いた session。
     @ObservationIgnored private var lastSession: [String: Int] = [:]
     /// 今の接続で lane の状態が届いた repo。
@@ -63,15 +66,22 @@ final class CockpitStore {
     private static let savedWorldsKey = "saved-worlds"
     private static let hubAddressKey = "hub-address"
 
-    init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard) {
+    typealias Discover = @Sendable (HostPort, String) async throws -> [World]
+
+    init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard, auth: CreoAuth? = nil,
+         discoverWorlds: @escaping Discover = { try await HubDirectory.discover(hub: $0, accessToken: $1) }) {
         self.secrets = secrets
         self.defaults = defaults
-        auth = CreoAuth(config: .creoID, secrets: secrets)
+        self.auth = auth ?? CreoAuth(config: .creoID, secrets: secrets)
+        self.discoverWorlds = discoverWorlds
         savedWorlds = defaults.data(forKey: Self.savedWorldsKey).flatMap { try? JSONDecoder().decode([World].self, from: $0) } ?? []
     }
 
     // MARK: - 表示用
 
+    var isSignedIn: Bool { activeAccountID != nil }
+    var isDiscovering: Bool { discovering == account }
+    var activeAccountEmail: String? { savedAccounts.first { $0.id == activeAccountID }?.email }
     var isDemo: Bool { world?.id == Self.demoWorld.id }
     var selectedLane: LaneInfo? { lanes.first { $0.key == selectedLaneKey } }
     var conversation: ConversationState? { target.flatMap { conversations[$0] } }
@@ -111,56 +121,103 @@ final class CockpitStore {
     // MARK: - サインインと World の発見
 
     func bootstrap() async {
-        isSignedIn = await auth.isSignedIn
-        if isSignedIn { await discover() }
+        await syncAccounts()
+        await refreshAccount()
     }
 
-    func signIn() {
+    /// `chooseAccount` は、前と違う Creo ID を選べる画面で開く。
+    func signIn(chooseAccount: Bool = false) {
         guard signInTask == nil else { return }
         isSigningIn = true
         worldsError = nil
         signInTask = Task {
+            let before = activeAccountID
+            var failure: String?
             do {
-                try await signInFlow.run(config: .creoID, auth: auth)
-                isSignedIn = true
-                account += 1
+                try await signInFlow.run(config: .creoID, auth: auth, ephemeral: chooseAccount)
+                leaveAccount()
             } catch is CancellationError {
                 // 本人が閉じただけなので、何も言わない。
             } catch {
-                worldsError = error.localizedDescription
+                failure = error.localizedDescription
             }
+            await syncAccounts()
+            // 端末に保存できなかった時は、失敗と言いながらサインインは済んでいる。
+            if failure != nil, activeAccountID != before { leaveAccount() }
             isSigningIn = false
             signInTask = nil
-            if isSignedIn { await discover() }
+            await refreshAccount()
+            if let failure { worldsError = failure }
         }
     }
 
+    /// 保存済みの Creo ID へ、ブラウザを開かずに替える。
+    func switchAccount(_ id: String) async {
+        guard id != activeAccountID, signInTask == nil else { return }
+        await changeAccount { try await $0.switchAccount(id: id) }
+    }
+
+    /// 使っていない Creo ID なら、今の接続と一覧はそのまま残す。
+    func signOutAccount(_ id: String) async {
+        guard id != activeAccountID else { return await signOut() }
+        do { try await auth.signOutAccount(id: id) } catch { worldsError = error.localizedDescription }
+        await syncAccounts()
+    }
+
     func signOut() async {
+        guard let id = activeAccountID else { return }
+        await changeAccount { try await $0.signOutAccount(id: id) }
+    }
+
+    private func changeAccount(_ change: (CreoAuth) async throws -> Void) async {
+        leaveAccount()
+        let mine = account
+        var failure: String?
+        do { try await change(auth) } catch { failure = error.localizedDescription }
+        await syncAccounts()
+        guard account == mine else { return }
+        await refreshAccount()
+        if let failure, account == mine { worldsError = failure }
+    }
+
+    /// 前の人の接続と一覧を畳む。端末に保存した World とペアリングは、人に付かないので残す。
+    private func leaveAccount() {
         if world?.credential == .creoID, !isDemo { disconnect() }
-        do { try await auth.signOut() } catch { worldsError = error.localizedDescription }
-        isSignedIn = false
         account += 1
         hubWorlds = []
+        worldsError = nil
+    }
+
+    private func syncAccounts() async {
+        let now = await auth.accounts
+        (savedAccounts, activeAccountID) = (now.saved, now.activeID)
+    }
+
+    private func refreshAccount() async {
+        await discover()
+        guard isSignedIn, activeAccountEmail == nil else { return }
+        await auth.resolveProfile()
+        await syncAccounts()
     }
 
     func discover() async {
-        guard !isDiscovering, let hub = HostPort(hubAddress, defaultPort: HubDirectory.defaultAddress.port) else { return }
+        guard let id = activeAccountID, !isDiscovering,
+              let hub = HostPort(hubAddress, defaultPort: HubDirectory.defaultAddress.port) else { return }
         let mine = account
-        isDiscovering = true
-        defer { isDiscovering = false }
+        discovering = mine
+        defer { if discovering == mine { discovering = nil } }
         do {
-            let found = try await HubDirectory.discover(hub: hub, accessToken: auth.accessToken())
+            let found = try await discoverWorlds(hub, auth.accessToken(for: id))
             guard account == mine else { return }
             hubWorlds = found
             worldsError = nil
-        } catch is CancellationError {
-            // 途中でサインアウトした。
-        } catch CreoAuth.Failure.signInRequired {
-            isSignedIn = false
-            hubWorlds = []
-            worldsError = CreoAuth.Failure.signInRequired.localizedDescription
         } catch {
+            // 途中で替わった人の失敗は、今の人には関係ない。
+            guard account == mine, !(error is CancellationError) else { return }
             worldsError = error.localizedDescription
+            guard error as? CreoAuth.Failure == .signInRequired else { return }
+            hubWorlds = []
+            await syncAccounts()
         }
     }
 
@@ -228,11 +285,12 @@ final class CockpitStore {
     // MARK: - 接続
 
     func connect(_ world: World) {
-        let auth = auth, secrets = secrets
+        // 接続は、始めた時の Creo ID に結び付ける。切り替えた後の人の token を、この相手へ送らない。
+        let auth = auth, secrets = secrets, accountID = activeAccountID
         let pin = (try? secrets.load(world.pinKey)).flatMap { $0 }.flatMap { CertFingerprint(String(decoding: $0, as: UTF8.self)) }
         begin(world, LiveWorldSession(world: world, savedPin: pin) {
             switch world.credential {
-            case .creoID: return try await auth.accessToken()
+            case .creoID: return try await auth.accessToken(for: accountID)
             case .pairing:
                 guard let secret = try secrets.load(world.pairSecretKey) else { throw SessionError.refused("ペアリングの情報がありません。") }
                 return String(decoding: secret, as: UTF8.self)
@@ -314,7 +372,7 @@ final class CockpitStore {
             freshRepos = []
             if state == .online { connectionSerial += 1 }
             // 接続の途中で失効した時に、一覧へ戻るとサインインのボタンが出るようにする。
-            if case .stopped = state { Task { isSignedIn = await auth.isSignedIn } }
+            if case .stopped = state { Task { await syncAccounts() } }
         case .repos(let list): repos = list
         case .chatAgents(let list): chatAgents = list
         case .lanes(let path, let list):

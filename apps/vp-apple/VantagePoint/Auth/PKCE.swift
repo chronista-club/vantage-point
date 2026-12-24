@@ -5,6 +5,7 @@ import Foundation
 struct OIDCConfig: Sendable {
     var authorizeEndpoint: URL
     var tokenEndpoint: URL
+    var userInfoEndpoint: URL
     var clientID: String
     var audience: String
     var scope: String
@@ -15,6 +16,7 @@ struct OIDCConfig: Sendable {
     static let creoID = OIDCConfig(
         authorizeEndpoint: URL(string: "https://id.creo-memories.in/authorize")!,
         tokenEndpoint: URL(string: "https://id.creo-memories.in/oauth/token")!,
+        userInfoEndpoint: URL(string: "https://id.creo-memories.in/userinfo")!,
         clientID: "KF9BRED9ZVWEI7YDqbncNQ0LhX9QoUYm", audience: "https://hub.chronista.club",
         scope: "openid profile email offline_access", callbackPort: 32800)
 }
@@ -29,7 +31,8 @@ struct AuthorizationRequest: Sendable {
     let pkce: PKCE
     let state: String
 
-    static func make(config: OIDCConfig) -> AuthorizationRequest {
+    /// `forceLogin` は、認証側に残っているサインインを使わず、選び直させる。
+    static func make(config: OIDCConfig, forceLogin: Bool = false) -> AuthorizationRequest {
         let pkce = PKCE(verifier: randomBytes(48).base64URL), state = randomBytes(24).base64URL
         var parts = URLComponents(url: config.authorizeEndpoint, resolvingAgainstBaseURL: false)!
         parts.queryItems = [
@@ -38,6 +41,7 @@ struct AuthorizationRequest: Sendable {
             .init(name: "audience", value: config.audience), .init(name: "code_challenge", value: pkce.challenge),
             .init(name: "code_challenge_method", value: "S256"), .init(name: "state", value: state),
         ]
+        if forceLogin { parts.queryItems?.append(.init(name: "prompt", value: "login")) }
         return AuthorizationRequest(url: parts.url!, pkce: pkce, state: state)
     }
 
@@ -64,7 +68,12 @@ enum CallbackRequest: Sendable, Equatable {
     }
 }
 
-private extension Data {
+extension Data {
+    init?(base64URL text: some StringProtocol) {
+        let standard = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        self.init(base64Encoded: standard + String(repeating: "=", count: (4 - standard.utf8.count % 4) % 4))
+    }
+
     var base64URL: String {
         base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }

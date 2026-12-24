@@ -24,6 +24,7 @@ enum WorldDiscovery {
         for node in reply["nodes"]?.array ?? [] {
             guard node["audience"] != nil, let handle = node["handle"]?.string, !handle.isEmpty else { continue }
             let endpoints = (node["endpoints"]?.array ?? []).compactMap(\.string).compactMap { HostPort($0) }
+                .appendingLocalName(handle)
             guard !endpoints.isEmpty else { continue }
             let nodeID = node["node_id"]?.string.flatMap { $0.isEmpty ? nil : $0 }
             let candidate = Candidate(
@@ -35,6 +36,17 @@ enum WorldDiscovery {
             newest[handle] = candidate
         }
         return newest.values.map(\.world).sorted { ($0.isOnline ? 0 : 1, $0.name, $0.id) < ($1.isOnline ? 0 : 1, $1.name, $1.id) }
+    }
+}
+
+private extension [HostPort] {
+    /// Mac は LAN の住所を Hub に載せない。handle が mDNS の名前（`….local`）なら、同じ LAN にいる時のために最後に試す。
+    /// 名前は誰でも名乗れるが、credential を送る前に証明書を照合するのは、ほかの住所と同じ。
+    func appendingLocalName(_ handle: String) -> [HostPort] {
+        guard handle.lowercased().hasSuffix(".local"), !handle.hasPrefix("."),
+              let local = HostPort("\(handle):\(first?.port ?? HostPort.defaultPort)"),
+              !contains(where: { $0.port == local.port && $0.host.lowercased() == local.host.lowercased() }) else { return self }
+        return self + [local]
     }
 }
 
