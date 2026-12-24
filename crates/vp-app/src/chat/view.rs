@@ -656,6 +656,7 @@ pub struct ChatUiState {
     pub at_mentions: HashMap<ChatPaneKey, super::at_mention::AtMentionState>,
     pub mcp_panes: HashMap<ChatPaneKey, super::mcp_panel::McpPaneState>,
     pub shell_docks: HashMap<ChatPaneKey, super::claude_tasks::ShellDockState>,
+    pub agy_quota_refusals: HashMap<ChatPaneKey, Vec<super::agy_quota::QuotaRefusal>>,
     /// live の候補が無い engine 向けの Skills スキャン結果（ペインごと）。
     pub slash_fallback: HashMap<ChatPaneKey, SlashFallbackCache>,
     /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
@@ -712,6 +713,7 @@ impl Default for ChatUiState {
             at_mentions: HashMap::new(),
             mcp_panes: HashMap::new(),
             shell_docks: HashMap::new(),
+            agy_quota_refusals: HashMap::new(),
             slash_fallback: HashMap::new(),
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
@@ -956,6 +958,7 @@ impl ChatUiState {
         self.at_mentions.retain(|(l, s), _| keep(l, *s));
         self.mcp_panes.retain(|(l, s), _| keep(l, *s));
         self.shell_docks.retain(|(l, s), _| keep(l, *s));
+        self.agy_quota_refusals.retain(|(l, s), _| keep(l, *s));
         self.slash_fallback.retain(|(l, s), _| keep(l, *s));
         self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
     }
@@ -1224,6 +1227,11 @@ pub(crate) fn render_chat_view(
     }
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
+    }
+    if let Some(advice) =
+        super::agy_quota::render_agy_advice(shell, lane, session_key, session_entry, &chat, cx)
+    {
+        root = root.child(advice);
     }
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
@@ -1971,7 +1979,7 @@ fn flat_quiet_band() -> gpui::Div {
 
 /// 折り返しバナーの色調。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BannerTone {
+pub(super) enum BannerTone {
     Info,
     Error,
 }
@@ -1993,7 +2001,7 @@ fn banner_colors(tone: BannerTone, theme: &CreoTheme) -> (gpui::Rgba, gpui::Rgba
 /// 長文メッセージ用の折り返しバナー。本文は折り返し、右端に足すボタンは
 /// 呼び出し側で `fixed_slot` に包んで `.child()` する（`CreoPill` は短いラベル向けで、
 /// 中身のテキストが 1 行幅より縮まないので長文に使わない）。
-fn wrapping_banner(
+pub(super) fn wrapping_banner(
     tone: BannerTone,
     text: impl Into<SharedString>,
     theme: &CreoTheme,
@@ -2014,7 +2022,7 @@ fn wrapping_banner(
 
 /// 長い選択肢用の折り返す選択ボタン。`CreoButton`（Secondary / S）と同じ配色・寸法で、
 /// 行幅を超えずにラベルを折り返す（`CreoButton` は単一行のまま横に溢れるため）。
-fn wrapping_choice_button(
+pub(super) fn wrapping_choice_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     selected: bool,

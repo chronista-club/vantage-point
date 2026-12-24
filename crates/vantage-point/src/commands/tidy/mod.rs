@@ -6,9 +6,11 @@
 //!
 //! 既定は読むだけ。消す・動かすのは `--apply` の時だけで、稼働中の lane は壊さない。
 
+pub(crate) mod agy;
 pub(crate) mod external;
 pub(crate) mod vp_dir;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -43,6 +45,7 @@ pub(crate) struct Target {
 pub(crate) struct TidyReport {
     pub apply: bool,
     pub repos: Vec<RepoTidy>,
+    pub agy_conversations: External<agy::AgyConversations>,
     pub scratch: ScratchSection,
     pub warnings: Vec<String>,
 }
@@ -111,6 +114,9 @@ pub(crate) struct TidyEnv<'a> {
     pub snapshot: Option<&'a serde_json::Value>,
     pub resolve_origin: &'a dyn Fn(&Path) -> String,
     pub ledger: &'a mut dyn crate::lane::commands::FarewellLedger,
+    pub agy: Option<PathBuf>,
+    /// VP が持つ会話 id。呼ぶたびに今の状態から集める
+    pub conversations_in_use: &'a dyn Fn() -> Result<BTreeSet<String>, String>,
 }
 
 pub fn execute(args: TidyArgs, config: &crate::config::Config) -> anyhow::Result<()> {
@@ -131,6 +137,13 @@ pub fn execute(args: TidyArgs, config: &crate::config::Config) -> anyhow::Result
     let path_var = std::env::var_os("PATH");
     let mut ledger = crate::lane::commands::DaemonFarewellLedger;
     let resolve_origin = |root: &Path| crate::lane::commands::origin_for_cleanup(root);
+    let conversations_in_use = || {
+        let snapshot = crate::commands::process_client::daemon_lanes_snapshot_blocking(
+            crate::cli::daemon_port(),
+        )
+        .map_err(|e| e.to_string())?;
+        agy::ids_held_by_vp(&snapshot, &agy::state_dirs_of_all_profiles())
+    };
     let mut env = TidyEnv {
         apply: args.apply,
         sweep_days: args.days,
@@ -151,6 +164,12 @@ pub fn execute(args: TidyArgs, config: &crate::config::Config) -> anyhow::Result
         snapshot: snapshot.as_ref(),
         resolve_origin: &resolve_origin,
         ledger: &mut ledger,
+        agy: external::resolve_tool(
+            &format!("agy{}", std::env::consts::EXE_SUFFIX),
+            path_var.as_deref(),
+            None,
+        ),
+        conversations_in_use: &conversations_in_use,
     };
     let report = run(&targets, &mut env);
     if args.json {
@@ -221,11 +240,19 @@ pub(crate) fn run(targets: &[Target], env: &mut TidyEnv<'_>) -> TidyReport {
     }
     if let Liveness::Unknown(reason) = &env.liveness {
         warnings.push(format!(
-            "daemon に繋がらないため lane の稼働状況が不明 — lane の回収と sweep の実行は保留（{reason}）"
+            "daemon に繋がらないため lane の稼働状況が不明 — lane の回収・sweep の実行・agy の会話の圧縮は保留（{reason}）"
         ));
     }
 
     let repos = targets.iter().map(|t| tidy_repo(t, env)).collect();
+
+    let agy_conversations = agy::tidy_conversations(
+        env.agy.as_deref(),
+        env.apply,
+        &env.liveness,
+        env.now,
+        env.conversations_in_use,
+    );
 
     let gc = vp_paths::scratch::gc_scratch(&env.scratch_root, env.scratch_ttl, env.now, env.apply);
     let scratch = ScratchSection {
@@ -240,6 +267,7 @@ pub(crate) fn run(targets: &[Target], env: &mut TidyEnv<'_>) -> TidyReport {
     TidyReport {
         apply: env.apply,
         repos,
+        agy_conversations,
         scratch,
         warnings,
     }
@@ -622,6 +650,7 @@ pub(crate) fn render_text(r: &TidyReport) -> String {
             }
         }
     }
+    render_agy(&mut s, &r.agy_conversations, r.apply);
     let sc = &r.scratch;
     let verb = if sc.applied {
         "回収した"
@@ -647,6 +676,51 @@ pub(crate) fn render_text(r: &TidyReport) -> String {
         );
     }
     s
+}
+
+fn render_agy(s: &mut String, section: &External<agy::AgyConversations>, apply: bool) {
+    use std::fmt::Write;
+    let a = match section {
+        External::Ok { data } => data,
+        External::Skipped { reason } => {
+            let _ = writeln!(s, "\n■ agy の会話: skip — {reason}");
+            return;
+        }
+        External::Failed { reason } => {
+            let _ = writeln!(s, "\n■ agy の会話\n  ✗ {reason}");
+            return;
+        }
+    };
+    let _ = writeln!(
+        s,
+        "\n■ agy の会話: {} 件 / {}（ほかに圧縮前のバックアップ {}）",
+        a.total,
+        human_bytes(a.total_bytes),
+        human_bytes(a.backup_bytes)
+    );
+    if let Some(h) = &a.held {
+        let _ = writeln!(s, "  圧縮: 保留（{h}）");
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "  圧縮の対象: {} 件 / {}（VP が使っている {} 件と、24 時間以内に更新・使用中・圧縮済みの会話は除く）",
+        a.candidates,
+        human_bytes(a.candidate_bytes),
+        a.in_use
+    );
+    if apply {
+        let _ = writeln!(s, "  → {} 件を圧縮", a.compacted.len());
+    }
+    if let Some(e) = &a.error {
+        let _ = writeln!(s, "  ✗ {e}");
+    }
+    if a.candidates > 0 || a.backup_bytes > 0 {
+        let _ = writeln!(
+            s,
+            "  圧縮しても原本がバックアップに残るので、空き容量は増えません。空けるには手で `agy conversations compact --delete-backups`"
+        );
+    }
 }
 
 #[cfg(test)]

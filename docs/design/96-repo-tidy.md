@@ -77,9 +77,9 @@ repo ごとの順番と、`--apply` で行う回収:
 5. `git worktree prune`
 6. `repo-hygiene <root> --json`（読むだけ。回収の後に回して、残ったものを描く）
 
-最後に scratch の GC（全 repo 共通）。
+最後に、機械に 1 つずつのものを扱う: agy の会話（下の「agy の会話」）と scratch の GC。`--repo` で絞っても両方とも行う。
 
-daemon に繋がらない時は lane の回収と sweep の実行を保留する（稼働中の lane を守れないため）。`.vp/` の退避・prune・scratch GC は lane に関係しないので進める。
+daemon に繋がらない時は lane の回収・sweep の実行・agy の会話の圧縮を保留する（稼働中の lane を守れないため）。`.vp/` の退避・prune・scratch GC は lane に関係しないので進める。
 
 ### plugin の解決と契約
 
@@ -93,6 +93,35 @@ daemon に繋がらない時は lane の回収と sweep の実行を保留する
 
 `git-sweep` は `branch-step.enabled` の無い repo では非ゼロで終わる（`branch-step を導入していません`）。これは失敗ではなく skip として描く。
 子プロセスには `GIT_DIR` 等を渡さない。
+
+### agy の会話
+
+Antigravity CLI（`agy`）の保存済み会話を数え、`--apply` の時だけ使っていないものを圧縮する（`commands/tidy/agy.rs`、JSON は `agy_conversations`）。
+`agy` が PATH に無ければ skip。
+
+実測した契約（agy 1.6.4、2026-12-24。圧縮は一時 HOME に置いた会話のコピーで試した）:
+
+| 事実 | VP の扱い |
+|---|---|
+| `STATUS` は、VP が ACP で動かしている会話も `idle` と出す | 使用中かどうかは VP の側で確かめる |
+| 端末の TUI で開いている会話は `active` と出る（1 例で確認） | `idle` だけを対象にする。会話 id が台帳に残らない TUI の session は、この条件と 24 時間の条件で守られる |
+| id を付けない `compact` は全件が対象になる | 必ず id を並べる。0 件なら呼ばない |
+| 無い id が 1 つ混ざると、全件を断って exit 1 | 50 件ずつに分け、束ごとに一覧を取り直す |
+| 圧縮した会話の原本は `conversations_precompact/` に残る（22.2 MB の会話が 19.1 MB になり、別に 22.2 MB が残った） | **圧縮だけでは空き容量は増えず、むしろ減る**。その旨と、手で空けるコマンドを表示する |
+| 圧縮済みの会話は次から飛ばされるが、一覧には印が無い | 原本の置き場にある id を候補の数から外す |
+
+圧縮するのは、次をすべて満たす会話だけ:
+
+1. `STATUS` が `idle`
+2. VP が持っていない。daemon の snapshot（全 repo・全 lane・全 session）と、`conversation_sessions/*.json` の台帳に出てくる UUID を
+   すべて除く。台帳も見るのは、止まっている repo の会話が snapshot に出ないため。会話の置き場は profile をまたいで共有なので、
+   `vp` と `vp-dev` の両方の台帳を見る（dev の daemon には問い合わせない）
+3. 最後の更新から 24 時間以上。一覧の時刻は分までなので、その分の終わりから数える。VP の外の端末で開いている会話は台帳に無いので、時間でも守る。`--days` とは連動しない
+
+2 と 3 は、束ごとに圧縮の直前にも確かめ直す。daemon に繋がらない、または台帳を読めない時は 1 件も圧縮しない。
+一覧の形が変わって読めない（見出しの件数と行数が合わない）時も、失敗として止まる。
+
+`vp tidy` は会話の削除（`clean`）と、原本の削除（`compact --delete-backups`）を呼ばない。
 
 ## 6. 既知の制限
 

@@ -44,7 +44,7 @@ enum Commands {
     /// repos.kdl を現実と同期 — ghost repo (dir 実在せず) を除去
     Sync,
     /// 登録 repo を横断して整理整頓 — `.vp/` の規約外・孤児 worktree・回収できる lane・
-    /// scratch の期限切れ・plugin の衛生診断と branch 掃除を描く。既定は読むだけ、`--apply` で回収
+    /// scratch の期限切れ・使っていない agy の会話・plugin の衛生診断と branch 掃除を描く。既定は読むだけ、`--apply` で回収
     Tidy(commands::tidy::TidyArgs),
     /// 設定と登録済みrepoを表示 / user 設定の読み書き（`vp config set …`）
     Config {
