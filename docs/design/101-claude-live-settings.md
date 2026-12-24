@@ -129,6 +129,8 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   場合は、その名前を選択肢に残し、ほかの設定の変更を止めない。
 - **起動引数で渡さない**。`null` は「上書きをやめる」だが、`--settings` で渡した値には戻ってしまい、既定へ戻せない。
   保存済みの style は、起動時に `initialize` の直後・最初の発話より前に同じ frame で送る。
+  応答は待たない: CLI は届いた順に処理し、`initialize` → style → 発話を続けて書いても最初の turn から効いた
+  （2.1.355 で 7 回中 7 回）。CLI がこの順序を守らなくなれば、最初の turn だけ既定の style になる。
 - 選択肢は、空文字 = `Default (<設定ファイルの style>)`、`default` = `Standard`（CLI 標準の明示）、その他は名前のまま。
 - TUI の session には渡さない（`flag_pairs` に含めない）。
 
