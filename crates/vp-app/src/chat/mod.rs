@@ -6,7 +6,7 @@
 //!   `Entity<CreoSelectableText>` and one-click code block copy.
 //! - [`view`]: full GPUI Agent Chat UI (status header, plan widget, timeline, interactive cards,
 //!   subagent dock, Codex queue, multi-line `CreoTextarea` composer, image attachment, voice).
-//! - [`attachments`]: 添付（画像・PDF・音声・動画）の形式・大きさの判定とチップの補助（純粋ロジック）。
+//! - `attachments`: 添付（画像・PDF・音声・動画）の形式・大きさの判定とチップの補助（純粋ロジック）。
 //! - [`user_icon`]: ユーザー発言ヘッダーの「自分」アイコンのプリセット（Settings で選ぶ）。
 //! - [`slash`]: Composer 先頭 `/` の Slash Commands 補完（純粋ロジック）。
 //! - [`at_mention`]: Composer の `@` ファイル補完（純粋ロジック）。

@@ -190,7 +190,9 @@ mod tests {
         assert!(loaded[0].uri.starts_with("file:///"), "{}", loaded[0].uri);
         assert!(loaded[0].uri.ends_with("%201.pdf"), "{}", loaded[0].uri);
 
-        let error = support(9, 15).load(&[], &[a.clone()]).unwrap_err();
+        let error = support(9, 15)
+            .load(&[], std::slice::from_ref(&a))
+            .unwrap_err();
         assert!(
             error.contains("資料 1.pdf") && error.contains("上限"),
             "{error}"

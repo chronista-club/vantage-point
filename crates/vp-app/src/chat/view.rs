@@ -27,7 +27,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
 };
 
-use super::attachments::{AttachCaps, chip_icon, sent_label};
+use super::attachments::{AttachCaps, chip_icon, pending_label, sent_label};
 use super::guided_button::{GuidedButton, GuidedVariant};
 use super::interaction_cards::{
     ChoiceDisplay, ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col,
@@ -4635,7 +4635,7 @@ fn render_pending_followup_dock(
         if !item.images.is_empty() {
             summary = summary.child(
                 fixed_slot(div()).child(
-                    CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
+                    CreoPill::new(SharedString::from(pending_label(&item.images)))
                         .variant(CreoPillVariant::Info)
                         .size(CreoPillSize::S),
                 ),
@@ -6064,12 +6064,7 @@ impl VpShell {
     ) {
         let (tx, rx) = async_channel::bounded::<Vec<Result<AttachedImage, String>>>(1);
         self.runtime.rt_handle.spawn_blocking(move || {
-            // 上限より 1 件多く読み、超えたことは足す時に知らせる。
-            let results = paths()
-                .iter()
-                .take(MAX_ATTACHED_IMAGES + 1)
-                .map(|path| caps.read(0, path))
-                .collect();
+            let results = caps.read_all(&paths(), MAX_ATTACHED_IMAGES);
             let _ = tx.send_blocking(results);
         });
         cx.spawn(async move |this, cx| {

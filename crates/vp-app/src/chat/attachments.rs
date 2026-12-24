@@ -153,6 +153,23 @@ impl AttachCaps {
         ))
     }
 
+    /// 選んだ順に読む。添付できるものが `limit` 件を 1 件超えた所で打ち切り、超えたことは足す側が知らせる。
+    /// 読めなかったものは枠に数えない。
+    #[must_use]
+    pub fn read_all(&self, paths: &[PathBuf], limit: usize) -> Vec<Result<AttachedImage, String>> {
+        let mut readable = 0;
+        let mut results = Vec::new();
+        for path in paths {
+            if readable > limit {
+                break;
+            }
+            let result = self.read(0, path);
+            readable += usize::from(result.is_ok());
+            results.push(result);
+        }
+        results
+    }
+
     /// `next` を足しても 1 発話の合計の上限に収まるか。
     pub fn check_total(
         &self,
@@ -207,6 +224,17 @@ pub fn chip_icon(media_type: &str) -> CreoIconName {
 #[must_use]
 pub fn sent_label(count: usize, thumbnails: usize) -> String {
     if thumbnails < count {
+        format!("添付 {count} 件")
+    } else {
+        format!("画像 {count} 枚")
+    }
+}
+
+/// 送信を待つ発話の添付の数。
+#[must_use]
+pub fn pending_label(attachments: &[AttachedImage]) -> String {
+    let count = attachments.len();
+    if attachments.iter().any(|a| a.path.is_some()) {
         format!("添付 {count} 件")
     } else {
         format!("画像 {count} 枚")
@@ -355,6 +383,35 @@ mod tests {
             split_payload(vec![file.clone(), image.clone()]),
             (vec![image], vec![file])
         );
+    }
+
+    #[test]
+    fn unreadable_files_do_not_use_up_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["x.zip", "y.zip", "1.pdf", "2.pdf", "3.pdf", "4.pdf"];
+        let paths = names.map(|name| write(dir.path(), name, 1));
+        let ok = |limit| {
+            let results = caps().read_all(&paths, limit);
+            (results.len(), results.iter().filter(|r| r.is_ok()).count())
+        };
+        // 上限の 2 件に、超えたことを知らせる 1 件を足した所で止まる。
+        assert_eq!(ok(2), (5, 3));
+        assert_eq!(ok(10), (6, 4));
+    }
+
+    #[test]
+    fn pending_label_tells_files_from_images() {
+        let image = AttachedImage::new(
+            1,
+            "a.png".into(),
+            "image/png".into(),
+            "AAAA".into(),
+            3,
+            None,
+        );
+        let file = file_attachment(2, Path::new("/a.pdf"), "application/pdf".into(), 1);
+        assert_eq!(pending_label(std::slice::from_ref(&image)), "画像 1 枚");
+        assert_eq!(pending_label(&[image, file]), "添付 2 件");
     }
 
     #[test]
