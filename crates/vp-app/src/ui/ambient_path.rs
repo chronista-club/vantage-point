@@ -710,57 +710,6 @@ pub(crate) fn render_sweep_band(
     .into_any_element()
 }
 
-/// `CURRENT` カードの上縁。稼働中・応答待ちだけ、Center の [`render_sweep_band`] と同じ向き（既定は
-/// 左端から右端）・同じ拍（`band_timing`）・位相 0 で 1 本の淡い彗星が走る。応答待ち（`NeedsYou`）は
-/// 引力で加速する。待機中・reduced motion では何も描かず、フレームも要求しない。
-pub(crate) fn render_current_top_comet(
-    height_px: f32,
-    color: Rgba,
-    activity: AmbientFlowActivity,
-    tuning: AmbientTuning,
-) -> AnyElement {
-    canvas(
-        |bounds, _window, _cx| bounds,
-        move |bounds: Bounds<Pixels>, _, window, _cx| {
-            if !activity.animates(tuning) {
-                return;
-            }
-            window.request_animation_frame();
-            let w = bounds.size.width.as_f32().max(0.0);
-            let h = bounds.size.height.as_f32().max(1.0);
-            if w < 8.0 {
-                return;
-            }
-            let Some(progress) = rhythm_sweep_progress(
-                ambient_elapsed_secs(),
-                tuning.band_timing(),
-                0.0,
-                activity.effective_gravity(tuning.gravity),
-            ) else {
-                return;
-            };
-            let poly =
-                AmbientPolyline::horizontal(h * 0.5, 0.0, w).oriented(tuning.dir_x, tuning.dir_y);
-            paint_single_sweep(
-                window,
-                bounds.origin,
-                &poly,
-                SweepSpec {
-                    color,
-                    width_px: 1.4,
-                    // 尾はパスの約 43%（最大 220px）
-                    tail_len_px: (w * 0.43).clamp(40.0, 220.0),
-                    opacity: tuning.sweep_opacity,
-                },
-                progress,
-            );
-        },
-    )
-    .w_full()
-    .h(logical_px(height_px))
-    .into_any_element()
-}
-
 /// Context 使用率のスピードメーター（下部の欠けた `270°` ドーナツ）の幾何。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SpeedometerArcGeometry {
