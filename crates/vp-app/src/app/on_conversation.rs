@@ -412,6 +412,9 @@ pub(crate) fn ensure_terminal_session_for_lane(
         });
 }
 
+/// Sub-lane への分岐は worktree と submodule の用意を含むので、通常の要求（30 秒）より長く待つ。
+const FORK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub(super) fn console_new_session(
     ui: &mut UiState,
     boot: &WindowRuntime,
@@ -540,13 +543,117 @@ pub(super) fn retain_pending_new_sessions_for_live_lanes(ui: &mut UiState) {
     });
 }
 
-pub(super) fn console_new_session_failed(ui: &mut UiState, lane: String, error: String) {
-    if let Some(count) = ui.pending_new_sessions.get_mut(&lane) {
+/// 届かないと分かった session の分を、[`note_new_session_requested`] の数から戻す。
+fn release_new_session_request(ui: &mut UiState, lane: &str) {
+    if let Some(count) = ui.pending_new_sessions.get_mut(lane) {
         *count = count.saturating_sub(1);
         if *count == 0 {
-            ui.pending_new_sessions.remove(&lane);
+            ui.pending_new_sessions.remove(lane);
         }
     }
+}
+
+/// 会話を分岐する。同じ session の分岐は 1 つずつ（連打で同じ分岐を量産しない）。
+pub(super) fn conversation_fork(
+    ui: &mut UiState,
+    boot: &WindowRuntime,
+    lane: String,
+    session: u32,
+    message_id: Option<String>,
+    to_lane: bool,
+) {
+    let Some(path) = resolve_repo_path_for_lane(&ui.sidebar_state, &lane) else {
+        ui.last_error = Some(format!(
+            "{lane} #{session}: Fork できませんでした（Lane が見つかりません）"
+        ));
+        return;
+    };
+    if !ui.forks_in_flight.insert((lane.clone(), session)) {
+        return;
+    }
+    if !to_lane {
+        note_new_session_requested(ui, &lane);
+    }
+    let conn = boot.daemon_conn.clone();
+    let proxy = boot.proxy.clone();
+    boot.rt_handle.spawn(async move {
+        let payload = serde_json::json!({
+            "lane": &lane,
+            "session": session,
+            "message_id": message_id,
+            "target": if to_lane { "lane" } else { "session" },
+        });
+        let result = crate::daemon::conn::daemon_repo_request_with_timeout(
+            &conn,
+            &path,
+            "conversation_session_fork",
+            payload,
+            FORK_TIMEOUT,
+        )
+        .await
+        .map(|res| {
+            res.get("lane")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&lane)
+                .to_string()
+        });
+        if result.is_ok()
+            && !to_lane
+            && let Err(e) = daemon_repo_request(
+                &conn,
+                &path,
+                "conversation_demand_start",
+                serde_json::json!({ "lane": &lane }),
+            )
+            .await
+        {
+            tracing::warn!("conversation_demand_start（fork 後）失敗 (lane={lane}): {e}");
+        }
+        let _ = proxy.send_event(AppEvent::ConversationForkFinished {
+            lane,
+            session,
+            to_lane,
+            result,
+        });
+    });
+}
+
+pub(super) fn conversation_fork_finished(
+    ui: &mut UiState,
+    lane: &str,
+    session: u32,
+    to_lane: bool,
+    result: Result<String, String>,
+) {
+    ui.forks_in_flight.remove(&(lane.to_string(), session));
+    match result {
+        Ok(opened) => {
+            tracing::info!("conversation fork ok: {lane} #{session} → {opened}");
+            // 新しいタブは注視が移るので見れば分かる。Sub-lane は画面を移さないので、場所を知らせる。
+            if to_lane
+                && let Some(chat) = ui
+                    .chat_models
+                    .get_mut(lane)
+                    .and_then(|sessions| sessions.get_mut(&session))
+            {
+                chat.fold_event(&serde_json::json!({
+                    "kind": "notice",
+                    "message": format!("Fork した会話を新しい Sub-lane で開けます: {opened}"),
+                }));
+            }
+        }
+        Err(e) => {
+            if !to_lane {
+                release_new_session_request(ui, lane);
+            }
+            tracing::warn!("conversation fork 失敗: {lane} #{session}: {e}");
+            ui.last_error = Some(format!("{lane} #{session}: Fork できませんでした: {e}"));
+        }
+    }
+}
+
+pub(super) fn console_new_session_failed(ui: &mut UiState, lane: String, error: String) {
+    release_new_session_request(ui, &lane);
     ui.pending_new_tui_lanes.remove(&lane);
     let has_tui = ui
         .sidebar_state
@@ -1133,6 +1240,36 @@ mod tests {
             ui.sessions.terminal_sessions.contains_key("vp/lane/lead"),
             "adding a TUI shell session must spawn terminal_sessions for the lane"
         );
+    }
+
+    #[test]
+    fn fork_result_releases_the_wait_and_tells_where_it_opened() {
+        let lane = "vp/lane/lead";
+        let mut ui = test_ui();
+        ui.chat_models
+            .entry(lane.to_string())
+            .or_default()
+            .entry(1)
+            .or_default();
+        let wait = |ui: &mut UiState| ui.forks_in_flight.insert((lane.to_string(), 1));
+
+        assert!(wait(&mut ui));
+        note_new_session_requested(&mut ui, lane);
+        conversation_fork_finished(&mut ui, lane, 1, false, Err("応答の途中です".into()));
+        assert!(ui.forks_in_flight.is_empty(), "もう一度押せる");
+        assert!(ui.pending_new_sessions.is_empty(), "届かない分を戻す");
+        assert!(ui.last_error.as_deref().unwrap().contains("応答の途中です"));
+
+        // Sub-lane への分岐は、新しい session を待つ数に触らない。
+        note_new_session_requested(&mut ui, lane);
+        wait(&mut ui);
+        conversation_fork_finished(&mut ui, lane, 1, true, Err("x".into()));
+        assert_eq!(ui.pending_new_sessions.get(lane), Some(&1));
+        wait(&mut ui);
+        conversation_fork_finished(&mut ui, lane, 1, true, Ok("vp/lane/chat-fork".into()));
+        assert!(ui.forks_in_flight.is_empty());
+        let notices = &ui.chat_models[lane][&1].live_notices;
+        assert!(notices[0].contains("vp/lane/chat-fork"), "{notices:?}");
     }
 
     #[test]

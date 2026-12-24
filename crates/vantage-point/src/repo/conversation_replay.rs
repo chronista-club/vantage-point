@@ -954,6 +954,7 @@ mod tests {
                 session_key: k2,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )

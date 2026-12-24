@@ -18,12 +18,16 @@
 //! chain "scripts/chains/check.luau"          // R-Peek Chains の明示定義（複数書ける。vp-chains が評価する）
 //! creo { atlas "vantage-point"; }            // repo の保存先 Atlas ID（先頭 = Primary）
 //! creo { atlas "creo-memories" "plugins"; }  // 複数所属（1 行に並べても、atlas を複数行書いてもよい）
+//! additional-directory "../creo-ui"           // 関連する別 repo 等。chat の engine（agy）に作業 root として渡す（複数書ける）
 //! base-ref "nightly"                         // 以下は `.vp/sub-files.kdl` と同じ worktree 設定
 //! symlink ".env"
 //! copy "config/dev.toml"
 //! symlink-pattern "**/*.local.*"
 //! post-setup "bun install"
 //! ```
+//!
+//! `additional-directory` は repo の外を指すためのものなので、絶対 path・`~/`・`..` も書ける（相対 path は
+//! repo root が起点）。文字列のまま [`RepoManifest::additional_directories`] に入れ、実在の確認は使う側がする。
 //!
 //! `icon` / `model` / `chain` の path は repo root からの相対 path に限る。空・絶対 path・`..` を含む path は
 //! 型の段階で弾き（[`RepoManifest::rejected`] に理由を残す）、実体の読み込み時には
@@ -129,6 +133,8 @@ pub struct RepoManifest {
     pub model: Option<String>,
     /// `chain "<path>.luau"`（repo 相対 path、書いた順）。中身の評価は vp-chains が行う。
     pub chains: Vec<String>,
+    /// `additional-directory "<path>"`（書いた順、空は落とす）。repo の外も指せる。解決は使う側がする。
+    pub additional_directories: Vec<String>,
     pub base_ref: Option<String>,
     pub post_setup: Option<String>,
     pub symlinks: Vec<String>,
@@ -310,6 +316,20 @@ struct RawModelDoc {
 struct RawChainDoc {
     #[kdl(children, name = "chain")]
     chains: Vec<RawChain>,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(name = "additional-directory")]
+struct RawAdditionalDirectory {
+    #[kdl(argument)]
+    path: String,
+}
+
+#[derive(Debug, KdlDeserialize)]
+#[kdl(document)]
+struct RawAdditionalDirectoryDoc {
+    #[kdl(children, name = "additional-directory")]
+    entries: Vec<RawAdditionalDirectory>,
 }
 
 #[derive(Debug, KdlDeserialize)]
@@ -567,7 +587,32 @@ pub fn parse_manifest(content: &str) -> Result<RepoManifest, ManifestError> {
             Vec::new()
         }
     };
+    let additional_directories = match club_kdl::from_str::<RawAdditionalDirectoryDoc>(content) {
+        Ok(doc) => doc
+            .entries
+            .into_iter()
+            .filter_map(|e| {
+                let path = non_empty(e.path);
+                if path.is_none() {
+                    rejected.push(ManifestError::InvalidPath {
+                        field: "additional-directory",
+                        path: String::new(),
+                        reason: PathRejection::Empty,
+                    });
+                }
+                path
+            })
+            .collect(),
+        Err(e) => {
+            rejected.push(ManifestError::InvalidSpec {
+                field: "additional-directory",
+                message: e.to_string(),
+            });
+            Vec::new()
+        }
+    };
     Ok(RepoManifest {
+        additional_directories,
         name: raw.name.and_then(|n| non_empty(n.value)),
         creo_atlas: creo_atlases.first().cloned(),
         creo_atlases,
@@ -684,6 +729,26 @@ pub fn resolve_jailed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_directories_keep_order_and_may_point_outside_the_repo() {
+        let m = parse(
+            "name \"VP\"\nadditional-directory \"../creo-ui\"\nadditional-directory \" ~/repos/x \"\nadditional-directory \"  \"\n",
+        );
+        assert_eq!(m.additional_directories, vec!["../creo-ui", "~/repos/x"]);
+        assert_eq!(
+            m.rejected.len(),
+            1,
+            "空は理由付きで落とす: {:?}",
+            m.rejected
+        );
+        assert!(parse("name \"VP\"\n").additional_directories.is_empty());
+        // 型の不正は、ほかの node を巻き添えにしない
+        let m = parse("name \"VP\"\nadditional-directory 42\n");
+        assert_eq!(m.name.as_deref(), Some("VP"));
+        assert!(m.additional_directories.is_empty());
+        assert_eq!(m.rejected.len(), 1);
+    }
 
     #[test]
     fn creo_atlas_is_repo_scoped_and_optional() {

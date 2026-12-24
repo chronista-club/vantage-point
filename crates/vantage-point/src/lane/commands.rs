@@ -115,6 +115,16 @@ pub fn fork_sub(
     Ok(())
 }
 
+/// lane 名が使われているか（worktree の directory か、作る予定の branch がある）。
+pub(crate) fn sub_name_in_use(repo_root: &Path, name: &str) -> bool {
+    config::repo_lanes_dir(repo_root).join(name).exists()
+        || git_rev_parse(
+            repo_root,
+            &format!("refs/heads/{}", config::default_branch_for(name)),
+        )
+        .is_some()
+}
+
 fn setup_sub(
     name: &str,
     branch: &str,

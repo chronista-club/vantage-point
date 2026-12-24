@@ -262,6 +262,20 @@ pub enum AppEvent {
         lane: String,
         session: u32,
     },
+    /// 会話を分岐する。`message_id` は起点の応答（無ければ最新）、`to_lane` は新しい Sub-lane で開くか。
+    ConversationFork {
+        lane: String,
+        session: u32,
+        message_id: Option<String>,
+        to_lane: bool,
+    },
+    /// 分岐の結果。Ok は開いた先の lane。
+    ConversationForkFinished {
+        lane: String,
+        session: u32,
+        to_lane: bool,
+        result: Result<String, String>,
+    },
     AgentsFetch {
         lane: String,
         req: Option<String>,

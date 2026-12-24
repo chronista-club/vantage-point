@@ -519,6 +519,193 @@ pub(crate) async fn handle_conversation_session_create(
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": key}))
 }
 
+/// 会話を分岐して開く。`target` は `session`（既定。同じ lane の新しい chat session）か `lane`
+/// （新しい worktree の Sub-lane の root session）。`message_id` はその応答を含む turn の直後、
+/// 省略は最新の位置。未 commit の変更は新しい worktree に写さない。
+pub(crate) async fn handle_conversation_session_fork(
+    state: &Arc<RepoState>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    const METHOD: &str = "conversation_session_fork";
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let lane = text("lane").ok_or_else(|| format!("{METHOD}: lane 未指定"))?;
+    let session = super::unison_server::payload_session_key(METHOD, &payload)?;
+    let message_id = text("message_id");
+    let addr = crate::repo::lane::parse_address(&lane)
+        .ok_or_else(|| format!("{METHOD}: lane パース失敗: {lane}"))?;
+    let source = state
+        .lane_pool
+        .read()
+        .await
+        .resolve_chat_session(&addr, session)
+        .map_err(|e| format!("{METHOD}: {e}"))?;
+    if source.agent != crate::conversation::EngineKind::Agy.agent_name() {
+        return Err(format!(
+            "{METHOD}: {} の会話は分岐できません（agy だけ対応）",
+            source.agent
+        ));
+    }
+    // console 側の agy が会話を進めている最中かどうかは分からない。
+    if source.mode != crate::lane::session_registry::SessionMode::Gui {
+        return Err(format!(
+            "{METHOD}: chat（gui）で開いている会話だけ分岐できます"
+        ));
+    }
+    match text("target").as_deref().unwrap_or("session") {
+        "session" => {
+            let key = fork_to_session(state, &addr, &source, message_id.as_deref())
+                .await
+                .map_err(|e| format!("{METHOD}: {e}"))?;
+            Ok(serde_json::json!({"status": "ok", "lane": lane, "session": key}))
+        }
+        "lane" => {
+            let info = fork_to_lane(state, &addr, &source, message_id, text("name"))
+                .await
+                .map_err(|e| format!("{METHOD}: {e}"))?;
+            Ok(serde_json::json!({
+                "status": "ok",
+                "lane": info.address.to_string(),
+                "session": 1,
+            }))
+        }
+        other => Err(format!("{METHOD}: target は session か lane です: {other}")),
+    }
+}
+
+async fn fork_to_session(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    source: &crate::repo::lane::pool::ResolvedSession,
+    message_id: Option<&str>,
+) -> Result<crate::lane::session_registry::SessionKey, String> {
+    let handle = {
+        let mut pool = state.lane_pool.write().await;
+        pool.ensure_chat_engine_reported(addr, Some(source.key), &state.topic_router)
+            .await
+            .map_err(|e| e.to_string())?;
+        pool.intent_config_handle(crate::conversation::EngineKind::Agy, addr, source.key)?
+    };
+    let conversation = handle.fork(message_id).await?;
+    let key = state
+        .lane_pool
+        .read()
+        .await
+        .create_forked_session(addr, source, &conversation)
+        .map_err(|e| e.to_string())?;
+    state.reconcile_lane(addr).await;
+    super::lane::lifecycle::emit_lane_update(state, addr).await;
+    Ok(key)
+}
+
+async fn fork_to_lane(
+    state: &Arc<RepoState>,
+    addr: &crate::repo::lane::LaneAddress,
+    source: &crate::repo::lane::pool::ResolvedSession,
+    message_id: Option<String>,
+    name: Option<String>,
+) -> Result<crate::repo::lane::LaneInfo, String> {
+    use crate::conversation::{AcpEngine, AcpHostConfig, EngineKind};
+    use crate::repo::lane::lifecycle::{ForkSeed, build_create_lane_req, create_forked_sub};
+
+    let conversation = source
+        .conversation
+        .clone()
+        .ok_or("まだ会話がありません。発言してから分岐してください")?;
+    let (busy, taken) = {
+        let pool = state.lane_pool.read().await;
+        let busy = pool
+            .intent_config_handle(EngineKind::Agy, addr, source.key)
+            .is_ok_and(|handle| handle.is_busy());
+        let taken: std::collections::HashSet<String> = pool
+            .list()
+            .into_iter()
+            .map(|lane| lane.address.name)
+            .collect();
+        (busy, taken)
+    };
+    if busy {
+        return Err("応答の途中です。終わってから分岐してください".into());
+    }
+    let name = match name {
+        Some(name) => name,
+        None => {
+            let (base, repo) = (addr.name.clone(), std::path::PathBuf::from(&state.repo_dir));
+            tokio::task::spawn_blocking(move || {
+                fork_lane_name(&base, |name| {
+                    taken.contains(name) || crate::lane::commands::sub_name_in_use(&repo, name)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        }
+    };
+    let branch = crate::lane::config::default_branch_for(&name);
+    let req = build_create_lane_req(&name, &branch, &source.agent);
+    let (repo, lane_label) = (addr.repo.clone(), name);
+    let seed = ForkSeed {
+        settings: source.settings.clone(),
+        fork: Box::new(move |cwd| {
+            Box::pin(crate::conversation::acp_host::fork_into(
+                AcpHostConfig {
+                    engine: AcpEngine::Agy,
+                    cwd,
+                    repo,
+                    lane: lane_label.clone(),
+                    lane_label,
+                    session_key: 1,
+                    session_id: None,
+                    config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
+                },
+                conversation,
+                message_id,
+            ))
+        }),
+    };
+    create_forked_sub(state, req, seed).await
+}
+
+/// 分岐先の lane 名: `<元の lane>-fork`、使われていれば `-fork-2` から。分岐の分岐でも後ろを重ねない。
+/// lead は予約名なので `chat-fork` にする。
+fn fork_lane_name(source: &str, in_use: impl Fn(&str) -> bool) -> String {
+    let slug: String = source
+        .to_ascii_lowercase()
+        .replace('_', "-")
+        .trim_start_matches('-')
+        .to_string();
+    let stem = match slug.rsplit_once("-fork") {
+        Some((stem, rest))
+            if !stem.is_empty()
+                && (rest.is_empty()
+                    || rest
+                        .strip_prefix('-')
+                        .is_some_and(|n| n.parse::<u32>().is_ok())) =>
+        {
+            stem
+        }
+        _ => &slug,
+    };
+    let stem = if stem.is_empty() || stem == crate::repo::lane::ROOT_LANE_NAME {
+        "chat"
+    } else {
+        stem
+    };
+    let first = format!("{stem}-fork");
+    if !in_use(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{first}-{n}"))
+        .find(|name| !in_use(name))
+        .expect("番号は尽きない")
+}
+
 pub(crate) async fn handle_conversation_session_focus(
     state: &RepoState,
     payload: serde_json::Value,
@@ -1460,6 +1647,7 @@ mod tests {
                 session_key: key,
                 session_id: None,
                 config_intent: vec![],
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -2462,6 +2650,7 @@ mod tests {
                 session_key: 1,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -2513,6 +2702,145 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fork_lane_name_avoids_used_names_and_does_not_stack_suffixes() {
+        let name =
+            |source: &str, used: &[&str]| super::fork_lane_name(source, |n| used.contains(&n));
+        assert_eq!(name("agy-wave2", &[]), "agy-wave2-fork");
+        assert_eq!(name("agy-wave2", &["agy-wave2-fork"]), "agy-wave2-fork-2");
+        assert_eq!(name("x-fork-2", &["x-fork", "x-fork-2"]), "x-fork-3");
+        assert_eq!(name("pitch-forks", &[]), "pitch-forks-fork");
+        assert_eq!(name("lead", &[]), "chat-fork");
+        assert_eq!(name("Old_Name", &[]), "old-name-fork");
+        for made in [name("lead", &[]), name("Old_Name", &[])] {
+            crate::lane::config::validate_sub_name(&made).expect("lane 名として使える");
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_session_fork_opens_the_branch_in_a_new_session() {
+        use crate::conversation::acp_host::testing::{FakeAgent, Script};
+        use crate::conversation::acp_host::{AcpAgentHost, AcpEngine, AcpHostConfig};
+        use crate::conversation::{ChatEngineSlot, ChatHost};
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::state::{build_test_app_state, insert_test_lane};
+        use crate::repo::unison_server::dispatch_repo_method;
+
+        let _state_dir = crate::test_env::state_dir_async().await;
+        let state = build_test_app_state().await;
+        let addr = insert_test_lane(&state, "vptest-agy-fork", SessionMode::Tui).await;
+        let source =
+            session_registry::create(&addr.repo, "lead", "claude", "agy", SessionMode::Gui, true)
+                .unwrap();
+        let settings: crate::conversation::EngineSettings =
+            serde_json::from_value(serde_json::json!({"agy": {"model": "gemini-4-neon-high"}}))
+                .unwrap();
+        session_registry::set_settings(
+            &addr.repo,
+            "lead",
+            "claude",
+            source,
+            Some(settings.clone()),
+        )
+        .unwrap();
+        let (agent, connector) = FakeAgent::new(Script {
+            agy: true,
+            ..Script::default()
+        });
+        let host = AcpAgentHost::spawn_with(
+            AcpHostConfig {
+                engine: AcpEngine::Agy,
+                cwd: "/tmp/vp-acp".into(),
+                repo: addr.repo.clone(),
+                lane: format!("lead#{source}"),
+                lane_label: "lead".into(),
+                session_key: source,
+                session_id: None,
+                config_intent: Vec::new(),
+                additional_directories: Vec::new(),
+            },
+            connector,
+        )
+        .expect("起動");
+        let port = host.take_replay_port().unwrap();
+        port.source.attach().await.unwrap();
+        state.lane_pool.write().await.insert_chat_engine_for_test(
+            &addr,
+            source,
+            ChatEngineSlot {
+                host: ChatHost::Agy(host),
+                pump: tokio::spawn(async {}),
+                last_event_at: Default::default(),
+                turn_active: Default::default(),
+            },
+        );
+        let fork = |extra: serde_json::Value| {
+            let mut payload = serde_json::json!({"lane": addr.to_string(), "session": source});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            dispatch_repo_method(&state, "conversation_session_fork", payload)
+        };
+
+        let res = fork(serde_json::json!({"message_id": "step-3"}))
+            .await
+            .unwrap();
+        let key = res["session"].as_u64().unwrap() as u32;
+        assert_ne!(key, source);
+        let reg = session_registry::load(&addr.repo, "lead", "claude");
+        let entry = |key| reg.sessions.iter().find(|s| s.key == key).unwrap();
+        assert_eq!(entry(key).conversation.as_deref(), Some("fork-1"));
+        assert_eq!(entry(key).agent, "agy");
+        assert_eq!(entry(key).mode, SessionMode::Gui);
+        assert_eq!(entry(key).settings, Some(settings), "設定を引き継ぐ");
+        assert_eq!(reg.focused, key, "注視が移る");
+        assert_eq!(
+            entry(source).conversation.as_deref(),
+            Some("new-1"),
+            "分岐元は変わらない"
+        );
+        assert_eq!(
+            agent.params_of("session/fork")[0]["_meta"]["jetbrains"]["air"]["fork"]["messageId"],
+            "step-3"
+        );
+
+        // 断る場面では、session を増やさない。
+        let before = reg.sessions.len();
+        let err = fork(serde_json::json!({"target": "window"}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("target"), "{err}");
+        let err = fork(serde_json::json!({"session": 1})).await.unwrap_err();
+        assert!(err.contains("agy だけ"), "{err}");
+        let handle = state
+            .lane_pool
+            .read()
+            .await
+            .intent_config_handle(crate::conversation::EngineKind::Agy, &addr, source)
+            .unwrap();
+        assert!(!handle.is_busy());
+        state
+            .lane_pool
+            .read()
+            .await
+            .submit_chat(&addr, Some(source), "長い仕事", &[])
+            .await
+            .unwrap();
+        for target in ["session", "lane"] {
+            let err = fork(serde_json::json!({"target": target}))
+                .await
+                .unwrap_err();
+            assert!(err.contains("応答の途中"), "{target}: {err}");
+        }
+        assert_eq!(
+            session_registry::load(&addr.repo, "lead", "claude")
+                .sessions
+                .len(),
+            before
+        );
+    }
+
     #[tokio::test]
     async fn interrupt_to_a_live_engine_routes_nothing() {
         use crate::conversation::acp_host::testing::{FakeAgent, Script};
@@ -2554,6 +2882,7 @@ mod tests {
                 session_key: 1,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -3068,6 +3397,7 @@ mod tests {
                     session_key,
                     session_id: None,
                     config_intent: vec![],
+                    additional_directories: Vec::new(),
                 },
                 connector,
             )

@@ -89,6 +89,9 @@ pub(crate) async fn dispatch_repo_method(
         "conversation_session_create" => {
             conversation_ops::handle_conversation_session_create(state, payload).await
         }
+        "conversation_session_fork" => {
+            conversation_ops::handle_conversation_session_fork(state, payload).await
+        }
         "conversation_session_new_root" => {
             conversation_ops::handle_conversation_session_new_root(state, payload).await
         }

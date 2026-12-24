@@ -7,6 +7,7 @@
 > 残す。実装の置き場が変わった所（§0 の翻訳、§6.2 の表の当て直しの行と細部、§6.3）と、履歴の扱いが
 > 変わった所（§1-5、§5 の見出し）には、§8 への案内か今の置き場を書いてある
 > **2026-12-24 更新**: 題の採用・使用量の途中経過・tier を足した（§11、agy 1.6.4 の実測）
+> **2026-12-24 更新**: 会話の分岐・身元の追記・追加の作業 root・会話ごとの MCP を足した（§12、agy 1.6.4 の実測）
 > **関連 memory**: `mem_1Ch7Ka5RWFt8kdRtvyqprD`（指示書）/ `mem_1Ch7JP6WKoFk7BprEUzqrM`（事前調査）
 
 ## 0. 一言で
@@ -594,3 +595,83 @@ agent-chat の `docs/design/01-acp-client-host.md`（「使用量の途中経過
 出るか（出なければ `turnUsage` の形が上の推定と違う）。値が turn の累計として自然かも見る。
 (4) 新しい会話で、最初の turn の後にタブと sidebar の名前が付くか。手で付けた名前が残るか。
 (5) usage meter の agy の hover に `Google AI Ultra` 等が出るか（agy の chat を 1 度開いた後）。
+
+## 12. Status log — 会話の分岐・身元の追記・追加の作業 root・会話ごとの MCP（2026-12-24）
+
+Todo `mem_1Ci643BppxAnuEECunmb9X`。wire の形の実測表と共有 host の口の設計は、agent-chat の
+`docs/design/01-acp-client-host.md`（「会話の分岐と、会話ごとの文脈」）が正本。ここには VP の接続と、
+実測から決めたことを書く。
+
+### 会話の分岐（Fork）
+
+入口は daemon の repo method `conversation_session_fork`
+（`{lane, session?, message_id?, target?: "session" | "lane", name?}`。`repo-proxy` の公開 schema には載せて
+いない）。GUI は agy の chat にだけ、2 か所に操作を出す。押すと「新タブへ」「新 Sub-lane へ」が並ぶ。
+
+- ヘッダの「Fork」: 最新の位置から
+- 応答の見出しの右の「ここから Fork」: その応答を含む turn の直後から。同じ turn の応答はどれを選んでも
+  同じ場所で分岐するので、**turn の最後の応答にだけ**出す。turn の最中は出さない
+
+| 分岐先 | 手順 |
+|---|---|
+| 同じ lane の新しい session（`#N`） | 生きている host で `session/fork` → 会話 id と設定を持った session を **1 回の保存**で作る → 注視を移す |
+| 新しい Sub-lane | worktree を作る（branch は `wip/<slug>`）→ **その中で起動した使い捨ての process** で `session/fork` → root session に会話 id と設定を記録 → lane を公開する |
+
+- **Sub-lane へは、生きている process で分岐しない**。別の `cwd` への分岐を頼むと、元の会話と新しい会話の
+  両方の prompt に、相手の worktree が作業 root として残る（実測。`session/close` でも、load し直しても消えない）。
+  分岐先の agent が元の worktree を編集する事故につながる
+- **会話 id を記録してから公開する**。逆だと、GUI が会話 id の無い session の engine を起こし、新規の会話で
+  上書きし得る
+- 分岐に失敗したら、作った worktree と lane を取り消す（`wip/<slug>` の branch は残る。自動の名前は、
+  残った branch を避けて次の番号になる）
+- 名前を省くと `<元の lane>-fork`、使われていれば `-fork-2` から。lead からは `chat-fork`
+- 応答の途中の会話、console（tui）で開いている会話、agy 以外の会話は断る
+- **写らないもの**: 元の worktree の未 commit の変更。Sub-lane の起点は通常の作成と同じ（`base-ref`）
+
+応答の id は、共有 host の `MessageAnchor`（本文の前に 1 件）で届く。履歴の控えにも入るので、chat を
+開き直しても「ここから Fork」が出る。
+
+### 身元の追記（`systemPrompt.append`）
+
+`acp_host.rs` の `identity_prompt`。repo / lane / session_key と wire の読み方だけの短い英文で、利用者の
+発話には何も足さない。
+
+agy は `session/new` で受けた文を会話に**保存**し、分岐した会話も引き継ぐ。`session/load` で渡した文は、
+置き換えではなく**足される**。そのため、分岐した会話の prompt には元の lane の身元と今の身元の両方が載る。
+文の中で「複数あれば環境変数 `VP_REPO` / `VP_LANE` / `VP_SESSION_KEY` が正」と断っておく（環境変数は
+process ごとに渡すので、常に今の session を指す）。この更新より前からの会話には、load の分だけが載る。
+
+### 追加の作業 root（`.vp.kdl` の `additional-directory`）
+
+```kdl
+additional-directory "../creo-ui"     // repo root からの相対
+additional-directory "~/repos/other"  // home からも、絶対 path も書ける
+```
+
+本体の checkout の `.vp.kdl` を engine の起動のたびに読む（`lane::config::additional_directories`）。lane の
+worktree からも同じ場所を指す。無い directory は warn を出して落とす（agy は無い path もエラーにせず、
+作業 root として prompt に載せる）。ほかの path の項目と違って repo の外を指せるが、VP の agy は
+`--dangerously-skip-permissions` で動いていて、触れる範囲がこれで広がるわけではない。
+
+### 会話ごとの MCP
+
+`session/new` と `session/load` に、`vp mcp`（daemon と同じ `vp`、身元は env）を `vantage-point` の名前で渡す。
+agy の plugin が入っていない環境でも、VP の tool が使える。
+
+⚠️ agy 用の vantage-point plugin が入っている環境では、**`vp mcp` が 2 つ動く**（plugin のものと、ここで渡した
+もの。実測）。plugin 側は `vantage-point_vantage-point` という別の名前になり、衝突はしない。どちらも同じ身元で
+同じ daemon につながる。1 つにするなら plugin 側から外す（この repo の外の判断）。
+
+### 検証
+
+- 偽の agent: `agy_session_carries_identity_directories_and_vp_mcp` /
+  `conversation_session_fork_opens_the_branch_in_a_new_session`
+- 本物の git repo と偽の分岐: `forked_sub_starts_from_the_branch_and_rolls_back_when_it_fails`
+- 実機の agy（model は呼ばない）: agent-chat の `fork_in_place_and_into_another_directory`（`#[ignore]`）
+
+**未確認（実機の GUI）**: 手順 — (1) agy の chat で 2 往復し、1 往復目の応答の「ここから Fork」→「新タブへ」。
+`#N` が開いて注視が移り、1 往復目までの会話が出るか。元のタブが続けられるか。
+(2) ヘッダの「Fork」→「新 Sub-lane へ」。知らせが出て、sidebar に `…-fork` の lane が増え、開くと会話が
+続くか。「今の作業 directory は？」と聞いて新しい worktree だけを答えるか。
+(3) 分岐したタブで「VP の lane と session_key は？」と聞き、分岐元ではなく今の値を答えるか。
+(4) chat を閉じて開き直しても「ここから Fork」が出るか。(5) 狭い幅で、チップが見出しを崩さないか。

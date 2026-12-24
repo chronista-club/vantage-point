@@ -71,6 +71,18 @@ impl DaemonControl {
         method: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        self.repo_request_with_timeout(repo_path, method, payload, REPO_ASK_TIMEOUT)
+            .await
+    }
+
+    /// 応答を待つ上限を変えた [`Self::repo_request`]（worktree の作成など、長くかかる操作用）。
+    pub async fn repo_request_with_timeout(
+        &self,
+        repo_path: &str,
+        method: &str,
+        payload: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
         let channel =
             tokio::time::timeout(REPO_ASK_TIMEOUT, self.client.open_channel("repo-proxy"))
                 .await
@@ -88,7 +100,7 @@ impl DaemonControl {
             .map_err(|_| anyhow!("repo-proxy handshake: timeout"))?
             .map_err(|e| anyhow!("repo-proxy handshake: {e}"))?;
             let resp = tokio::time::timeout(
-                REPO_ASK_TIMEOUT,
+                timeout,
                 channel.request::<serde_json::Value, serde_json::Value>(method, &payload),
             )
             .await
