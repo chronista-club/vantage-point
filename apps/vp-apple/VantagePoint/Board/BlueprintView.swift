@@ -2,7 +2,7 @@ import CreoUI
 import SwiftUI
 import WebKit
 
-/// HTML を閉じた箱の中で描く。CSP・全通信の遮断・画面遷移の禁止・保存なしを重ねる。
+/// HTML を閉じた箱の中で描く。script は動かさず、CSP・読み込みの遮断・画面遷移の禁止・保存なしを重ねる。
 struct BlueprintView: View {
     let html: String
     @Environment(\.creoTheme) private var theme
@@ -60,7 +60,8 @@ enum BlueprintSandbox {
     static func makeWebView(rules: WKContentRuleList) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // script を動かすと、CSP でも content rule でも止まらない WebRTC や、人が押したように見せる `a.click()` で外へ出られる。
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
         config.userContentController.add(rules)
         return WKWebView(frame: .zero, configuration: config)
     }
@@ -80,8 +81,6 @@ final class BlueprintNavigation: NSObject, WKNavigationDelegate {
         }
         // 文書の中の目次。
         if url?.scheme == "about", url?.fragment() != nil { return .allow }
-        // 人が押したリンクだけ、Safari で開く。script からの遷移では外へ出さない。
-        if action.navigationType == .linkActivated, let url, ["http", "https"].contains(url.scheme) { await UIApplication.shared.open(url) }
         return .cancel
     }
 }

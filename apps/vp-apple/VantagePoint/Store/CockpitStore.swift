@@ -27,7 +27,13 @@ final class CockpitStore {
 
     // MARK: 会話
     private var conversations: [ConversationTarget: ConversationState] = [:]
-    private var drafts: [ConversationTarget: String] = [:]
+    /// 書きかけの言葉。World を離れても、アプリが生きている間は World ごとに残す。
+    private struct Unsent {
+        var messages: [ConversationTarget: String] = [:]
+        /// 会話 → 要求 → 質問。
+        var answers: [ConversationTarget: [String: [String: AnswerDraft]]] = [:]
+    }
+    private var unsent: [String: Unsent] = [:]
     private var boards: [String: [BoardItem]] = [:]
     /// 画面の上に短く出す失敗。
     var banner: String?
@@ -45,6 +51,8 @@ final class CockpitStore {
     @ObservationIgnored private var lastSession: [String: Int] = [:]
     /// 作ったばかりで、まだ lane の一覧に出ていない session。
     @ObservationIgnored private var justCreated: ConversationTarget?
+    /// 今の接続で lane の状態が届いた repo。
+    @ObservationIgnored private var freshRepos: Set<String> = []
 
     static let demoWorld = World(id: "demo", name: "Demo World", endpoints: [], credential: .creoID)
     private static let savedWorldsKey = "saved-worlds"
@@ -71,9 +79,20 @@ final class CockpitStore {
     }
 
     var draft: String {
-        get { target.flatMap { drafts[$0] } ?? "" }
-        set { if let target { drafts[target] = newValue } }
+        get { target.flatMap { unsent[worldID]?.messages[$0] } ?? "" }
+        set { if let target { unsent[worldID, default: Unsent()].messages[target] = newValue } }
     }
+
+    func answerDraft(_ requestID: String, _ question: String) -> AnswerDraft {
+        target.flatMap { unsent[worldID]?.answers[$0]?[requestID]?[question] } ?? AnswerDraft()
+    }
+
+    func setAnswerDraft(_ draft: AnswerDraft, _ requestID: String, _ question: String) {
+        guard let target else { return }
+        unsent[worldID, default: Unsent()].answers[target, default: [:]][requestID, default: [:]][question] = draft
+    }
+
+    private var worldID: String { world?.id ?? "" }
 
     var canSend: Bool {
         guard let conversation else { return false }
@@ -123,6 +142,8 @@ final class CockpitStore {
             guard await auth.isSignedIn else { return }
             hubWorlds = found
             worldsError = nil
+        } catch is CancellationError {
+            // 途中でサインアウトした。
         } catch CreoAuth.Failure.signInRequired {
             isSignedIn = false
             hubWorlds = []
@@ -221,39 +242,61 @@ final class CockpitStore {
     func reconnect() { if let world, !isDemo { connect(world) } }
 
     func disconnect() {
+        // 結果を待たずに離れる送信は、届いたか分からない。書いた言葉を入力欄へ戻しておく。
+        for (target, state) in conversations { if let text = state.submission?.text { returnToDraft(text, target) } }
         epoch += 1
-        pump?.cancel()
-        pump = nil
-        if let old = session { Task { await old.stop() } }
-        session = nil
+        closeSession()
         world = nil
         link = .connecting
         (repos, lanes, chatAgents, slots) = ([], [], [], FocusSlots())
         (selectedLaneKey, target, justCreated, banner) = (nil, nil, nil, nil)
-        (conversations, drafts, boards, lastSession) = ([:], [:], [:], [:])
+        (conversations, boards, lastSession) = ([:], [:], [:])
+    }
+
+    private func closeSession() {
+        pump?.cancel()
+        pump = nil
+        freshRepos = []
+        if let old = session { Task { await old.stop() } }
+        session = nil
+    }
+
+    private func returnToDraft(_ text: String, _ target: ConversationTarget) {
+        let rest = unsent[worldID]?.messages[target] ?? ""
+        unsent[worldID, default: Unsent()].messages[target] = [text, rest].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     func resume() { if let session { Task { await session.resume() } } }
 
-    private func begin(_ world: World, _ next: any WorldSession) {
-        disconnect()
+    func begin(_ world: World, _ next: any WorldSession) {
+        if self.world?.id == world.id {
+            // 同じ World への繋ぎ直しでは、開いている会話も書きかけの言葉もそのまま残す。
+            closeSession()
+        } else {
+            disconnect()
+            let saved = defaults.stringArray(forKey: slotsKey(world)) ?? []
+            slots = FocusSlots(keys: saved.map { $0.isEmpty ? nil : $0 })
+        }
         self.world = world
+        link = .connecting
+        banner = nil
         session = next
-        let saved = defaults.stringArray(forKey: slotsKey(world)) ?? []
-        slots = FocusSlots(keys: saved.map { $0.isEmpty ? nil : $0 })
         let mine = epoch
         pump = Task { [weak self] in
             for await update in next.updates {
-                guard let self, self.epoch == mine else { return }
+                guard let self, self.epoch == mine, !Task.isCancelled else { return }
                 self.apply(update)
             }
         }
         Task { await next.start() }
+        if target != nil { sendOpen(target) }
     }
 
     private func apply(_ update: WorldUpdate) {
         switch update {
-        case .link(let state): link = state
+        case .link(let state):
+            link = state
+            freshRepos = []
         case .repos(let list): repos = list
         case .chatAgents(let list): chatAgents = list
         case .allLanes(let list):
@@ -264,13 +307,23 @@ final class CockpitStore {
         case .lanes(let path, let list):
             lanes = lanes.filter { $0.repoPath != path } + list
             lanes.sort { ($0.repo, $0.name == "lead" ? 0 : 1) < ($1.repo, $1.name == "lead" ? 0 : 1) }
+            freshRepos.insert(path)
+            for target in conversations.keys where target.repoPath == path { settleCarriedPrompts(target) }
             settleSelection()
         case .conversation(let target, let event):
             conversations[target, default: ConversationState()].apply(event)
+            if event["kind"]?.string == "replay_end" { settleCarriedPrompts(target) }
             if event["kind"]?.string == "turn_completed", target == self.target { Task { await refreshBoard() } }
         case .notChat(let target):
             if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
         }
+    }
+
+    /// 切れている間にほかで答えられた要求を閉じる。古い状態で決めないよう、今の接続で届いた lane だけを見る。
+    private func settleCarriedPrompts(_ target: ConversationTarget) {
+        guard freshRepos.contains(target.repoPath),
+              let session = lanes.first(where: { $0.key == target.laneKey })?.sessions.first(where: { $0.key == target.session }) else { return }
+        conversations[target]?.settleCarriedPrompts(stillRequesting: session.phase == "requesting")
     }
 
     // MARK: - Lane と session
@@ -289,9 +342,10 @@ final class CockpitStore {
 
     func createChat(in lane: LaneInfo, agent: String?) {
         run { store, session in
-            let mine = store.epoch
+            let mine = store.epoch, laneBefore = store.selectedLaneKey, targetBefore = store.target
             let key = try await session.createChat(repoPath: lane.repoPath, laneKey: lane.key, agent: agent)
-            guard store.epoch == mine else { return }
+            // 待つ間にほかの会話へ移っていたら、引き戻さない。
+            guard store.epoch == mine, store.selectedLaneKey == laneBefore, store.target == targetBefore else { return }
             let target = ConversationTarget(repoPath: lane.repoPath, laneKey: lane.key, session: key)
             store.justCreated = target
             store.selectedLaneKey = lane.key
@@ -321,7 +375,11 @@ final class CockpitStore {
             lastSession[next.laneKey] = next.session
             if conversations[next] == nil { conversations[next] = ConversationState() }
         }
-        // 切り替えを続けて行っても、最後に選んだものが最後に届くよう直列に並べる。
+        sendOpen(next)
+    }
+
+    /// 切り替えを続けて行っても、最後に選んだものが最後に届くよう直列に並べる。
+    private func sendOpen(_ next: ConversationTarget?) {
         guard let session else { return }
         let previous = openQueue
         openQueue = Task {
@@ -360,15 +418,15 @@ final class CockpitStore {
         guard canSend, let target, let session else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines), id = UUID().uuidString.lowercased(), mine = epoch
         guard conversations[target]?.beginSubmission(id: id, text: text) == true else { return }
-        drafts[target] = nil
+        unsent[worldID]?.messages[target] = nil
         Task {
             var failure: String?
             do { try await session.submit(target, prompt: text, clientID: id) } catch { failure = error.localizedDescription }
             guard epoch == mine else { return }
             conversations[target]?.finishSubmission(id: id, error: failure)
             guard let failure, let failed = conversations[target]?.takeFailedSubmission() else { return }
-            // 書いた言葉は失わせない。続きを書き始めていたら、その前に戻す。
-            drafts[target] = [failed.text, drafts[target] ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
+            // 続きを書き始めていたら、その前に戻す。
+            returnToDraft(failed.text, target)
             if self.target == target { banner = failure }
         }
     }
@@ -386,15 +444,15 @@ final class CockpitStore {
         } == true
         Task {
             do {
-                try await session.respond(target, PromptReply(requestID: requestID, decision: decision))
+                let warning = try await session.respond(target, PromptReply(requestID: requestID, decision: decision), thenMode: approvesPlan ? "default" : nil)
                 guard epoch == mine else { return }
                 conversations[target]?.finishResponse(requestID)
+                unsent[worldID]?.answers[target]?[requestID] = nil
+                if let warning { banner = "承認は届きましたが、計画モードから戻せませんでした（\(warning)）" }
             } catch {
                 guard epoch == mine else { return }
                 conversations[target]?.failResponse(requestID, error: error.localizedDescription)
-                return
             }
-            if approvesPlan { run { _, session in try await session.setPermissionMode(target, mode: "default") } }
         }
     }
 

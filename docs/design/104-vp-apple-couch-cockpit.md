@@ -33,6 +33,8 @@ Rust は使わない。transport は `UnisonClient`、見た目は `CreoUI`。�
    - 不一致なら止まる。自動では繋ぎ直さない。
    - 本接続は読んだ DER に固定する。probe の後に相手が入れ替わっても通らない。
 3. `AuthResult.ok` を待ってから業務 channel を開く（未認証でも open 自体は成功に見えるため）。
+4. token の期限が過ぎると、daemon は新しい channel の最初の要求を `unauthenticated` で断る。
+   token を更新して同じ接続で認証し直し、断られた要求を 1 回だけ送り直す（処理の前に断られるので、二重にはならない）。
 
 例外は Simulator の loopback だけ。daemon が loopback に認証を求めないので、credential を送らず証明書も見ない。
 この経路は実機向けの build に入らない。
@@ -47,12 +49,18 @@ pair URL は誰でも作れるので、内容を見せて本人が確かめて�
 - 1 接続の購読と生存確認は 1 つの TaskGroup に束ね、どれかが終わったら全部畳んで繋ぎ直す。
   履歴は `replay_start` で作り直されるので、繋ぎ直しても二重にならない。
 - 送信が失敗したら、書いた文を入力欄へ戻す。自動では再送しない（二重実行を避ける）。
+- 書きかけの文と回答は store に World ごとに置く。繋ぎ直し・lane の切り替え・履歴の再生では消えない（アプリの終了では消える）。
+- daemon は再生に未回答の要求を含めないので、カードは再生をまたいで持ち越す。lane の状態がもう返事を待っていなければ閉じる。
 - lane を離れる時は `unsubscribe` を送る。送らないと daemon は engine を休ませない。
 
 ## Board
 
-HTML は `WKWebView` で描く。vp-app と同じ CSP に加え、全通信の遮断（content rule list）、画面遷移の禁止、保存なしを重ねる。
-遮断の準備に失敗したら開かない。script は描画のために動くが、外へは出られない（`BlueprintSandboxTests`）。
+HTML は `WKWebView` で描く。**script は動かさない**。加えて CSP、外の読み込みの遮断（content rule list）、画面遷移の禁止、
+保存なしを重ね、遮断の準備に失敗したら開かない。外へのリンクも押せない（`BlueprintSandboxTests`）。
+
+vp-app は CSP の下で script を許すが、iOS では許さない。script があると、CSP でも content rule list でも止まらない
+WebRTC の通信と、人が押したように見せる `a.click()` で外へ出られることを、レビュー中に実測したため。
+script で描く Blueprint は、script が動く前の姿で見える。
 
 ## Demo World
 
@@ -63,7 +71,7 @@ HTML は `WKWebView` で描く。vp-app と同じ CSP に加え、全通信の�
 | Guideline | 対応 |
 |---|---|
 | 2.1 | サインイン無しで全画面に触れる Demo World |
-| 2.5.2 | 端末内で code を取得・実行して機能を変えない。Board の script は WebKit の中の描画だけ |
+| 2.5.2 | 端末内で code を取得・実行して機能を変えない。Board の script も動かさない |
 | 4.2.7 | 画面転送ではない。専用の画面で、本人の Mac に直接つなぐ |
 | 3.1.1 | 購入への導線を持たない |
 

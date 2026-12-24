@@ -2,8 +2,8 @@ import Foundation
 
 /// Board の HTML を、外と通信できない 1 枚の文書にする。
 enum Blueprint {
-    /// vp-app の `CONTENT_SECURITY_POLICY`（ui/board_pane.rs）と同じ。
-    static let policy = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    /// vp-app の `CONTENT_SECURITY_POLICY`（ui/board_pane.rs）から、script の許可を除いたもの。
+    static let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
 
     /// 方針を元の HTML より前に置く。後ろにある doctype や head は parser が読み飛ばし、方針は外せない。
     static func document(html: String, variables: String) -> String {

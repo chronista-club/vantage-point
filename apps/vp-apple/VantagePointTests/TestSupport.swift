@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import VantagePoint
 
 func json(_ text: String) -> JSONValue {
@@ -17,4 +18,11 @@ extension ConversationState {
         for item in items { if case .prompt(let p) = item.kind, p.requestID == id { return p } }
         return nil
     }
+}
+
+final class MemorySecretStore: SecretStore {
+    private let values = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
+    func load(_ key: String) throws -> Data? { values.withLock { $0[key] } }
+    func save(_ data: Data, for key: String) throws { values.withLock { $0[key] = data } }
+    func remove(_ key: String) throws { values.withLock { $0[key] = nil } }
 }

@@ -42,18 +42,3 @@ struct KeychainStore: SecretStore {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure(status: status) }
     }
 }
-
-/// テスト用。
-final class MemorySecretStore: SecretStore {
-    private let values = NSLockedDictionary()
-    func load(_ key: String) throws -> Data? { values.read { $0[key] } }
-    func save(_ data: Data, for key: String) throws { values.write { $0[key] = data } }
-    func remove(_ key: String) throws { values.write { $0[key] = nil } }
-}
-
-final class NSLockedDictionary: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: [String: Data] = [:]
-    func read<T>(_ body: ([String: Data]) -> T) -> T { lock.withLock { body(storage) } }
-    func write(_ body: (inout [String: Data]) -> Void) { lock.withLock { body(&storage) } }
-}

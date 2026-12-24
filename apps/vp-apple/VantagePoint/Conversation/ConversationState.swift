@@ -17,6 +17,8 @@ struct ConversationState: Sendable, Equatable {
     /// 表示が変わるたびに進む。
     private(set) var revision = 0
     private var nextID = 0
+    /// 再生のあいだ預かる未回答のカード。daemon は再生に未回答の要求を含めない。
+    private var carried: [PromptCard] = []
     /// これ以前の item には追記しない（turn をまたいで思考がつながるのを防ぐ）。
     private var closedBefore = 0
 
@@ -29,26 +31,20 @@ struct ConversationState: Sendable, Equatable {
         revision += 1
         switch event["kind"]?.string {
         case "replay_start":
-            items = []
-            plan = []
+            beginHistory()
             isStreaming = false
-            isReplaying = true
-            closeTurn()
         case "replay_end":
             isReplaying = false
             isStreaming = event["in_flight"]?.bool ?? false
             if !isStreaming { closeTurn() }
-            restoreUnsentBubble()
+            restoreLocalItems()
         case "codex_history":
-            items = []
-            plan = []
-            isReplaying = true
-            closeTurn()
+            beginHistory()
             for inner in event["events"]?.array ?? [] { apply(inner) }
             isReplaying = false
             isStreaming = event["in_flight"]?.bool ?? false
             if !isStreaming { closeTurn() }
-            restoreUnsentBubble()
+            restoreLocalItems()
         case "user_message":
             guard let text = event["text"]?.string else { return }
             if !isReplaying, case .user(let last)? = items.last?.kind, last.clientID != nil, last.text == text { return }
@@ -211,7 +207,39 @@ struct ConversationState: Sendable, Equatable {
         }
     }
 
+    /// 持ち越したカードのうち、もう回答を待っていないもの（ほかの端末で答えたなど）を閉じる。
+    mutating func settleCarriedPrompts(stillRequesting: Bool) {
+        guard !stillRequesting else { return }
+        for i in items.indices {
+            if case .prompt(var card) = items[i].kind, card.isCarried, card.phase == .open {
+                card.phase = .expired
+                items[i].kind = .prompt(card)
+            }
+        }
+    }
+
     // MARK: - 内部
+
+    private mutating func beginHistory() {
+        for item in items {
+            if case .prompt(let card) = item.kind, card.phase == .open || card.phase == .sending { carried.append(card) }
+        }
+        items = []
+        plan = []
+        isReplaying = true
+        closeTurn()
+    }
+
+    /// 履歴は画面を作り直すので、履歴に無い手元のものを末尾へ戻す。
+    private mutating func restoreLocalItems() {
+        restoreUnsentBubble()
+        let cards = carried
+        carried = []
+        for var card in cards where !items.contains(where: { if case .prompt(let p) = $0.kind { p.requestID == card.requestID } else { false } }) {
+            card.isCarried = true
+            append(.prompt(card))
+        }
+    }
 
     private mutating func applyCodexMessage(_ event: JSONValue) {
         guard let id = event["item_id"]?.string, let text = event["text"]?.string else { return }
@@ -240,7 +268,6 @@ struct ConversationState: Sendable, Equatable {
         }
     }
 
-    /// 履歴の再生は画面を作り直すので、まだ履歴に無い送信中の発話を末尾へ戻す。
     private mutating func restoreUnsentBubble() {
         guard let submission, submission.error == nil else { return }
         if let last = items.last(where: { if case .user = $0.kind { true } else { false } }),
@@ -266,10 +293,12 @@ struct ConversationState: Sendable, Equatable {
             items[i].kind = .prompt(card)
             return changed
         }
+        if let i = carried.firstIndex(where: { $0.requestID == requestID }) { return change(&carried[i]) }
         return false
     }
 
     private mutating func expirePrompts(_ requestID: String?) {
+        carried.removeAll { requestID == nil || $0.requestID == requestID }
         for i in items.indices {
             guard case .prompt(var card) = items[i].kind, card.phase == .open || card.phase == .sending,
                   requestID == nil || card.requestID == requestID else { continue }

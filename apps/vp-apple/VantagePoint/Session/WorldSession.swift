@@ -33,12 +33,23 @@ protocol WorldSession: Sendable {
     func resume() async
     func open(_ target: ConversationTarget?) async
     func submit(_ target: ConversationTarget, prompt: String, clientID: String) async throws
-    func respond(_ target: ConversationTarget, _ reply: PromptReply) async throws
-    func setPermissionMode(_ target: ConversationTarget, mode: String) async throws
+    /// `thenMode` は回答が届いた後に切り替える permission mode。戻り値は、その切り替えだけが失敗した理由。
+    func respond(_ target: ConversationTarget, _ reply: PromptReply, thenMode: String?) async throws -> String?
     func interrupt(_ target: ConversationTarget) async throws
     func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int
     func startRepo(name: String) async throws
     func board(repoPath: String, laneName: String) async throws -> [BoardItem]
+}
+
+/// daemon は token の期限が過ぎた接続に、新しい channel を開かせない。
+/// 断られるのは要求が処理される前なので、認証し直して同じ要求を 1 回だけ送ってよい。
+func retryingAfterAuthentication<T: Sendable>(
+    _ request: @Sendable () async throws -> T, authenticate: @Sendable () async throws -> Void
+) async throws -> T {
+    do { return try await request() } catch SessionError.refused("unauthenticated") {
+        try await authenticate()
+        return try await request()
+    }
 }
 
 enum SessionError: Error, LocalizedError, Equatable {

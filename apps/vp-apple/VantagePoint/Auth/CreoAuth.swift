@@ -62,7 +62,8 @@ actor CreoAuth {
         guard status == 200 else { throw Failure.rejected("HTTP \(status)") }
         let fresh = try Self.parse(data, previous: nil)
         guard generation == mine else { throw CancellationError() }
-        try persist(fresh)
+        tokens = fresh
+        try save(fresh)
     }
 
     func signOut() throws {
@@ -87,7 +88,9 @@ actor CreoAuth {
             guard generation == mine else { throw CancellationError() }
             if status == 200 {
                 let fresh = try Self.parse(data, previous: current)
-                try persist(fresh)
+                // 保存できなくても（端末のロック中など）、手にした新しい token は使い続ける。
+                tokens = fresh
+                try? save(fresh)
                 return fresh
             }
             // 失効と断定できる応答の時だけ捨てる（vp auth と同じ）。
@@ -102,9 +105,8 @@ actor CreoAuth {
         return try await task.value
     }
 
-    private func persist(_ fresh: TokenSet) throws {
+    private func save(_ fresh: TokenSet) throws {
         try secrets.save(JSONEncoder().encode(fresh), for: Self.secretKey)
-        tokens = fresh
     }
 
     private func send(_ form: [String: String]) async throws -> (Data, Int) {

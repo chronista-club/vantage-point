@@ -1,0 +1,154 @@
+import Foundation
+import Testing
+@testable import VantagePoint
+
+/// 応答の時期をテストから決められる World。
+private actor ScriptedSession: WorldSession {
+    nonisolated let updates: AsyncStream<WorldUpdate>
+    nonisolated let sink: AsyncStream<WorldUpdate>.Continuation
+    private var gate: CheckedContinuation<Void, any Error>?
+    private(set) var opened: [ConversationTarget?] = []
+
+    init() { (updates, sink) = AsyncStream.makeStream() }
+    func start() {
+        sink.yield(.link(.online))
+        sink.yield(.repos([RepoInfo(name: "r", path: "/r", status: "running")]))
+        sink.yield(.allLanes(["a", "b"].map(Self.lane)))
+    }
+    static func lane(_ name: String) -> LaneInfo { lane(name, phase: "requesting") }
+    static func lane(_ name: String, phase: String) -> LaneInfo {
+        LaneInfo(json: json(#"{"address":{"key":"r/lane/\#(name)","name":"\#(name)","repo":"r"},"sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true,"progress":{"phase":"\#(phase)"}}]}}"#), repoPath: "/r")!
+    }
+    func stop() { release(SessionError.notConnected) }
+    func resume() {}
+    func open(_ target: ConversationTarget?) { opened.append(target) }
+    private func wait() async throws { try await withCheckedThrowingContinuation { gate = $0 } }
+    var isWaiting: Bool { gate != nil }
+    func release(_ error: (any Error)? = nil) {
+        if let error { gate?.resume(throwing: error) } else { gate?.resume() }
+        gate = nil
+    }
+    func submit(_ target: ConversationTarget, prompt: String, clientID: String) async throws { try await wait() }
+    func respond(_ target: ConversationTarget, _ reply: PromptReply, thenMode: String?) async throws -> String? { try await wait(); return nil }
+    func interrupt(_ target: ConversationTarget) {}
+    func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int { try await wait(); return 9 }
+    func startRepo(name: String) {}
+    func board(repoPath: String, laneName: String) -> [BoardItem] { [] }
+}
+
+@MainActor
+@Suite struct CockpitStoreTests {
+    private let world = World(id: "w", name: "w", endpoints: [], credential: .creoID)
+
+    private func until(_ condition: () async -> Bool) async throws {
+        for _ in 0..<300 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("3 秒以内に起きない")
+    }
+
+    private func opened() async throws -> (CockpitStore, ScriptedSession) {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!), session = ScriptedSession()
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        return (store, session)
+    }
+
+    @Test func reconnectingKeepsWordsConversationAndSelection() async throws {
+        let (store, first) = try await opened()
+        store.select(lane: ScriptedSession.lane("b"))
+        store.draft = "書きかけ"
+        store.setAnswerDraft(AnswerDraft(other: "途中", usesOther: true), "q", "k")
+        let target = store.target, second = ScriptedSession()
+        first.sink.yield(.link(.stopped("失効")))
+        store.begin(world, second)
+        #expect(store.draft == "書きかけ" && store.target == target && store.answerDraft("q", "k").other == "途中")
+        try await until { await second.opened.last == target }
+    }
+
+    @Test func messageInFlightReturnsWhenReconnectingOrLeaving() async throws {
+        let (store, first) = try await opened()
+        store.draft = "届いたか不明"
+        store.send()
+        try await until { await first.isWaiting }
+        store.begin(world, ScriptedSession())
+        try await until { store.draft == "届いたか不明" }
+        #expect(store.conversation?.submission == nil)
+
+        let (other, session) = try await opened()
+        other.draft = "離れる"
+        other.send()
+        try await until { await session.isWaiting }
+        other.disconnect()
+        other.begin(world, ScriptedSession())
+        try await until { other.target != nil }
+        #expect(other.draft == "離れる")
+    }
+
+    @Test func draftsDoNotLeakIntoAnotherWorld() async throws {
+        let (store, _) = try await opened()
+        store.draft = "w の言葉"
+        store.begin(World(id: "x", name: "x", endpoints: [], credential: .creoID), ScriptedSession())
+        try await until { store.target != nil }
+        #expect(store.draft.isEmpty)
+    }
+
+    @Test func creatingAChatDoesNotPullTheUserBack() async throws {
+        let (store, session) = try await opened()
+        store.createChat(in: ScriptedSession.lane("a"), agent: nil)
+        try await until { await session.isWaiting }
+        store.select(lane: ScriptedSession.lane("b"))
+        await session.release()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.selectedLaneKey == "r/lane/b" && store.target?.session == 1)
+    }
+
+    @Test func createdChatOpensAndSurvivesAnOlderSnapshot() async throws {
+        let (store, session) = try await opened()
+        store.createChat(in: ScriptedSession.lane("a"), agent: nil)
+        try await until { await session.isWaiting }
+        await session.release()
+        try await until { store.target?.session == 9 }
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a")]))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.target?.session == 9)
+    }
+
+    @Test func cardAnsweredElsewhereWhileOfflineIsClosed() async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        func send(_ text: String) { session.sink.yield(.conversation(target, json(text))) }
+        send(#"{"kind":"question","request_id":"q","questions":[]}"#)
+        send(#"{"kind":"replay_start"}"#)
+        send(#"{"kind":"replay_end","in_flight":false}"#)
+        try await until { store.openPrompts.count == 1 }
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "working"), ScriptedSession.lane("b")]))
+        try await until { store.openPrompts.isEmpty }
+    }
+}
+
+@Suite struct ReauthenticationTests {
+    private actor Log { var calls: [String] = []; func add(_ s: String) -> Int { calls.append(s); return calls.count } }
+
+    @Test func retriesOnceAfterAuthenticating() async throws {
+        let log = Log()
+        let out = try await retryingAfterAuthentication {
+            if await log.add("request") == 1 { throw SessionError.refused("unauthenticated") }
+            return "ok"
+        } authenticate: { _ = await log.add("auth") }
+        #expect(out == "ok")
+        #expect(await log.calls == ["request", "auth", "request"])
+    }
+
+    @Test(arguments: [SessionError.unconfirmed("x"), .refused("Lane not found")]) func neverResendsOtherFailures(error: SessionError) async {
+        let log = Log()
+        await #expect(throws: error) {
+            try await retryingAfterAuthentication { () async throws -> Int in
+                _ = await log.add("request")
+                throw error
+            } authenticate: { _ = await log.add("auth") }
+        }
+        #expect(await log.calls == ["request"])
+    }
+}

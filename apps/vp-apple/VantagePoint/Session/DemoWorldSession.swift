@@ -51,13 +51,12 @@ actor DemoWorldSession: WorldSession {
         play(target, DemoScript.reply(to: prompt), then: DemoScript.question(id: id))
     }
 
-    func respond(_ target: ConversationTarget, _ reply: PromptReply) throws {
+    func respond(_ target: ConversationTarget, _ reply: PromptReply, thenMode: String?) throws -> String? {
         cards[cardKey(target)] = nil
         clearNeedsYou(target.laneKey)
         play(target, DemoScript.followUp(reply.decision), then: nil)
+        return nil
     }
-
-    func setPermissionMode(_ target: ConversationTarget, mode: String) {}
 
     func interrupt(_ target: ConversationTarget) {
         turns.removeValue(forKey: target)?.cancel()

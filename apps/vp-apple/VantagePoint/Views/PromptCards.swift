@@ -63,7 +63,6 @@ struct PromptCardView: View {
     let card: PromptCard
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
-    @State private var drafts: [String: AnswerDraft] = [:]
 
     private var title: String {
         guard let permission = card.permission else { return "質問" }
@@ -104,9 +103,9 @@ struct PromptCardView: View {
 
     @ViewBuilder private var questionBody: some View {
         ForEach(card.questions) { question in
-            QuestionFields(question: question, draft: Binding(get: { drafts[question.answerKey] ?? AnswerDraft() }, set: { drafts[question.answerKey] = $0 }))
+            QuestionFields(question: question, draft: store.binding(card.requestID, question.answerKey))
         }
-        let answers = Dictionary(card.questions.map { ($0.answerKey, (drafts[$0.answerKey] ?? AnswerDraft()).resolved(multiSelect: $0.multiSelect)) }, uniquingKeysWith: { $1 })
+        let answers = Dictionary(card.questions.map { ($0.answerKey, store.answerDraft(card.requestID, $0.answerKey).resolved(multiSelect: $0.multiSelect)) }, uniquingKeysWith: { $1 })
         HStack {
             WideButton(title: "答えない", isPrimary: false) { store.respond(card.requestID, .cancelQuestion, summary: "回答せずに進めました") }
             WideButton(title: "回答する") {
@@ -153,24 +152,24 @@ struct CodexCard: View {
     let request: CodexInteraction
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
-    @State private var drafts: [String: AnswerDraft] = [:]
-    @State private var allowed: Set<String> = []
-    @State private var wholeSession = false
+
+    private func isAllowed(_ q: Question) -> Bool { store.answerDraft(request.requestID, q.id).selected == ["allow"] }
+    private var wholeSession: Bool { store.answerDraft(request.requestID, "scope").selected == ["session"] }
 
     private var permissions: [Question] { request.questions.filter { $0.id != "scope" } }
 
     private var answers: [String: String] {
         if request.isPermissions {
-            var out = Dictionary(permissions.map { ($0.id, allowed.contains($0.id) ? "allow" : "deny") }, uniquingKeysWith: { $1 })
+            var out = Dictionary(permissions.map { ($0.id, isAllowed($0) ? "allow" : "deny") }, uniquingKeysWith: { $1 })
             out["scope"] = wholeSession ? "session" : "turn"
             return out
         }
-        return Dictionary(request.questions.map { ($0.id, (drafts[$0.id] ?? AnswerDraft()).resolved(multiSelect: false)) }, uniquingKeysWith: { $1 })
+        return Dictionary(request.questions.map { ($0.id, store.answerDraft(request.requestID, $0.id).resolved(multiSelect: false)) }, uniquingKeysWith: { $1 })
     }
 
     private var isReady: Bool {
         guard request.canAccept, !request.needsForm else { return false }
-        return request.isPermissions ? !allowed.isEmpty : !answers.values.contains("")
+        return request.isPermissions ? permissions.contains(where: isAllowed) : !answers.values.contains("")
     }
 
     var body: some View {
@@ -178,12 +177,17 @@ struct CodexCard: View {
             if !request.details.isEmpty { CodeText(text: request.details) }
             if request.isPermissions {
                 ForEach(permissions) { q in
-                    ChoiceRow(label: q.question, isOn: allowed.contains(q.id), isMulti: true) { allowed.formSymmetricDifference([q.id]) }
+                    ChoiceRow(label: q.question, isOn: isAllowed(q), isMulti: true) {
+                        store.setAnswerDraft(AnswerDraft(selected: isAllowed(q) ? [] : ["allow"]), request.requestID, q.id)
+                    }
                 }
-                if request.questions.contains(where: { $0.id == "scope" }) { Toggle("このセッションの間ずっと許可", isOn: $wholeSession) }
+                if request.questions.contains(where: { $0.id == "scope" }) {
+                    Toggle("このセッションの間ずっと許可", isOn: Binding(
+                        get: { wholeSession }, set: { store.setAnswerDraft(AnswerDraft(selected: $0 ? ["session"] : []), request.requestID, "scope") }))
+                }
             } else {
                 ForEach(request.questions) { q in
-                    QuestionFields(question: q, draft: Binding(get: { drafts[q.id] ?? AnswerDraft() }, set: { drafts[q.id] = $0 }))
+                    QuestionFields(question: q, draft: store.binding(request.requestID, q.id))
                 }
             }
             if request.needsForm { Text("入力フォームへの回答は、Mac で行ってください。").creoText(.bodyHelper) }
@@ -221,5 +225,12 @@ struct PlanCard: View {
         }
         .padding(14)
         .background(theme.surfaceSurface, in: .rect(cornerRadius: CreoUITokens.radiusL))
+    }
+}
+
+private extension CockpitStore {
+    /// 書きかけの回答は store に置く。カードの View は、lane の切り替えや履歴の再生で作り直される。
+    func binding(_ requestID: String, _ question: String) -> Binding<AnswerDraft> {
+        Binding(get: { self.answerDraft(requestID, question) }, set: { self.setAnswerDraft($0, requestID, question) })
     }
 }

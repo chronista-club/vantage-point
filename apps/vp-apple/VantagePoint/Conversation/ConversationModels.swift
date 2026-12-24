@@ -56,6 +56,8 @@ struct PromptCard: Sendable, Equatable {
     var phase: Phase = .open
     var summary: String?
     var error: String?
+    /// 履歴の再生をまたいで持ち越した。まだ回答を待っているかは、lane の状態で確かめる。
+    var isCarried = false
 }
 
 /// codex の未回答要求。毎回 snapshot で届き、一覧から消えたら解決済み。

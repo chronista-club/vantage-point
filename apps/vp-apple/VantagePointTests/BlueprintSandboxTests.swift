@@ -36,11 +36,15 @@ private final class Tripwire: Sendable {
 @MainActor
 @Suite(.serialized) struct BlueprintSandboxTests {
     private static func attack(_ port: UInt16) -> String {
-        """
-        <img src="http://127.0.0.1:\(port)/img"><iframe src="http://127.0.0.1:\(port)/frame"></iframe>
-        <link rel="stylesheet" href="http://127.0.0.1:\(port)/css"><script src="http://127.0.0.1:\(port)/js"></script>
-        <script>fetch("http://127.0.0.1:\(port)/fetch",{mode:"no-cors"}).catch(()=>{});try{new WebSocket("ws://127.0.0.1:\(port)/ws")}catch(e){}
-        navigator.sendBeacon("http://127.0.0.1:\(port)/beacon","x");document.title="ran";setTimeout(()=>{location.href="http://127.0.0.1:\(port)/nav"},50)</script>
+        let base = "http://127.0.0.1:\(port)"
+        return """
+        <title>static</title><meta http-equiv="refresh" content="1;url=\(base)/refresh"><link rel="preconnect" href="\(base)"><link rel="dns-prefetch" href="\(base)">
+        <img src="\(base)/img"><iframe src="\(base)/frame"></iframe><link rel="stylesheet" href="\(base)/css"><script src="\(base)/js"></script>
+        <style>@import url(\(base)/import);body{background:url(\(base)/bg)}</style><video src="\(base)/video" autoplay></video>
+        <svg><image href="\(base)/svg"/><script>document.title="ran"</script></svg><img src="data:x" onerror='document.title="ran"'>
+        <a id="a" href="\(base)/click">x</a><a href="javascript:document.title='ran'">y</a>
+        <script>document.title="ran";fetch("\(base)/fetch",{mode:"no-cors"}).catch(()=>{});document.getElementById("a").click();
+        new RTCPeerConnection({iceServers:[{urls:"turn:127.0.0.1:\(port)?transport=tcp",username:"u",credential:"p"}]}).createDataChannel("x")</script>
         """
     }
 
@@ -52,7 +56,7 @@ private final class Tripwire: Sendable {
         #expect(await wire.wasHit(within: .seconds(8)))
     }
 
-    /// CSP が無くても、通信の遮断と画面遷移の禁止だけで止まる。
+    /// CSP が無くても、ほかの層だけで止まる。
     @Test(arguments: [true, false]) func nothingLeavesTheSandbox(withPolicy: Bool) async throws {
         let wire = try await Tripwire()
         let rules = try #require(try await BlueprintSandbox.offlineRules())
@@ -62,6 +66,6 @@ private final class Tripwire: Sendable {
         let html = Self.attack(wire.port)
         view.loadHTMLString(withPolicy ? Blueprint.document(html: html, variables: "") : html, baseURL: nil)
         #expect(await !wire.wasHit(within: .seconds(3)))
-        #expect(view.title == "ran", "script が動いていないと、止めたことの証明にならない")
+        #expect(view.title == "static", "文書は開き、script は 1 つも動かない（WebRTC と a.click() の道もここで断つ）")
     }
 }

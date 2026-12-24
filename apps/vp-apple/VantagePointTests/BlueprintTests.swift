@@ -6,7 +6,7 @@ import Testing
         let html = Blueprint.document(html: "<!DOCTYPE html><html><head><title>x</title></head><body>B</body></html>", variables: "--color-text-primary:#fff;")
         let policy = try #require(html.range(of: "Content-Security-Policy")), authored = try #require(html.range(of: "<title>x"))
         #expect(policy.lowerBound < authored.lowerBound)
-        #expect(html.contains("default-src 'none'") && html.contains("connect-src 'none'") && html.contains("--color-text-primary:#fff;"))
+        #expect(html.contains("default-src 'none'") && html.contains("connect-src 'none'") && !html.contains("script-src") && html.contains("--color-text-primary:#fff;"))
     }
 
     @Test func markdownBlocks() {

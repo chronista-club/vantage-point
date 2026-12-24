@@ -159,4 +159,37 @@ private func state(_ events: [String]) -> ConversationState {
         let s = state([#"{"kind":"future_thing","x":1}"#, #"{"text":"no kind"}"#, #"[]"#, #"{"kind":"codex_queue","queue":null}"#])
         #expect(s.items.isEmpty && !s.isStreaming)
     }
+
+    private static let ask = #"{"kind":"question","request_id":"q1","questions":[{"question":"どれ?","header":"","options":[]}]}"#
+
+    @Test func unansweredCardSurvivesAReplayUntilTheLaneSaysOtherwise() {
+        var s = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"履歴"}"#, #"{"kind":"replay_end","in_flight":false}"#])
+        #expect(s.items.count == 2 && s.prompt("q1")?.phase == .open)
+        s.settleCarriedPrompts(stillRequesting: true)
+        #expect(s.prompt("q1")?.phase == .open)
+        s.settleCarriedPrompts(stillRequesting: false)
+        #expect(s.prompt("q1")?.phase == .expired)
+    }
+
+    @Test func freshCardIsNotClosedByAnOlderLaneState() {
+        var s = state([Self.ask])
+        s.settleCarriedPrompts(stillRequesting: false)
+        #expect(s.prompt("q1")?.phase == .open)
+    }
+
+    @Test func cardsEndedDuringAReplayDoNotComeBack() {
+        for end in [#"{"kind":"permission_cancelled","request_id":"q1"}"#, #"{"kind":"engine_exited","message":""}"#] {
+            let s = state([Self.ask, #"{"kind":"replay_start"}"#, end, #"{"kind":"replay_end","in_flight":false}"#])
+            #expect(s.prompt("q1") == nil)
+        }
+    }
+
+    @Test func answerDeliveredDuringAReplayStaysAnswered() {
+        var s = state([Self.ask])
+        let began = s.beginResponse("q1", summary: "赤")
+        s.apply(json(#"{"kind":"replay_start"}"#))
+        s.finishResponse("q1")
+        s.apply(json(#"{"kind":"replay_end","in_flight":false}"#))
+        #expect(began && s.prompt("q1")?.phase == .answered)
+    }
 }
