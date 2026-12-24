@@ -679,6 +679,8 @@ pub struct ChatUiState {
     pub thumb_zoom: HashMap<String, super::media_view::ThumbZoom>,
     /// 送信した添付画像の元画像（タイルを拡大した時に使う。新しい順に件数・総容量上限付き）。
     pub original_images: super::media_view::OriginalImageStore,
+    /// agy の Artifact の `metadata.json` と、Board へ投影中の印。
+    pub(crate) agy_artifacts: super::agy_artifacts::ArtifactUiState,
 }
 
 impl Default for ChatUiState {
@@ -721,6 +723,7 @@ impl Default for ChatUiState {
             media_thumb_cache: super::media_view::MediaThumbCache::default(),
             thumb_zoom: HashMap::new(),
             original_images: super::media_view::OriginalImageStore::default(),
+            agy_artifacts: super::agy_artifacts::ArtifactUiState::default(),
         }
     }
 }
@@ -1120,7 +1123,7 @@ pub(crate) fn render_chat_view(
     let notices_el = render_notices(shell, lane, session_key, &chat, cx);
 
     // 3. PlanWidget
-    let plan_el = render_plan_widget(shell, lane, session_key, &chat, cx);
+    let plan_el = super::plan_checklist::render_plan_widget(shell, lane, session_key, &chat, cx);
 
     // 4. Conversation Timeline (`CreoScrollList`)
     let timeline_elements = render_timeline_items(shell, lane, session_key, &chat, cx);
@@ -1489,7 +1492,7 @@ pub(crate) const fn tool_badge_pill(
 }
 
 /// いまの時刻と reduced motion で 1 つのピルを観測し、描く `u` を返す（Settle の状態を進める）。
-fn observe_pill(
+pub(super) fn observe_pill(
     shell: &mut VpShell,
     lane: &str,
     session_key: u32,
@@ -1790,23 +1793,23 @@ fn render_status_header(
 /// overflow 指定は x だけ（layout 上 y は Visible のまま。描画マスクは要素の範囲で掛かる）。
 /// `overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
 /// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
-fn bounded_block(d: gpui::Div) -> gpui::Div {
+pub(super) fn bounded_block(d: gpui::Div) -> gpui::Div {
     d.w_full().min_w_0().overflow_x_hidden()
 }
 
 /// 横並びの行。子が縮めるよう幅を拘束し、長文が折り返して高さが揃わない時は上揃えにする。
 /// `flex_col()` 済みの面（`flat_figure` / `flat_quiet_band` 等）に重ねても横並びになるよう `flex_row()` を明示する。
-fn wrap_row(d: gpui::Div) -> gpui::Div {
+pub(super) fn wrap_row(d: gpui::Div) -> gpui::Div {
     d.w_full().min_w_0().flex().flex_row().items_start()
 }
 
 /// 行の中の長文。残り幅を取り、中身より狭くなれる（＝折り返す）。
-fn wrap_text_slot(d: gpui::Div) -> gpui::Div {
+pub(super) fn wrap_text_slot(d: gpui::Div) -> gpui::Div {
     d.flex_1().min_w_0()
 }
 
 /// 行の中で縮ませない部品（ボタン・短いバッジ）。長文に押し出されない。
-fn fixed_slot(d: gpui::Div) -> gpui::Div {
+pub(super) fn fixed_slot(d: gpui::Div) -> gpui::Div {
     d.flex_shrink_0()
 }
 
@@ -2114,125 +2117,6 @@ fn render_notices(
     Some(stack.into_any_element())
 }
 
-fn render_plan_widget(
-    shell: &mut VpShell,
-    lane: &str,
-    session_key: u32,
-    chat: &ChatState,
-    cx: &mut Context<VpShell>,
-) -> Option<AnyElement> {
-    if chat.plan.is_empty() {
-        return None;
-    }
-    let theme = shell.creo_theme(cx);
-    let done = chat
-        .plan
-        .iter()
-        .filter(|e| e.status == "completed" || e.status == "done")
-        .count();
-    let total = chat.plan.len();
-    let plan_u = observe_pill(shell, lane, session_key, PillId::Plan, done < total, cx);
-    let plan_key = (lane.to_string(), session_key);
-    let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
-
-    let mut card = bounded_block(div())
-        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
-        .py(logical_px(tokens::SPACING_XS))
-        .bg(to_rgba(theme.surface_bg_subtle))
-        .border_b_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_col()
-        .gap(logical_px(4.0))
-        .child(
-            div()
-                .id("chat-plan-header")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    if !shell.chat_ui.plan_collapsed.remove(&plan_key) {
-                        shell.chat_ui.plan_collapsed.insert(plan_key.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(
-                            CreoIcon::new(if expanded {
-                                CreoIconName::ChevronDown
-                            } else {
-                                CreoIconName::ChevronRight
-                            })
-                            .size(CreoIconSize::Xs)
-                            .rgb(theme.text_secondary),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(to_rgba(theme.text_primary))
-                                .child("Plan"),
-                        )
-                        .child(render_settle_pill(
-                            format!("{done}/{total}"),
-                            CreoIconName::List,
-                            PillTone::Neutral,
-                            plan_u,
-                            &theme,
-                        )),
-                ),
-        );
-
-    if expanded {
-        let mut list = bounded_block(div())
-            .pl(logical_px(tokens::SPACING_M))
-            .flex()
-            .flex_col()
-            .gap(logical_px(3.0));
-        for entry in &chat.plan {
-            let (glyph, color) = match entry.status.as_str() {
-                "completed" | "done" => ("✓", theme.semantic_success),
-                "in_progress" => ("●", theme.brand_primary),
-                "failed" => ("✗", theme.semantic_error),
-                _ => ("○", theme.text_tertiary),
-            };
-            let text = if entry.status == "in_progress" {
-                entry.active_form.as_deref().unwrap_or(&entry.content)
-            } else {
-                &entry.content
-            };
-            list = list.child(
-                wrap_row(div())
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        fixed_slot(div())
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(color))
-                            .child(glyph),
-                    )
-                    .child(
-                        wrap_text_slot(div())
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(if entry.status == "completed" {
-                                theme.text_secondary
-                            } else {
-                                theme.text_primary
-                            }))
-                            .child(SharedString::from(text.to_string())),
-                    ),
-            );
-        }
-        card = card.child(list);
-    }
-
-    Some(card.into_any_element())
-}
-
 fn render_timeline_items(
     shell: &mut VpShell,
     lane: &str,
@@ -2293,8 +2177,11 @@ fn render_timeline_items(
         editor_metrics,
     };
     let mut elements = Vec::with_capacity(segments.len() + 3);
+    let artifacts = super::agy_artifacts::artifact_writes(&chat.items);
+    let mut next_index = 0;
 
     for (seg_idx, segment) in segments.into_iter().enumerate() {
+        let segment_end = segment.last_index();
         match segment {
             ActivitySegment::Group { indices } => {
                 let tail_streaming =
@@ -2414,6 +2301,17 @@ fn render_timeline_items(
                 elements.push(render_single_item(shell, &item_ctx, &chat.items[idx], cx));
             }
         }
+        // 書き込みは Activity に畳まれるので、カードはその外（直後）に出す
+        let start = std::mem::replace(&mut next_index, segment_end + 1);
+        elements.extend(super::agy_artifacts::render_artifact_cards(
+            shell,
+            lane,
+            session_key,
+            artifacts
+                .iter()
+                .filter(|a| (start..=segment_end).contains(&a.index)),
+            cx,
+        ));
     }
 
     // Streaming indicator

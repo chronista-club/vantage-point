@@ -20,8 +20,11 @@
 //! - [`interaction_cards`]: Chat 対話カード 4 系統で共有する選択肢テキスト解析・縦選択肢行・アクションバー・詳細枠。
 //! - [`media`]: 本文のローカルファイル参照（`file://` / `![](path)`）の抽出・分類と、メディア棚・
 //!   ライトボックス・Board ピン・外部で開く、の計算と I/O。
+//! - [`agy_artifacts`]: agy の Artifact（計画書・Blueprint）のカードと Board への投影、承認・フィードバック。
+//! - [`plan_checklist`]: 常駐ステップ表示（agy の `update_steps` / Claude の `TodoWrite`）。
 //! - [`thumb_cache`]: 添付画像の縮小サムネイル生成（展開爆弾ガード付き）と `scratch/chat-thumbs` 軽量キャッシュ。
 
+pub mod agy_artifacts;
 pub mod at_mention;
 pub mod attachments;
 pub(crate) mod claude_control;
@@ -35,6 +38,7 @@ pub mod mcp_panel;
 pub mod media;
 pub mod media_view;
 pub mod model;
+pub mod plan_checklist;
 pub mod slash;
 pub mod thumb_cache;
 pub mod user_icon;
