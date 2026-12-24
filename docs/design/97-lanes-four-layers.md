@@ -85,12 +85,13 @@ Repo の中は Lead → sub-lane（名前順）。
 - 上の表の Lead は、Repo の行を兼ねる 1 行（sub-lane が無いか畳んでいる時）。sub-lane が見えている間は、
   Repo の見出し行と Lead の子行に分かれる（下の「sub-lane のツリー」）
 - 名前は Lead が Repo の表示名、sub-lane が session 名（無ければ sub-lane 名）
-- 選択中が sub-lane でも、Lead は控えめな子行としてすぐ上に残る。Devices 表示中はどの行も選択中にしない
+- 選択中が sub-lane でも、Lead は控えめな子行として子枝の先頭に残る。Devices 表示中はどの行も選択中にしない
 - 操作はピンの割当 / 解除・Wire・Local URLs・再起動。Lead はさらに `+ Sub` と `⏸`、sub-lane は `⋯`（削除の 2 段確認）
 - 選んでも 1 行目の位置と高さは変わらない
 - `#N` は、Lead のどれかがピンを持つ時だけ全 Repo の行に列を空けて dot と幹の X を揃える（`LiveTreeLayout`）。
   sub-lane の `#N` はその行の先頭に出す
-- **右クリック**: ピン済みの行の 1 行目で、ピンを外す（session 名の編集中は無効）。割当は選択中の行のピンボタンで
+- **右クリック**: ピン済みの行の 1 行目で、ピンを外す。その行で session 名を編集している間は、入力欄の右クリックで
+  外れないように無効（入力欄の無い見出し行では常に効く）。割当は選択中の行のピンボタンで
   行う（`⌘1–8` と Titlebar のピンはそのまま）
 
 ### 状態語（`quiet_signal`）
@@ -282,11 +283,11 @@ script の形は `function render(ctx) return { … } end` か `return function(
 |---|---|
 | `state` | `"idle"` / `"working"` / `"needs_you"` / `"paused"` |
 | `sub_count` | その Repo の sub-lane の数 |
-| `active` | 選択中 / フォーカス中か（Workspace ヘッダは常に `true`、Lanes は選択中の lane の行、⌘K は選択中の候補） |
+| `active` | 選択中 / フォーカス中か（Workspace ヘッダは常に `true`、Lanes は Lead が選択中か、⌘K は選択中の候補） |
 | `theme` | `"dark"` / `"light"` |
 | `rhythm` | `{ active, phase }`。`vp-rhythm` が動いている時（稼働中・応答待ちで reduced motion でない）だけ `active = true` と拍の位置 `0.0..1.0`。それ以外・`paused`・⌘K は `active = false, phase = 0.0` |
 
-状態の出どころ: Lanes の Lead 行と Workspace ヘッダはその行 / 表示中の lane（応答待ち → 稼働中 → 待機）、
+状態の出どころ: Lanes の Repo の行（Lead の 1 行 / 見出し行）と Workspace ヘッダは Lead / 表示中の lane（応答待ち → 稼働中 → 待機）、
 `Paused` の行は `paused`、⌘K は候補の状態（停止中の
 Repo は `paused`）。
 
@@ -385,7 +386,7 @@ timer / RAF、Titlebar ピル・`LaneSwitchHud` への表示。Titlebar のピ�
 
 | 面 | 位置 | 一辺 |
 |---|---|---|
-| 稼働リストの Lead 行 / `Paused` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
+| 稼働リストの Repo の行（Lead の 1 行 / 見出し行） / `Paused` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
 | `⌘K` Switcher | root = 図の前 13.5、停止中 = `▶ [icon] Repo 名` 13.5 / sub-lane = 地の前 11 | 固定（13.5 / 11） |
 | `Workspace` ヘッダ | 地クラスタ `Compass → icon → Repo 名` | 11.5 |
 
@@ -413,8 +414,8 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 - GUI の解決は `resolve_lane_custom_session_title`（`crates/vp-app/src/ui/workspace.rs`）。対象は UI で
   今見ている session（セッションチップの切替に連動）で、registry の `title` → Claude Console の明示
   `/rename`（transcript の `customTitle`）の順。ACP などの自動生成タイトルは拾わない
-- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる。sub-lane はセッション名が図、
-  地が Repo の表示名（Lanes では親の Lead 行が Repo を示すので、地は出さない）。Lanes の選択中の行、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
+- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる（Lanes で子枝に並ぶ Lead は、sub-lane と同じくセッション名が図）。sub-lane はセッション名が図、
+  地が Repo の表示名（Lanes では上の見出し行が Repo を示すので、地は出さない）。Lanes の選択中の行、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
 - 変更の入口は 3 つで、どれも daemon の `session_set_title` に流れる（session 省略時は focused）:
   Lanes の選択中の行 / Workspace ヘッダのタイトルのダブルクリック編集（Enter で確定・Escape で破棄、IME 変換中は無視）、
   chat の `/rename <名前>`（engine へは送らない。引数なし・`--clear` で解除）、`vp lane rename`
@@ -425,14 +426,16 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 ### root（Lead）lane の印 — 地側の `Compass`
 
 root（Lead）lane を示す印は `CreoIconName::Compass`（mako 裁定「地側かな」、Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`）。
-どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。Lanes で出すのは選択中の行の詳細だけ。
+どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。Lanes で出すのは、子枝の Lead の
+1 行目（選択によらず）と、選択中の Lead の詳細。
 描画は共通の `render_lead_compass`（`lanes_panel.rs`）。root の判定は `is_sub_lane` の否定（旧 root 名も root）で、
 live lane が無いピン先・切替先はアドレス末尾の lane 名で決める（`lane_target_is_root`）。
 
 | 面 | 置き場所 | サイズ |
 |---|---|---|
 | `⌘K` Switcher の root 候補 | 図の横の地ラベルの先頭（停止中の Repo には出さない） | 10.5px |
-| Lanes の選択中の Lead 行 | 詳細の地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では状態行の先頭 | 10.5px |
+| Lanes の子枝の Lead（sub-lane が見えている時） | 1 行目の dot と session 名の間 | 10.5px |
+| Lanes の選択中の Lead | 詳細の地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では状態行の先頭 | 10.5px |
 | Workspace ヘッダ | ①（地）Repo 名と同じ地クラスタの先頭 | 11px |
 | titlebar の中央ピル・切替 HUD | 地ラベル（Repo 表示名）の先頭。`TitlebarLanePillModel` / `LaneSwitchHudPayload` の `is_root_lane` で決める | 10.5px |
 

@@ -423,7 +423,7 @@ impl LanesSpatialState {
     }
 }
 
-/// 稼働リストの 1 Repo ぶん（= 並び替えの単位）。Lead 行と、その真下にぶら下がる sub-lane 行。
+/// 稼働リストの 1 Repo ぶん（= 並び替えの単位）。Lead と、同じ塊に並べる sub-lane。
 #[derive(Debug, Clone)]
 pub(crate) struct LiveRepoGroup {
     pub(crate) repo: RepoPaneState,
@@ -652,7 +652,7 @@ impl SubsView {
 }
 
 /// sub-lane の行を出すか、畳めるか（calculation）。既定は展開。sub-lane が選択中か `needs_you` の間と、
-/// シェブロンを置く Lead 行が無い間は、手で畳んでいても必ず開く。
+/// Lead が無い（シェブロンを置く行が無い）間は、手で畳んでいても必ず開く。
 #[must_use]
 pub(crate) fn subs_view(
     group: &LiveRepoGroup,
@@ -4627,7 +4627,7 @@ fn render_lane_row(
         row.hover(move |s| s.bg(hover_bg))
     };
 
-    // ── dot の真下から子（sub-lane / Subagent）へ下ろす幹 ──
+    // ── dot の真下から Subagent へ下ろす幹（sub-lane への幹は見出し行が下ろす） ──
     let show_subagents = is_active && !subagents.is_empty();
     if show_subagents {
         let (dot_x, dot_diameter) = if is_repo_row {

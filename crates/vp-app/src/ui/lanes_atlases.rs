@@ -1,7 +1,8 @@
 //! Lanes サイドバーの Atlas ジャンプ（design 97 §Atlas アイコンとポップオーバー）。
 //!
 //! 同じ Creo Atlas に属する兄弟 Repo へ、Repo 行のアイコンから飛ぶ（停止中なら起こして飛ぶ）。Atlas で
-//! 一覧を区切ることはしない — 一覧の並びは状況（`Need you` → `稼働中` → `Idle`）だけで決まる。
+//! 一覧を区切ることはしない — 一覧の並びは `#1–#8` のピンと、
+//! 未ピンの状況（`Need you` → `稼働中` → `Idle`）・熱量で決まる。
 //!
 //! 所属の正本は 2 階層: VP ローカル（`repos.kdl` の `atlas` 属性、[`crate::pane::RepoPaneState::atlas`]）→
 //! `<repo>/.vp.kdl` の `creo { atlas }`。ローカルが `""` なら `.vp.kdl` に Atlas があっても所属なし。
