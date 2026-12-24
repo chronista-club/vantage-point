@@ -26,6 +26,8 @@ pub trait ReplaySource: Send + Sync + 'static {
 pub struct ReplayPort {
     pub source: Arc<dyn ReplaySource>,
     pub requests: mpsc::UnboundedReceiver<()>,
+    /// 回答を受け付けた要求の id。共有 crate の host は回答を event にしないので、pump が event にする。
+    pub answered: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 #[derive(Clone)]

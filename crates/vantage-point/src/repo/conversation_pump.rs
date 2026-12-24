@@ -114,12 +114,21 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
         let mut tap = replay_log.map(ReplayTap::new);
         let mut replaying = false;
         let mut attaching: Option<AttachFuture> = None;
+        let mut answered = replay.as_mut().and_then(|port| port.answered.take());
+        // 控えを配り直す engine（ACP）の未回答カード。ほかの engine は host が持つ。
+        let mut cards = replay.is_some().then(OpenCards::default);
         loop {
             let received = tokio::select! {
                 // engine の出力を先に読む。控えに入らない event（`TurnCompleted` 等）は受け口の差し替えで落ち得るので、
                 // 下の後始末で turn の状態を合わせる。
                 biased;
                 received = rx.recv() => received,
+                request_id = next_answered(&mut answered) => {
+                    if let Some(cards) = cards.as_mut() {
+                        cards.answered.insert(request_id.clone());
+                    }
+                    Ok(ConversationEvent::PermissionCancelled { request_id })
+                }
                 request = next_replay_request(&mut replay), if attaching.is_none() => {
                     match (request, replay.as_mut()) {
                         (Some(()), Some(port)) => {
@@ -137,8 +146,13 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     }
                     let init = replay.as_ref().and_then(|port| port.source.session_init());
                     let in_flight = attached.as_ref().ok().map(|attached| attached.in_flight);
+                    if let (Ok(_), Some(cards)) = (&attached, cards.as_mut()) {
+                        // カードは控えに入らないので、受け口ごと捨てる前に読み残しから拾う。
+                        cards.drain(&mut rx);
+                    }
+                    let open = cards.as_ref().map(OpenCards::events).unwrap_or_default();
                     if let Some(next) =
-                        deliver_replay(&topic_router, &lane, session, init, attached).await
+                        deliver_replay(&topic_router, &lane, session, init, attached, open).await
                     {
                         rx = next;
                         replaying = false;
@@ -158,6 +172,9 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     let Some(event) = sanitize_conversation_event(raw_event) else {
                         continue;
                     };
+                    if cards.as_mut().is_some_and(|cards| !cards.observe(&event)) {
+                        continue;
+                    }
                     topic_router
                         .conversation_progress
                         .observe_engine(&lane, session, generation, &event);
@@ -249,6 +266,69 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     })
 }
 
+/// 控えに入らない未回答カード。
+///
+/// 受け口を差し替えると、控えを取った後の event は古い受け口と新しい受け口の両方から届く。
+/// 配った要求・答えた要求の id で、2 度目を見分ける。
+#[derive(Default)]
+struct OpenCards {
+    open: Vec<(String, ConversationEvent)>,
+    answered: std::collections::HashSet<String>,
+}
+
+impl OpenCards {
+    /// 配らなくてよい event（もう配った要求・答えた要求）なら false。
+    fn observe(&mut self, event: &ConversationEvent) -> bool {
+        match event {
+            ConversationEvent::Question { request_id, .. }
+            | ConversationEvent::PermissionRequest { request_id, .. } => {
+                if self.answered.contains(request_id)
+                    || self.open.iter().any(|(id, _)| id == request_id)
+                {
+                    return false;
+                }
+                self.open.push((request_id.clone(), event.clone()));
+            }
+            ConversationEvent::PermissionCancelled { request_id } => {
+                self.open.retain(|(id, _)| id != request_id);
+            }
+            // ACP の host は turn を閉じる前に、答えていない要求をすべて取り消す。
+            ConversationEvent::TurnCompleted { .. } | ConversationEvent::EngineExited { .. } => {
+                self.open.clear();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn drain(&mut self, rx: &mut broadcast::Receiver<ConversationEvent>) {
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    self.observe(&event);
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn events(&self) -> Vec<ConversationEvent> {
+        self.open.iter().map(|(_, event)| event.clone()).collect()
+    }
+}
+
+async fn next_answered(
+    answered: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) -> String {
+    if let Some(rx) = answered
+        && let Some(request_id) = rx.recv().await
+    {
+        return request_id;
+    }
+    std::future::pending().await
+}
+
 async fn next_replay_request(replay: &mut Option<ReplayPort>) -> Option<()> {
     match replay {
         Some(port) => port.requests.recv().await,
@@ -271,6 +351,7 @@ async fn deliver_replay(
     session: crate::lane::session_registry::SessionKey,
     session_init: Option<ConversationEvent>,
     attached: Result<ReplayAttach, String>,
+    open_cards: Vec<ConversationEvent>,
 ) -> Option<broadcast::Receiver<ConversationEvent>> {
     let ReplayAttach {
         events,
@@ -286,7 +367,8 @@ async fn deliver_replay(
             return None;
         }
     };
-    let batch = replay_batch(session_init, events, in_flight, truncated);
+    let mut batch = replay_batch(session_init, events, in_flight, truncated);
+    batch.extend(open_cards);
     let batch_events = batch.len();
     let router = Arc::clone(topic_router);
     let target = lane.to_string();
@@ -1111,6 +1193,121 @@ mod tests {
         );
     }
 
+    /// 控えを取った後の event は、古い受け口と新しい受け口の両方から届く。
+    #[test]
+    fn cards_seen_on_both_sides_of_the_swap_are_delivered_once() {
+        let ask = |id: &str| ConversationEvent::Question {
+            request_id: id.into(),
+            questions: Vec::new(),
+        };
+        let cancel = |id: &str| ConversationEvent::PermissionCancelled {
+            request_id: id.into(),
+        };
+        let (tx, mut old) = broadcast::channel(8);
+        let mut cards = OpenCards::default();
+        assert!(cards.observe(&ask("q1")));
+        assert!(!cards.observe(&ask("q1")), "配った要求の 2 度目");
+
+        for event in [ask("q2"), ask("q3"), cancel("q3")] {
+            tx.send(event).unwrap();
+        }
+        cards.drain(&mut old);
+        assert_eq!(cards.events(), [ask("q1"), ask("q2")]);
+        assert!(!cards.observe(&ask("q2")), "replay で配った要求の 2 度目");
+
+        cards.answered.insert("q1".into());
+        assert!(cards.observe(&cancel("q1")));
+        assert!(!cards.observe(&ask("q1")), "答えた要求は戻さない");
+        assert_eq!(cards.events(), [ask("q2")]);
+    }
+
+    #[tokio::test]
+    async fn unanswered_acp_question_is_redelivered_until_it_is_answered() {
+        let _state = crate::test_env::state_dir_async().await;
+        let (agent, connector) = FakeAgent::new(Script::default());
+        let host = AcpAgentHost::spawn_with(
+            AcpHostConfig {
+                engine: AcpEngine::Agy,
+                cwd: "/tmp/vp-acp".into(),
+                repo: "vptest-acp-card".into(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                session_id: None,
+                config_intent: Vec::new(),
+                additional_directories: Vec::new(),
+            },
+            connector,
+        )
+        .expect("起動");
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let _pump = spawn_recovering_conversation_pump(
+            "vp/root".into(),
+            2,
+            host.subscribe(),
+            router.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            None,
+            host.take_replay_port(),
+        );
+        host.submit("ask").await.expect("submit");
+        agent.wait_for("session/prompt").await;
+        for name in ["first", "second"] {
+            agent.elicit(serde_json::json!({
+                "mode": "form", "message": name,
+                "requestedSchema": {"type": "object", "properties": {
+                    name: {"type": "string", "enum": ["red", "blue"]}
+                }}
+            }));
+        }
+        let mut questions = Vec::new();
+        while questions.len() < 2 {
+            let event = next_event(&mut topic).await;
+            if matches!(event, ConversationEvent::Question { .. }) {
+                questions.push(event);
+            }
+        }
+
+        assert!(host.request_replay());
+        while !matches!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { .. }
+        ) {}
+        assert_eq!(next_event(&mut topic).await, questions[0]);
+        assert_eq!(next_event(&mut topic).await, questions[1]);
+
+        let ConversationEvent::Question { request_id, .. } = &questions[0] else {
+            unreachable!()
+        };
+        host.respond_permission(
+            request_id,
+            crate::conversation::PermissionDecision::Allow { answers: None },
+        )
+        .await
+        .expect("回答");
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::PermissionCancelled {
+                request_id: request_id.clone()
+            },
+            "ほかの client のカードを閉じる"
+        );
+
+        assert!(host.request_replay());
+        while !matches!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { .. }
+        ) {}
+        assert_eq!(
+            next_event(&mut topic).await,
+            questions[1],
+            "回答済みは配らない"
+        );
+    }
+
     struct FakeSource {
         tx: broadcast::Sender<ConversationEvent>,
         history: Arc<std::sync::Mutex<Vec<ConversationEvent>>>,
@@ -1192,7 +1389,7 @@ mod tests {
         let attached = source.attach().await;
         let router_for_task = router.clone();
         let delivering = tokio::spawn(async move {
-            deliver_replay(&router_for_task, "vp/root", 2, None, attached).await
+            deliver_replay(&router_for_task, "vp/root", 2, None, attached, Vec::new()).await
         });
         tokio::task::yield_now().await;
         delivering.abort();
@@ -1228,6 +1425,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         assert!(requester.request());
@@ -1267,6 +1465,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         let mut starts = 0;
@@ -1301,6 +1500,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         assert!(requester.request());
@@ -1341,6 +1541,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         source.emit(chunk("a"));
@@ -1408,6 +1609,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         let mut screen = Screen::default();

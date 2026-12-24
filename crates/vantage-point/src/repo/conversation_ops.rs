@@ -3226,6 +3226,7 @@ mod tests {
         use crate::repo::state::build_test_app_state;
         use crate::repo::unison_server::dispatch_repo_method;
 
+        let _state_dir = crate::test_env::state_dir_async().await;
         let state = build_test_app_state().await;
         insert_test_lane(&state, "vptest-c1-tui", SessionMode::Tui).await;
         let err = dispatch_repo_method(
@@ -3367,6 +3368,7 @@ mod tests {
         use crate::repo::unison_server::dispatch_repo_method;
         use std::time::Duration;
 
+        let _state_dir = crate::test_env::state_dir_async().await;
         let state = build_test_app_state().await;
         // 実在 repo だと registry の本物の会話 id で resume して temp cwd と食い違うので、repo 名はテスト固有にする。
         insert_test_lane(&state, "vptest-c1-rt", SessionMode::Gui).await;

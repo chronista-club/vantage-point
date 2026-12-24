@@ -92,6 +92,63 @@ pub enum PermissionDecision {
     Deny { message: String },
 }
 
+/// 回答を待っている `can_use_tool`。
+struct PendingPermission {
+    request_id: String,
+    // 回答時に元の questions を updatedInput へそのまま返すため、request の input を保持する。
+    input: serde_json::Value,
+    // transcript に載らないので、開き直した client へ配り直すために保持する。
+    event: ConversationEvent,
+}
+
+/// 届いた順の未回答の要求。
+///
+/// 出し入れと event の送信を同じ lock の中で行う。一覧に無い要求には、必ず `PermissionCancelled` が
+/// 送信済みになる（`EngineExited` で一括に閉じる時を除く）。
+#[derive(Clone, Default)]
+struct PendingPermissions(Arc<Mutex<Vec<PendingPermission>>>);
+
+impl PendingPermissions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PendingPermission>> {
+        self.0.lock().expect("pending lock")
+    }
+
+    fn open(
+        &self,
+        tx: &broadcast::Sender<ConversationEvent>,
+        request_id: String,
+        input: serde_json::Value,
+        event: ConversationEvent,
+    ) {
+        let mut pending = self.lock();
+        pending.push(PendingPermission {
+            request_id,
+            input,
+            event: event.clone(),
+        });
+        let _ = tx.send(event);
+    }
+
+    /// 要求を閉じて、その input を返す。待っていない要求なら何も送らず None。
+    fn close(
+        &self,
+        tx: &broadcast::Sender<ConversationEvent>,
+        request_id: &str,
+    ) -> Option<serde_json::Value> {
+        let mut pending = self.lock();
+        let at = pending.iter().position(|p| p.request_id == request_id)?;
+        let closed = pending.remove(at);
+        let _ = tx.send(ConversationEvent::PermissionCancelled {
+            request_id: closed.request_id,
+        });
+        Some(closed.input)
+    }
+
+    fn events(&self) -> Vec<ConversationEvent> {
+        self.lock().iter().map(|p| p.event.clone()).collect()
+    }
+}
+
 // submit と control frame が stdin を共有するため、JSON 1 行と flush を同じ Mutex で直列化する。
 pub struct ClaudeHost {
     child: Child,
@@ -99,8 +156,7 @@ pub struct ClaudeHost {
     event_tx: broadcast::Sender<ConversationEvent>,
     pid: Option<u32>,
     in_flight: Arc<Mutex<InFlight>>,
-    // 回答時に元の questions を updatedInput へそのまま返すため、request の input を保持する。
-    pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pending_permissions: PendingPermissions,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
     title: Arc<TitleLink>,
@@ -626,8 +682,7 @@ impl ClaudeHost {
         let in_flight = Arc::new(Mutex::new(InFlight::default()));
         let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
         let session_init: Arc<Mutex<Option<ConversationEvent>>> = Arc::new(Mutex::new(None));
-        let pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_permissions = PendingPermissions::default();
         let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_gate = Arc::new(tokio::sync::Mutex::new(()));
         let title = Arc::new(TitleLink::new(
@@ -775,7 +830,7 @@ impl ClaudeHost {
                 let _ = responder.send(Err("Claude engine が終了しました".to_string()));
             }
             pump_in_flight.lock().expect("in_flight lock").reset();
-            pump_pending.lock().expect("pending lock").clear();
+            pump_pending.lock().clear();
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
             // 通知を止めないよう 100ms で打ち切る（drain task は終了までログを読み続ける）。
             let _ =
@@ -908,17 +963,22 @@ impl ClaudeHost {
         Ok(())
     }
 
+    /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。
+    pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
+        self.pending_permissions.events()
+    }
+
+    /// 待っていない `request_id`（ほかの client が回答済み・取り消し済み・未知）は Err。
     pub async fn respond_permission(
         &self,
         request_id: &str,
         decision: PermissionDecision,
     ) -> anyhow::Result<()> {
-        let original = self
-            .pending_permissions
-            .lock()
-            .expect("pending lock")
-            .remove(request_id);
-        let frame = build_permission_response(request_id, &decision, original.as_ref());
+        // 書き込みの失敗は engine の終了なので、閉じた要求は戻さない。
+        let Some(input) = self.pending_permissions.close(&self.event_tx, request_id) else {
+            anyhow::bail!("この要求はもう回答を受け付けていません（回答済みか、取り消し済みです）");
+        };
+        let frame = build_permission_response(request_id, &decision, Some(&input));
         write_json_line(&self.stdin, &frame).await
     }
 
@@ -1024,6 +1084,9 @@ enum ControlFrame {
         tool_name: String,
         input: serde_json::Value,
     },
+    CancelRequest {
+        request_id: String,
+    },
     ControlResponse {
         request_id: Option<String>,
         result: Result<serde_json::Value, String>,
@@ -1050,6 +1113,10 @@ fn classify_control_frame(line: &str) -> Option<ControlFrame> {
                 input,
             })
         }
+        // engine が自分の要求を取り下げた（中断など）。
+        "control_cancel_request" => Some(ControlFrame::CancelRequest {
+            request_id: v.get("request_id").and_then(|r| r.as_str())?.to_string(),
+        }),
         "control_response" => {
             let resp = v.get("response");
             let request_id = v
@@ -1153,7 +1220,7 @@ fn build_permission_response(
 fn handle_control_frame(
     frame: ControlFrame,
     tx: &broadcast::Sender<ConversationEvent>,
-    pending: &Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pending: &PendingPermissions,
     pending_controls: &Arc<Mutex<PendingControlMap>>,
     catalog: &Arc<Mutex<Option<ClaudeCatalog>>>,
     catalog_sink: Option<&Arc<Mutex<Option<ClaudeCatalog>>>>,
@@ -1166,31 +1233,26 @@ fn handle_control_frame(
             tool_name,
             input,
         } => {
-            if tool_name == "AskUserQuestion" {
-                let questions = parse_question_specs(&input);
-                pending
-                    .lock()
-                    .expect("pending lock")
-                    .insert(request_id.clone(), input);
-                let _ = tx.send(ConversationEvent::Question {
-                    request_id,
-                    questions,
-                });
+            let event = if tool_name == "AskUserQuestion" {
+                ConversationEvent::Question {
+                    request_id: request_id.clone(),
+                    questions: parse_question_specs(&input),
+                }
             } else {
-                pending
-                    .lock()
-                    .expect("pending lock")
-                    .insert(request_id.clone(), input.clone());
-                let _ = tx.send(ConversationEvent::PermissionRequest {
-                    request_id,
+                ConversationEvent::PermissionRequest {
+                    request_id: request_id.clone(),
                     tool_name,
-                    input,
+                    input: input.clone(),
                     display_name: None,
                     description: None,
                     tool_use_id: None,
                     suggestions: Vec::new(),
-                });
-            }
+                }
+            };
+            pending.open(tx, request_id, input, event);
+        }
+        ControlFrame::CancelRequest { request_id } => {
+            pending.close(tx, &request_id);
         }
         ControlFrame::ControlResponse { request_id, result } => {
             if request_id.as_deref() == Some(INIT_REQUEST_ID) {
@@ -1414,8 +1476,7 @@ mod tests {
     #[test]
     fn handle_control_frame_non_question_emits_permission_request() {
         let (tx, mut rx) = broadcast::channel::<ConversationEvent>(4);
-        let pending: Arc<Mutex<HashMap<String, serde_json::Value>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = PendingPermissions::default();
         let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
         let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
         let (init_tx, _init_rx) = watch::channel(false);
@@ -1434,8 +1495,9 @@ mod tests {
             None,
             &init_tx,
         );
-        assert!(
-            pending.lock().unwrap().contains_key("r-perm"),
+        assert_eq!(
+            pending.lock()[0].input,
+            serde_json::json!({ "command": "ls" }),
             "原 input が pending に退避される"
         );
         match rx.try_recv().expect("event") {
