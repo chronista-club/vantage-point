@@ -627,6 +627,8 @@ Todo `mem_1Ci643BppxAnuEECunmb9X`。wire の形の実測表と共有 host の口
   断り、前の応答の「ここから Fork」を案内する
 - **会話 id を記録してから公開する**。逆だと、GUI が会話 id の無い session の engine を起こし、新規の会話で
   上書きし得る
+- **新しい lane の台帳は作り直してから記録する**。`git worktree remove` で畳んだ lane の台帳は残るので、同じ
+  名前で分岐すると、前の lane の root session が開いてしまう
 - 分岐に失敗したら、作った worktree と lane を取り消す（`wip/<slug>` の branch は残る。自動の名前は、
   残った branch を避けて次の番号になる）
 - 名前を省くと `<元の lane>-fork`、使われていれば `-fork-2` から。lead からは `chat-fork`

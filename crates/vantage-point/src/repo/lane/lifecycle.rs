@@ -424,6 +424,15 @@ async fn seed_forked_session(
     use crate::lane::session_registry as registry;
     let conversation = (seed.fork)(cwd.to_string()).await?;
     let label = crate::repo::agent_spawner::lane_label(addr);
+    // 同じ名前の前の lane の台帳が残っていることがある（`git worktree remove` で畳むと消えない）。
+    // 作り直さないと、前の lane の root session が開き、分岐した会話はその隣に埋もれる。
+    registry::reset_to_single(
+        &addr.repo,
+        label,
+        agent,
+        registry::default_mode_for_agent(agent),
+    )
+    .map_err(|e| format!("新しい lane の台帳の作成に失敗: {e}"))?;
     let recorded = registry::set_conversation(&addr.repo, label, agent, 1, Some(&conversation))
         .map_err(|e| format!("分岐した会話の記録に失敗: {e}"))?;
     if !recorded {
@@ -1561,6 +1570,26 @@ mod core_tests {
             }
         };
 
+        // 同じ名前の、前に畳んだ lane の台帳が残っている（`git worktree remove` では消えない）。
+        for conversation in ["old-1", "old-2"] {
+            let key = crate::lane::session_registry::create_root(
+                &state.repo_name,
+                "a-fork",
+                "claude",
+                "agy",
+                crate::lane::session_registry::SessionMode::Gui,
+            )
+            .unwrap();
+            crate::lane::session_registry::set_conversation(
+                &state.repo_name,
+                "a-fork",
+                "claude",
+                key,
+                Some(conversation),
+            )
+            .unwrap();
+        }
+
         let info = create_forked_sub(&state, request("a-fork"), seed(Ok("fork-1".into())))
             .await
             .expect("作れる");
@@ -1571,6 +1600,13 @@ mod core_tests {
             .expect("root session");
         assert_eq!(root.conversation.as_deref(), Some("fork-1"));
         assert_eq!(root.agent, "agy");
+        let registry = crate::lane::session_registry::load(&info.address.repo, "a-fork", "agy");
+        assert_eq!(
+            registry.sessions.len(),
+            1,
+            "前の lane の session を混ぜない"
+        );
+        assert_eq!((registry.root, registry.focused), (1, 1));
         assert_eq!(
             crate::lane::session_registry::root_mode(&info.address.repo, "a-fork"),
             crate::lane::session_registry::SessionMode::Gui
