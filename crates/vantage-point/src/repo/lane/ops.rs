@@ -66,7 +66,7 @@ pub(crate) async fn handle_lane_nudge(
             lane,
             Some(target),
             text,
-            &[],
+            crate::conversation::SubmitMedia::default(),
             crate::conversation::SubmitOrigin::Synthetic,
         )
         .await?;

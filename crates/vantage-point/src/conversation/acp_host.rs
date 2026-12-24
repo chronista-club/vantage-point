@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_chat_acp::{
     AcpClientHost, HostError, HostOptions, LaunchContext, LoadFallback, PermissionDecision,
-    PromptImage,
+    PromptAttachment, PromptImage,
 };
 use agent_client_protocol::v1::schema::{
     EnvVariable, McpServer, McpServerStdio, RequestPermissionRequest,
@@ -11,6 +11,7 @@ use agent_client_protocol::v1::schema::{
 use tokio::sync::broadcast;
 
 use super::acp_config::{AcpConfigOption, AcpConfigView};
+use super::attachments::LoadedFile;
 use super::event::ConversationEvent;
 use super::host::{ImageInput, InFlight};
 use super::replay_source::{AttachFuture, ReplayAttach, ReplayPort, ReplayRequester, ReplaySource};
@@ -488,6 +489,28 @@ impl AcpAgentHost {
         })
     }
 
+    /// ファイルを添えて送る。先に [`AcpConfigHandle::check_files`] を待つこと（起動の途中は断られる）。
+    pub fn submit_with_files(
+        &self,
+        prompt: &str,
+        images: &[ImageInput],
+        files: &[LoadedFile],
+    ) -> anyhow::Result<()> {
+        let images = images.iter().map(|image| PromptAttachment {
+            uri: "attachment:///image".to_string(),
+            media_type: image.media_type.clone(),
+            data: image.data_base64.clone(),
+        });
+        let files = files.iter().map(|file| PromptAttachment {
+            uri: file.uri.clone(),
+            media_type: file.media_type.clone(),
+            data: file.data_base64.clone(),
+        });
+        self.host
+            .submit_with_attachments(prompt, images.chain(files).collect())
+            .map_err(|e| anyhow::anyhow!("{} へ送れません: {e}", self.engine.name()))
+    }
+
     pub async fn interrupt(&self) -> anyhow::Result<()> {
         self.host
             .interrupt()
@@ -604,6 +627,26 @@ impl AcpConfigHandle {
             return Err("grok 以外の host には適用できません".into());
         }
         self.grok.apply(self, desired).await
+    }
+
+    /// 動いている engine が、これらのファイルの種類を受け付けるか（会話の確定まで待つ）。
+    ///
+    /// engine が起動できなかった時は Ok: 続く送信が失敗し、呼び手がいつもの経路で engine を作り直す。
+    pub(crate) async fn check_files(&self, files: &[LoadedFile]) -> Result<(), String> {
+        let Ok(capabilities) = self.host.prompt_capabilities().await else {
+            return Ok(());
+        };
+        match files
+            .iter()
+            .find(|file| !capabilities.supports(&file.media_type))
+        {
+            None => Ok(()),
+            Some(file) => Err(format!(
+                "動いている {} は {} の添付に対応していません（CLI を更新してください）",
+                self.engine.name(),
+                file.media_type
+            )),
+        }
     }
 
     /// 今の会話を、同じ作業 directory の新しい会話に分岐して、その id を返す。

@@ -8,6 +8,7 @@
 > 変わった所（§1-5、§5 の見出し）には、§8 への案内か今の置き場を書いてある
 > **2026-12-24 更新**: 題の採用・使用量の途中経過・tier を足した（§11、agy 1.6.4 の実測）
 > **2026-12-24 更新**: 会話の分岐・身元の追記・追加の作業 root・会話ごとの MCP を足した（§12、agy 1.6.4 の実測）
+> **2026-12-24 更新**: PDF・音声・動画の添付を足した（§13、agy 1.6.4 の実測）
 > **関連 memory**: `mem_1Ch7Ka5RWFt8kdRtvyqprD`（指示書）/ `mem_1Ch7JP6WKoFk7BprEUzqrM`（事前調査）
 
 ## 0. 一言で
@@ -30,7 +31,7 @@ context usage / edit diff** を `AcpAgentHost`・`AcpTranslator` で接続する
    `agentInfo`: `{"name": "Antigravity ACP Server", "version": "1.5.9"}`。
 2. **capabilities**:
    - `loadSession: true`、`sessionCapabilities: {resume, close, load, list, additionalDirectories}`
-   - `promptCapabilities: {image: true, audio: false, embeddedContext: true}`
+   - `promptCapabilities: {image: true, audio: false, embeddedContext: true}`（1.6.4 では `audio` も true → §13）
 3. **`session/new` / `session/load` 応答**:
    - `sessionId`: UUID v4 形式（例: `"29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"`）
    - `models`: `currentModelId`（例: `"gemini-4-argon-medium"`）+ `availableModels`
@@ -685,3 +686,55 @@ agy の plugin が入っていない環境でも、VP の tool が使える。
 続くか。「今の作業 directory は？」と聞いて新しい worktree だけを答えるか。
 (3) 分岐したタブで「VP の lane と session_key は？」と聞き、分岐元ではなく今の値を答えるか。
 (4) chat を閉じて開き直しても「ここから Fork」が出るか。(5) 狭い幅で、チップが見出しを崩さないか。
+
+## 13. Status log — PDF・音声・動画の添付（2026-12-24）
+
+Memory `mem_1Ci643GAmhXt1E4g72ZkJv`。wire の形と実測表の正本は、agent-chat の
+`docs/design/01-acp-client-host.md`（「添付」）。ここには VP の接続と、実測から決めたことを書く。
+
+### 実測から決めたこと（agy 1.6.4）
+
+| 実測 | VP の扱い |
+|---|---|
+| 1 件は復号後 20 MiB まで、1 発話の合計は 30 MiB まで（画像も数える）。どちらも超えると `-32602` | 同じ値を roster で広告し、GUI と daemon の両方で送る前に見る。指示書にあった 24 MiB は agy に断られる |
+| 知らない MIME は、エラーにならず黙って落ちる | 読めることを確かめた MIME だけを通す（`AttachmentSupport::agy`） |
+| 音声は `audio` block、PDF と動画は `resource`（blob）で中身を読めた | 共有 host の `submit_with_attachments` が MIME で分ける |
+| ファイル名（`uri`）は model に見えない | 発話に名前を足すことはしない。名前で指したい時は利用者が本文に書く |
+| load し直した会話では、発話の text だけが戻る。添付の中身は会話に残っていて、続けて聞ける | 開き直した chat には「添付 N 件」の数だけが戻る（画像のサムネイルと同じ控え） |
+
+### 流れ
+
+1. daemon が session roster に `attachment_support`（`{media_types, max_bytes, max_total_bytes}`）を載せる。
+   出すのは agy だけ（`EngineKind::attachment_support`）。ほかの engine は今までどおり画像だけ
+2. GUI の「添付」ボタン・貼り付け・Composer へのドロップは、この広告だけを見て選ぶ（`chat/attachments.rs`）。
+   engine の名前では分けない
+3. **GUI はファイルの中身ではなく path を送る**（`conversation_submit` の `files: [{path, media_type}]`）。
+   GUI と daemon の間の 1 message は 8 MiB まで（unison の `MAX_MESSAGE_SIZE`）で、base64 では運べない。
+   画像は今までどおり `images` に中身を載せる（貼り付けた画像には path が無い）
+4. daemon が送信の時に、種類・大きさ・合計を確かめて読む（`conversation/attachments.rs`）。1 つでも送れなければ
+   発話ごと断り、GUI は本文と添付を入力欄へ戻せる
+5. 動いている agy の `promptCapabilities` を見る。古い agy（1.5.9 は音声なし）なら、CLI の更新を促して断る。
+   送ってから失敗すると engine の作り直しになり、走っている turn を巻き込むので、送る前に見る
+
+VP はファイルを保存も複製もしない。読むのは送信の時なので、添付した後にファイルを書き換えると新しい中身が
+送られ、消すと送信が失敗する。path は daemon の動いている Mac のもの。ほかの Mac や iPhone から
+（Remote World）は、この口ではファイルを送れない。
+
+### 知っておくこと
+
+- **agy で Claude 系の model を選んでいると、音声は黙って落ちる**（実測。PDF と動画は読めた）。
+  `promptCapabilities` は model によらず `audio: true` なので、VP は事前に見分けられない
+- 画像は 1 枚 5 MiB のまま。画像は inline なので、合計が 8 MiB の message に収まらない枚数は送れない
+  （この更新の前からの制約。`docs/spec/chat-image-input.md`）
+
+### 検証
+
+- 偽の agent: `conversation_submit_reads_files_and_sends_them_as_acp_blocks` /
+  `conversation_submit_refuses_bad_files_without_touching_the_engine`
+- 実機の agy（model を呼ぶ）: agent-chat の `e2e_pdf_audio_and_video_attachments`（`#[ignore]`）
+
+**未確認（実機の GUI）**: 手順 — (1) agy の chat で「添付」から PDF・mp3・mp4 を選び、チップに名前と大きさが出て、
+送ると中身について答えるか。(2) Finder から Composer へドロップし、重ねている間に枠が光るか。Finder でコピーして
+⌘V でも付くか。(3) 20 MB を超えるファイルと zip で、理由が入力欄の上に出るか。(4) 応答の途中の「今すぐ送信」と
+「応答後に送信」で、添付が一緒に届くか。(5) 添付した後にファイルを消して送り、失敗の表示から本文と添付を戻せるか。
+(6) codex / claude の chat ではボタンが「画像」のままで、PDF を断るか。

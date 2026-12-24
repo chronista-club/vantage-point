@@ -181,12 +181,13 @@ async fn run_conversation_session(
                 match cmd {
                     Some(ConversationCmd::Submit { prompt, session, images, reply, client_user_message_id }) => {
                         if reply.is_closed() { continue; }
+                        let (images, files) = crate::chat::attachments::split_payload(images);
                         let result = channel
                             .request::<serde_json::Value, serde_json::Value>(
                                 "conversation_submit",
                                 &serde_json::json!({
                                     "lane": lane_key, "prompt": prompt, "session": session,
-                                    "images": images,
+                                    "images": images, "files": files,
                                     "client_user_message_id": client_user_message_id,
                                 }),
                             )

@@ -1664,7 +1664,7 @@ impl LanePool {
             addr,
             session,
             prompt,
-            images,
+            crate::conversation::SubmitMedia::images(images),
             crate::conversation::SubmitOrigin::HUMAN,
         )
         .await
@@ -1675,7 +1675,7 @@ impl LanePool {
         addr: &LaneAddress,
         session: Option<SessionKey>,
         prompt: &str,
-        images: &[crate::conversation::ImageInput],
+        media: crate::conversation::SubmitMedia<'_>,
         origin: crate::conversation::SubmitOrigin<'_>,
     ) -> anyhow::Result<()> {
         let resolved = self.resolve_chat_session(addr, session)?;
@@ -1697,9 +1697,13 @@ impl LanePool {
         }
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
+                anyhow::ensure!(
+                    media.files.is_empty(),
+                    "このエンジンはファイルの添付に対応していません"
+                );
                 host.submit_images_with_activity(
                     prompt,
-                    images,
+                    media.images,
                     origin.client_id(),
                     Some(&slot.turn_active),
                 )
@@ -1708,7 +1712,7 @@ impl LanePool {
             _ => {
                 slot.turn_active
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                slot.host.submit_from(origin, prompt, images).await
+                slot.host.submit_from(origin, prompt, media).await
             }
         }
     }

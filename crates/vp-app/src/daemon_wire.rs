@@ -154,6 +154,16 @@ pub struct LaneSessionsWire {
     pub sessions: Vec<LaneSessionEntryWire>,
 }
 
+/// daemon の `conversation::AttachmentSupport`。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttachmentSupportWire {
+    pub media_types: Vec<String>,
+    /// 1 件の上限。
+    pub max_bytes: u64,
+    /// 1 発話の合計の上限（画像も数える）。
+    pub max_total_bytes: u64,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LaneSessionEntryWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +179,9 @@ pub struct LaneSessionEntryWire {
     pub chat_capable: bool,
     #[serde(default)]
     pub image_capable: bool,
+    /// 画像のほかに添えられるファイル。None なら画像だけ、または添付なし。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_support: Option<AttachmentSupportWire>,
     #[serde(default)]
     pub model_choices: Vec<ChoiceWire>,
     #[serde(default)]

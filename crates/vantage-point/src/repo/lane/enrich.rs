@@ -96,6 +96,7 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
                     conversation: s.conversation.clone(),
                     chat_capable: kind.is_some_and(EngineKind::chat_capable),
                     image_capable: kind.is_some_and(EngineKind::image_capable),
+                    attachment_support: kind.and_then(EngineKind::attachment_support),
                     model_choices: kind.map(EngineKind::model_choices).unwrap_or_default(),
                     effort_choices: kind.map(EngineKind::effort_choices).unwrap_or_default(),
                     output_style_choices: Vec::new(),
@@ -117,6 +118,23 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GUI が読む名前（vp-app の `LaneSessionEntryWire::attachment_support`）と、agy だけが出すこと。
+    #[test]
+    fn agy_view_advertises_file_attachments() {
+        let reg: session_registry::SessionRegistry = serde_json::from_value(serde_json::json!({
+            "focused": 1, "root": 1, "next": 3,
+            "sessions": [{"key": 1, "agent": "agy"}, {"key": 2, "agent": "codex"}]
+        }))
+        .unwrap();
+        let view = serde_json::to_value(sessions_view_from_registry(&reg)).unwrap();
+        let support = &view["sessions"][0]["attachment_support"];
+        assert_eq!(support["max_bytes"], 20 * 1024 * 1024);
+        assert_eq!(support["max_total_bytes"], 30 * 1024 * 1024);
+        assert_eq!(support["media_types"][0], "application/pdf");
+        let codex = view["sessions"][1].as_object().unwrap();
+        assert!(!codex.contains_key("attachment_support"));
+    }
 
     #[test]
     fn registry_title_is_projected_into_session_view() {
