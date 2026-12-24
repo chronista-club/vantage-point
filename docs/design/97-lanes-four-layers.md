@@ -33,7 +33,7 @@ Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `o
 
    | 帯 | 条件（Repo のどれか 1 lane でも） |
    |---|---|
-   | `Need you` | `is_lane_needs_you`（awaiting_input / flow_state の `awaiting_user`・`blocked` / wire 未読） |
+   | `Need you` | `is_lane_needs_you`（awaiting_input / 見ている session か root session の `requesting` / flow_state の `awaiting_user`・`blocked` / wire 未読） |
    | `稼働中` | `is_lane_working` / 稼働中の Subagent / flow_state の `completed`・`ready` / process が生きている sub-lane を持つ |
    | `Idle` | 上のどれでもない |
 

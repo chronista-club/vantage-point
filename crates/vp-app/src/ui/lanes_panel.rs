@@ -1330,29 +1330,28 @@ pub fn pin_display_label(
     }
 }
 
-pub(crate) fn is_lane_working(lane: &LaneInfo) -> bool {
-    if matches!(lane.flow_state.as_deref(), Some("working" | "in_progress")) {
-        return true;
-    }
+/// 見ている（focused）session か root session が、その `phase` か（calculation）。
+fn focused_or_root_in_phase(lane: &LaneInfo, phase: &str) -> bool {
     let Some(reg) = lane.sessions.as_ref() else {
         return false;
     };
-    let focused_working = reg
+    let in_phase = |s: &LaneSessionEntryWire| s.progress.as_ref().is_some_and(|p| p.phase == phase);
+    let focused = reg
         .sessions
         .iter()
         .find(|s| s.key == reg.focused)
-        .or_else(|| reg.sessions.first())
-        .and_then(|s| s.progress.as_ref())
-        .is_some_and(|p| p.phase == "working");
-    let root_working = reg
-        .sessions
-        .iter()
-        .find(|s| s.key == reg.root)
-        .and_then(|s| s.progress.as_ref())
-        .is_some_and(|p| p.phase == "working");
-    focused_working || root_working
+        .or_else(|| reg.sessions.first());
+    let root = reg.sessions.iter().find(|s| s.key == reg.root);
+    focused.is_some_and(in_phase) || root.is_some_and(in_phase)
 }
 
+pub(crate) fn is_lane_working(lane: &LaneInfo) -> bool {
+    matches!(lane.flow_state.as_deref(), Some("working" | "in_progress"))
+        || focused_or_root_in_phase(lane, "working")
+}
+
+/// lane が人の手を待っているか（calculation）。`awaiting_input` がまだ届いていなくても、session が権限や
+/// 質問の回答待ち（`requesting`）なら `true`（行の状態語 `you` と揃える）。
 pub(crate) fn is_lane_needs_you(
     state: &SidebarState,
     wire_unread_counts: &HashMap<String, usize>,
@@ -1364,6 +1363,7 @@ pub(crate) fn is_lane_needs_you(
             lane.flow_state.as_deref(),
             Some("awaiting_user" | "blocked")
         )
+        || focused_or_root_in_phase(lane, "requesting")
         || wire_unread_counts.get(&addr).copied().unwrap_or(0) > 0
 }
 
@@ -1474,22 +1474,6 @@ pub(crate) fn ordered_repos(state: &SidebarState) -> Vec<&RepoPaneState> {
         }
     }
     out
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn reorder_repo_paths(
-    current: &[String],
-    target_path: &str,
-    delta: isize,
-) -> Option<Vec<String>> {
-    let idx = current.iter().position(|p| p == target_path)?;
-    let next_idx = idx as isize + delta;
-    if next_idx < 0 || next_idx >= current.len() as isize {
-        return None;
-    }
-    let mut updated = current.to_vec();
-    updated.swap(idx, next_idx as usize);
-    Some(updated)
 }
 
 pub(crate) fn build_add_sub_payload(
@@ -5954,21 +5938,6 @@ mod tests {
     }
 
     #[test]
-    fn reorder_repo_paths_swaps_adjacent_and_rejects_out_of_bounds() {
-        let paths = vec!["/a".into(), "/b".into(), "/c".into()];
-        assert_eq!(reorder_repo_paths(&paths, "/a", -1), None);
-        assert_eq!(reorder_repo_paths(&paths, "/c", 1), None);
-        assert_eq!(
-            reorder_repo_paths(&paths, "/b", -1),
-            Some(vec!["/b".into(), "/a".into(), "/c".into()])
-        );
-        assert_eq!(
-            reorder_repo_paths(&paths, "/b", 1),
-            Some(vec!["/a".into(), "/c".into(), "/b".into()])
-        );
-    }
-
-    #[test]
     fn build_add_sub_payload_omits_blank_optionals_and_rejects_empty_slug() {
         assert_eq!(build_add_sub_payload("/repo", "   ", "", ""), None);
         assert_eq!(build_add_sub_payload("", "feat", "", ""), None);
@@ -7028,6 +6997,38 @@ mod tests {
         // 応答待ちは稼働中より先
         lane_mut(&mut state, "a", "x").flow_state = Some("awaiting_user".into());
         assert_eq!(band(&state), LiveBand::NeedsYou);
+    }
+
+    #[test]
+    fn requesting_session_needs_you_even_before_awaiting_input_arrives() {
+        // 見ている session・root のどちらが待っていても、状態語・帯・sub-lane の展開が揃う
+        for (focused, root) in [(1, 2), (2, 1)] {
+            let mut state = SidebarState::default();
+            add_repo(&mut state, "a", &["lead", "x"]);
+            lane_mut(&mut state, "a", "x").sessions = serde_json::from_value(serde_json::json!({
+                "root": root, "focused": focused, "sessions": [
+                    {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": "requesting", "error": false}},
+                    {"key": 2, "agent": "claude", "mode": "gui"}
+                ]
+            }))
+            .unwrap();
+            assert!(state.awaiting_input.is_empty());
+            let none = HashMap::new();
+            let group = partition_repos_and_lanes(&state, &LanesSpatialState::new())
+                .live
+                .remove(0);
+            let lane = &group.subs[0];
+            assert_eq!(session_status(lane, false, focused, |_| None).text, "you");
+            assert!(is_lane_needs_you(&state, &none, lane));
+            assert_eq!(
+                live_band_of(&group, &state, &none, &HashMap::new()),
+                LiveBand::NeedsYou
+            );
+            assert_eq!(
+                subs_view(&group, true, None, &state, &none),
+                SubsView::ForcedOpen
+            );
+        }
     }
 
     #[test]
