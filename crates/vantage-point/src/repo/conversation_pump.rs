@@ -1271,8 +1271,12 @@ mod tests {
         );
         assert_eq!(next_event(&mut topic).await, question);
 
-        source.emit(chunk("a"));
-        assert_eq!(next_event(&mut topic).await, chunk("a"));
+        // 差し替えの後始末を待つ目印。turn の状態を動かさない event を使う。
+        let marker = ConversationEvent::Notice {
+            message: "marker".into(),
+        };
+        source.emit(marker.clone());
+        assert_eq!(next_event(&mut topic).await, marker);
         assert_eq!(
             router
                 .conversation_progress
