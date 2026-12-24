@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use super::claude_settings::{
     ClaudeCatalog, ClaudeSettings, normalized_effort, normalized_non_default_model,
 };
+use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
 
@@ -21,7 +22,8 @@ const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 type PendingControlMap = HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>;
-pub type CatalogObserver = Arc<dyn Fn() + Send + Sync>;
+/// catalog 到着や engine 側の改名など、lane 投影に出る値が変わった時の通知口。
+pub type ProjectionObserver = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageInput {
@@ -97,6 +99,7 @@ pub struct ClaudeHost {
     pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>>,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
+    title: Arc<TitleLink>,
     catalog: Arc<Mutex<Option<ClaudeCatalog>>>,
     init_ready: watch::Receiver<bool>,
     exited: Arc<AtomicBool>,
@@ -109,10 +112,66 @@ pub struct ClaudeConfigHandle {
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
+    title: Arc<TitleLink>,
     catalog: Arc<Mutex<Option<ClaudeCatalog>>>,
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
     init_ready: watch::Receiver<bool>,
     exited: Arc<AtomicBool>,
+}
+
+/// session 名について、registry の書き手（VP）と stdout ポンプ（engine）が共有する状態。
+struct TitleLink {
+    repo: String,
+    /// `<lane>` または `<lane>#<session>`。
+    label: String,
+    sync: Mutex<TitleSync>,
+    gate: tokio::sync::Mutex<()>,
+}
+
+impl TitleLink {
+    fn new(repo: &str, label: &str) -> Self {
+        Self {
+            repo: repo.to_string(),
+            label: label.to_string(),
+            sync: Mutex::default(),
+            gate: tokio::sync::Mutex::default(),
+        }
+    }
+
+    fn sync(&self) -> std::sync::MutexGuard<'_, TitleSync> {
+        self.sync.lock().expect("title sync lock")
+    }
+
+    /// registry の読み取りと「送信中」の記録を同じ lock で行い、間に届いた engine の改名を取りこぼさない。
+    fn begin_push(&self) -> Option<String> {
+        use crate::lane::session_registry as registry;
+        let (lane, key) = registry::parse_session_label(&self.label);
+        let mut sync = self.sync();
+        let current = registry::load(&self.repo, lane, "claude")
+            .sessions
+            .into_iter()
+            .find(|s| s.key == key)
+            .and_then(|s| s.title);
+        sync.begin_push(current)
+    }
+
+    /// engine が名乗った名前を受ける。registry を書き換えたら true。
+    fn receive(&self, title: &str, startup: bool) -> bool {
+        use crate::lane::session_registry as registry;
+        let mut sync = self.sync();
+        if !sync.observe(title, startup) {
+            return false;
+        }
+        let (lane, key) = registry::parse_session_label(&self.label);
+        registry::adopt_engine_title(&self.repo, lane, "claude", key, title).unwrap_or_else(|e| {
+            tracing::warn!(
+                "Claude 側の session 名を registry に書けず（repo={}, lane={}）: {e}",
+                self.repo,
+                self.label
+            );
+            false
+        })
+    }
 }
 
 impl ClaudeConfigHandle {
@@ -224,6 +283,31 @@ impl ClaudeConfigHandle {
         }))
         .await
         .map(|_| ())
+    }
+
+    /// registry の session 名を engine へ渡す（best-effort、結果は待たない）。
+    /// 名前を registry に書いた後に呼ぶ。engine が同じ名前を名乗っていれば何も送らない。
+    pub(crate) fn spawn_title_sync(self) {
+        tokio::spawn(async move {
+            self.wait_for_init().await;
+            // 送信を直列化する。待っている間に変わった名前は、順番が来た時に registry から読む。
+            let _gate = self.title.gate.lock().await;
+            let Some(title) = self.title.begin_push() else {
+                return;
+            };
+            let result = self
+                .send_control(serde_json::json!({
+                    "subtype": "rename_session",
+                    "title": title,
+                }))
+                .await;
+            self.title.sync().finish_push(result.is_ok());
+            if let Err(e) = result {
+                tracing::debug!(
+                    "conversation: session 名を Claude へ渡せず（registry は更新済み）: {e}"
+                );
+            }
+        });
     }
 
     pub async fn apply_settings(
@@ -344,13 +428,13 @@ fn get_claude_cli_path(config_path: Option<&str>) -> String {
 
 impl ClaudeHost {
     pub fn spawn(config: ClaudeHostConfig) -> anyhow::Result<Self> {
-        Self::spawn_with_catalog_observer(config, None, None)
+        Self::spawn_with_projection_observer(config, None, None)
     }
 
-    pub fn spawn_with_catalog_observer(
+    pub fn spawn_with_projection_observer(
         config: ClaudeHostConfig,
         catalog_sink: Option<Arc<Mutex<Option<ClaudeCatalog>>>>,
-        on_catalog: Option<CatalogObserver>,
+        on_projection: Option<ProjectionObserver>,
     ) -> anyhow::Result<Self> {
         let claude_path = get_claude_cli_path(config.claude_cli_path.as_deref());
         let mut cmd = Command::new(&claude_path);
@@ -429,6 +513,7 @@ impl ClaudeHost {
             Arc::new(Mutex::new(HashMap::new()));
         let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let title = Arc::new(TitleLink::new(&config.repo, &config.lane));
         let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
         let (init_ready_tx, init_ready) = watch::channel(false);
         let exited = Arc::new(AtomicBool::new(false));
@@ -468,6 +553,7 @@ impl ClaudeHost {
         let pump_catalog = catalog.clone();
         let pump_exited = exited.clone();
         let pump_session_init = session_init.clone();
+        let pump_title = title.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -482,9 +568,19 @@ impl ClaudeHost {
                         &pump_controls,
                         &pump_catalog,
                         catalog_sink.as_ref(),
-                        on_catalog.as_ref(),
+                        on_projection.as_ref(),
                         &init_ready_tx,
                     );
+                    continue;
+                }
+                if let Some(name) = title_changed(&line) {
+                    // `initialize` の応答も同じ stdout に載るので、この判定は行順で決まる。
+                    let startup = !*init_ready_tx.borrow();
+                    if pump_title.receive(&name, startup)
+                        && let Some(notify) = on_projection.as_ref()
+                    {
+                        notify();
+                    }
                     continue;
                 }
                 crate::usage::passive::observe_claude_line(&line);
@@ -548,7 +644,7 @@ impl ClaudeHost {
         });
 
         let pid = child.id();
-        Ok(Self {
+        let host = Self {
             child,
             stdin,
             event_tx,
@@ -557,11 +653,15 @@ impl ClaudeHost {
             pending_permissions,
             pending_controls,
             apply_gate,
+            title,
             catalog,
             init_ready,
             exited,
             session_init,
-        })
+        };
+        // 休眠中に VP で変えた名前を渡す。
+        host.config_handle().spawn_title_sync();
+        Ok(host)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -577,6 +677,7 @@ impl ClaudeHost {
             stdin: self.stdin.clone(),
             pending_controls: self.pending_controls.clone(),
             apply_gate: self.apply_gate.clone(),
+            title: self.title.clone(),
             catalog: self.catalog.clone(),
             session_init: self.session_init.clone(),
             init_ready: self.init_ready.clone(),
@@ -604,16 +705,18 @@ impl ClaudeHost {
         self.pid
     }
 
+    #[cfg(test)]
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
-        self.submit_with_images(prompt, &[]).await
+        self.submit_with_images(prompt, &[], false).await
     }
 
     pub async fn submit_with_images(
         &self,
         prompt: &str,
         images: &[ImageInput],
+        is_synthetic: bool,
     ) -> anyhow::Result<()> {
-        let json = user_message_json_with_images(prompt, images);
+        let json = user_message_json_with_images(prompt, images, is_synthetic);
         let mut stdin = self.stdin.lock().await;
         stdin.write_all(json.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
@@ -653,7 +756,7 @@ impl ClaudeHost {
     }
 }
 
-fn user_message_json_with_images(text: &str, images: &[ImageInput]) -> String {
+fn user_message_json_with_images(text: &str, images: &[ImageInput], is_synthetic: bool) -> String {
     let mut content: Vec<serde_json::Value> = images
         .iter()
         .map(|img| {
@@ -668,11 +771,15 @@ fn user_message_json_with_images(text: &str, images: &[ImageInput]) -> String {
         })
         .collect();
     content.push(serde_json::json!({ "type": "text", "text": text }));
-    serde_json::json!({
+    let mut frame = serde_json::json!({
         "type": "user",
         "message": { "role": "user", "content": content }
-    })
-    .to_string()
+    });
+    if is_synthetic {
+        // CLI が読むのは frame のトップレベルだけ（`message` の中に置くと無視される）。
+        frame["isSynthetic"] = true.into();
+    }
+    frame.to_string()
 }
 
 fn record_session(repo: &str, lane: &str, session_id: &str) {
@@ -866,7 +973,7 @@ fn handle_control_frame(
     pending_controls: &Arc<Mutex<PendingControlMap>>,
     catalog: &Arc<Mutex<Option<ClaudeCatalog>>>,
     catalog_sink: Option<&Arc<Mutex<Option<ClaudeCatalog>>>>,
-    on_catalog: Option<&CatalogObserver>,
+    on_projection: Option<&ProjectionObserver>,
     init_ready_tx: &watch::Sender<bool>,
 ) {
     match frame {
@@ -913,7 +1020,7 @@ fn handle_control_frame(
                     if let Some(sink) = catalog_sink {
                         *sink.lock().expect("catalog_sink lock") = Some(parsed);
                     }
-                    if let Some(notify) = on_catalog {
+                    if let Some(notify) = on_projection {
                         notify();
                     }
                 }
@@ -1033,7 +1140,7 @@ mod tests {
             media_type: "image/png".to_string(),
             data_base64: "aGk=".to_string(),
         };
-        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img));
+        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img), false);
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         let content = v["message"]["content"].as_array().expect("content 配列");
         assert_eq!(content.len(), 2);
@@ -1047,7 +1154,7 @@ mod tests {
 
     #[test]
     fn user_message_json_is_valid_stream_json() {
-        let json = user_message_json_with_images("こんにちは", &[]);
+        let json = user_message_json_with_images("こんにちは", &[], false);
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(v["type"], "user");
         assert_eq!(v["message"]["role"], "user");
@@ -1058,7 +1165,7 @@ mod tests {
     #[test]
     fn user_message_json_escapes_quotes_and_newlines() {
         let tricky = "say \"hi\"\nnext\tline \\ end";
-        let json = user_message_json_with_images(tricky, &[]);
+        let json = user_message_json_with_images(tricky, &[], false);
         assert!(
             !json.contains('\n'),
             "serialized JSON は 1 行（生改行なし）"

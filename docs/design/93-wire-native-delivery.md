@@ -74,6 +74,25 @@
    未配達 delegation がある場合は同じ `<system-reminder>...</system-reminder>` 内に改行区切りで含める。
 5. **transcript-less 記録の分離**: `record_user_message_if_transcriptless`（Vpcode 用 `replay_log::append`）には必ず注入前の **元の `prompt`** を渡す。
 
+### 自動注入は `isSynthetic: true`（Claude）
+
+VP が Claude chat に代理で流し込む発話には、`stream-json` の user frame の**トップレベル**に `"isSynthetic": true` を付ける。engine へ渡す口（`ensure_and_submit_chat` 以下）は `SubmitOrigin` を必須の引数に取り、呼び手がどちらかを選ぶ。
+
+| 経路 | `SubmitOrigin` |
+|---|---|
+| `conversation_submit`（Composer）、`conversation_codex_input` | `Human`（frame に `isSynthetic` を書かない） |
+| `conversation_nudge`（`DeliveryActor` の wire 配送） | `Synthetic` |
+| `lane_nudge` の GUI session 宛（`vp lane nudge` / MCP / `vp flow handoff` の着手合図） | `Synthetic` |
+
+Composer の発話に前置する `<system-reminder>`（未読合流）は人の発話の一部なので `Human` のまま。Claude 以外の engine にはこの区別を運ぶ欄が無く、挙動は変わらない。
+
+Claude Code 2.1.355 での実測（API は手元の偽 server）:
+
+- `message` の中に置いた `isSynthetic` は無視される。
+- model に届く本文の先頭に `[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]` の行が付く。**nudge の本文はユーザーの承認や指示としては扱われない**ので、承認を nudge で代行しない。
+- `UserPromptSubmit` hook は通常の発話と同じく発火し、`/cost` のような slash command も実行される。
+- transcript には `isMeta: true`・`origin.kind: "unclassified"` で、上の目印行ごと書かれる。`transcript.rs` は `isMeta` を捨てるため、目印行で始まるものだけを目印を外して `UserMessage` に戻す（nudge は replay に残る、という下記の不変条件を保つ）。目印の文言が CLI 側で変わった場合は、nudge が replay に出なくなる。
+
 ### UI / Replay での `<system-reminder>` 透過除去（UI 非汚染の不変条件）
 
 `conversation/transcript.rs` の `strip_injected_blocks` / `clean_user_message_text` を `pub(crate)` 化し、`conversation_pump.rs` の `sanitize_conversation_event` を通して全 7 エンジンの UI 配信・Replay 境界を統一する:
@@ -102,3 +121,4 @@
 
 - 2026-12-06: Draft 作成・実装（`wire-native-delivery` lane）。
 - 2026-12-06 (`v0.96.0`): PR #1321 マージ・`app:swap` 後、実機 `nk2-editor-knobs` サブレーンからの完了報告 wire が自動正規化・起床配送されることを確認し Active 化。
+- 2026-12-24: Claude への自動注入に `isSynthetic: true` を付与（`mem_1Ci62rLYn5kbffxLjZVSGq`）。

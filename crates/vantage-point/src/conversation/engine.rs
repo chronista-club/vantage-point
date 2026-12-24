@@ -191,6 +191,31 @@ impl Drop for ChatEngineSlot {
     }
 }
 
+/// chat engine へ渡す発話の出どころ。呼び手に必ず選ばせ、自動注入が人の発話に紛れるのを防ぐ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOrigin<'a> {
+    /// 人が Composer から送った発話。`client_id` は Codex が履歴との突き合わせに使う。
+    Human { client_id: Option<&'a str> },
+    /// wire 配送・nudge など、VP が代理で流し込む発話。
+    Synthetic,
+}
+
+impl<'a> SubmitOrigin<'a> {
+    #[cfg(test)]
+    pub(crate) const HUMAN: Self = Self::Human { client_id: None };
+
+    pub fn is_synthetic(self) -> bool {
+        matches!(self, Self::Synthetic)
+    }
+
+    pub fn client_id(self) -> Option<&'a str> {
+        match self {
+            Self::Human { client_id } => client_id,
+            Self::Synthetic => None,
+        }
+    }
+}
+
 pub enum ChatHost {
     Claude(ClaudeHost),
     Codex(CodexAgentHost),
@@ -324,17 +349,31 @@ impl ChatHost {
         }
     }
 
+    #[cfg(test)]
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
         self.submit_with_images(prompt, &[]).await
     }
 
+    #[cfg(test)]
     pub async fn submit_with_images(
         &self,
         prompt: &str,
         images: &[super::host::ImageInput],
     ) -> anyhow::Result<()> {
+        self.submit_from(SubmitOrigin::HUMAN, prompt, images).await
+    }
+
+    pub async fn submit_from(
+        &self,
+        origin: SubmitOrigin<'_>,
+        prompt: &str,
+        images: &[super::host::ImageInput],
+    ) -> anyhow::Result<()> {
         match self {
-            ChatHost::Claude(h) => h.submit_with_images(prompt, images).await,
+            ChatHost::Claude(h) => {
+                h.submit_with_images(prompt, images, origin.is_synthetic())
+                    .await
+            }
             ChatHost::Codex(h) => {
                 h.submit_images_with_activity(prompt, images, None, None)
                     .await

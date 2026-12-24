@@ -43,7 +43,9 @@ pub(crate) async fn handle_conversation_codex_input(
             Some(session),
             &effective_text,
             &images,
-            action["client_id"].as_str(),
+            crate::conversation::SubmitOrigin::Human {
+                client_id: action["client_id"].as_str(),
+            },
         )
         .await?;
         return Ok(serde_json::json!({"status":"ok"}));
@@ -96,7 +98,7 @@ pub(crate) async fn handle_conversation_submit(
         session,
         &effective_prompt,
         &images,
-        client_id,
+        crate::conversation::SubmitOrigin::Human { client_id },
     )
     .await?;
     // nudge では書かない（harness 注入は会話として再生しない）。必ず注入前の元の `prompt` を渡す。
@@ -292,7 +294,16 @@ pub(crate) async fn handle_conversation_nudge(
             )
         })
     });
-    ensure_and_submit_chat(state, "conversation_nudge", lane, session, text, &[], None).await?;
+    ensure_and_submit_chat(
+        state,
+        "conversation_nudge",
+        lane,
+        session,
+        text,
+        &[],
+        crate::conversation::SubmitOrigin::Synthetic,
+    )
+    .await?;
     Ok(serde_json::json!({"status": "ok", "lane": lane, "session": session}))
 }
 
@@ -717,6 +728,7 @@ pub(crate) async fn handle_session_set_title(
     if in_pool {
         // 表示名だけの変更なので reconcile は要らない。registry から再投影した lane を push する。
         super::lane::lifecycle::emit_lane_update(state, &addr).await;
+        state.lane_pool.read().await.sync_claude_title(&addr, key);
     } else if let Err(e) = state
         .system_event_tx
         .send(super::lane::SystemEvent::LanesProjectionChanged)
@@ -757,7 +769,7 @@ pub(crate) async fn ensure_and_submit_chat(
     session: Option<crate::lane::session_registry::SessionKey>,
     prompt: &str,
     images: &[crate::conversation::ImageInput],
-    client_id: Option<&str>,
+    origin: crate::conversation::SubmitOrigin<'_>,
 ) -> Result<(), String> {
     let addr = crate::repo::lane::parse_address(lane)
         .ok_or_else(|| format!("{ctx}: lane パース失敗: {lane}"))?;
@@ -774,7 +786,7 @@ pub(crate) async fn ensure_and_submit_chat(
         .lane_pool
         .read()
         .await
-        .submit_identified_chat(&addr, session, prompt, images, client_id)
+        .submit_identified_chat(&addr, session, prompt, images, origin)
         .await;
     if let Err(e) = submit_result {
         if e.downcast_ref::<crate::conversation::codex_host::CodexSelectionRejected>()
@@ -794,7 +806,7 @@ pub(crate) async fn ensure_and_submit_chat(
             .lane_pool
             .read()
             .await
-            .submit_identified_chat(&addr, session, prompt, images, client_id)
+            .submit_identified_chat(&addr, session, prompt, images, origin)
             .await
             .map_err(|e| format!("{ctx} 失敗（retry 後）: {e}"))?;
     }
@@ -3694,7 +3706,7 @@ done
         let addr = insert_test_lane(&state, "claude-race", SessionMode::Gui).await;
         let notified = Arc::new(AtomicUsize::new(0));
         let notified_cb = Arc::clone(&notified);
-        let host = ClaudeHost::spawn_with_catalog_observer(
+        let host = ClaudeHost::spawn_with_projection_observer(
             ClaudeHostConfig {
                 cwd: isolated.path().to_string_lossy().into_owned(),
                 repo: addr.repo.clone(),
@@ -3716,7 +3728,7 @@ done
         while notified.load(Ordering::SeqCst) == 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "initialize 完了時に on_catalog 通知が発火しない"
+                "initialize 完了時に 投影の通知が発火しない"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

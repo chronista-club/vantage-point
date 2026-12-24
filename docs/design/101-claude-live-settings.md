@@ -1,8 +1,8 @@
-# 101. Claude Chat の無再起動設定変更とカタログ投影
+# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期
 
 > **Status**: Draft
 > **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`
-> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/lane/`
+> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/lane/`
 
 ## Abstract
 
@@ -38,13 +38,35 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   6. engine が `subtype == "error"`・`subtype` 欠落・タイムアウト・終了を返した場合は `Err` を返し、`session_registry` の既存設定を上書きしない。
 - `ClaudeSettings::validate_shape` は Default 選択肢が投影する空文字 `""` を許容し、`ClaudeSettings::normalized` で空文字および `"default"` を `None` に畳む（`flag_pairs` は引き続き非空の有効トークンのみを出力する）。`ClaudeHost` が未起動または既に終了している場合（TUI session や休眠後）も、保持済みカタログがあれば整合検査を、無ければ `ClaudeSettings::normalized` を通した上で registry を更新し、終了済みスロットがあれば従来どおり再起動を試みる。
 
+### 3. セッション名の双方向同期
+
+正は VP の `session_registry`。稼働中の `ClaudeHost` とは次の frame で揃える（Claude Code 2.1.355 で実測）。
+
+| 向き | frame | 観測した挙動 |
+|---|---|---|
+| VP → engine | `control_request` `{"subtype":"rename_session","title":<string>}` | キーは `title`。`name` は `title must be a string`、空文字は `title must be non-empty` で拒否。成功応答に `response` は付かない |
+| engine → VP | `{"type":"system","subtype":"session_title_changed","title":…,"session_id":…}` | rename 1 回につき 1 通で、`control_response` より前に届く。同名でも毎回届く。`/rename` でも届く。CLI の AI 生成 title では出ない（CLI 内の schema 説明） |
+| engine → VP（起動時） | 同上 | 名前を持つ会話を `--resume` すると、`initialize` の応答より前に現在値が届く |
+
+- **VP → engine は reconcile**（`ClaudeConfigHandle::sync_title`）。変更した値を渡すのではなく、送る直前に registry を読み、engine が最後に名乗った名前と違うときだけ `rename_session` を送る。呼ぶのは、registry の名前を書いた後（`session_set_title` / 自動命名 / handoff の種まき）と、`ClaudeHost` の起動時（休眠中の変更を渡す）。host ごとに直列化し、結果を待たずに裏で行うので、休眠中・終了済み・拒否・timeout でも registry の更新は成功する。
+- **engine → VP** は registry に `Manual` として書き、`projection_notify` で lane 投影を配信する（自動命名の完了と同じ通知口）。engine の別名は人が `/rename` で付けたものなので、既存の Manual 名も上書きする。
+- **収束の規則**（`TitleSync`、純粋関数）:
+  - 送信中の名前と同じ frame は自分の echo。registry にも投影にも触らない。`Auto` の名前を echo で `Manual` に昇格させると自動命名が止まるため、「同じ名前を書き直す」もしない。
+  - engine が前回名乗った名前と同じ frame は変更ではない。
+  - 送信中に届いた別名は書かない。CLI はその後で VP の名前を処理するので、両者は VP の名前で一致する。
+  - `initialize` の応答より前の frame は、覚えるだけで registry に書かない。書くと、休眠中に VP で変えた名前や解除した名前が古い名前に戻る。
+  - engine から受けた名前をきっかけに `rename_session` を送ることはない。
+- **揃わないもの**: VP での解除は engine に伝わらない（CLI に名前を消す口が無い）。TUI で `/rename` した名前は、その会話を GUI で起こしても VP に取り込まない。
+
 ## やってはいけない
 
 - `EngineKind::Claude` にモデルや effort の固定候補表を復活させない。
 - `control_response` の `subtype == "success"` を確認する前に `session_registry` へ新しい `ClaudeSettings` を永続化しない。
 - 稼働中の `ClaudeHost` があるときに設定変更で `drop_chat_engine` を呼ばない（背景 agent が落ちる）。
 - `control_request` の応答待ち中に `RepoState::lane_pool` のロックを保持しない。
+- `session_title_changed` を受けた処理から `rename_session` を送らない。また、echo を `session_registry::set_title` で保存しない（`Auto` が `Manual` に変わる）。
 
 ## Status log
 
 - 2026-12-16: Claude Code 2.1.346 の `initialize` / `set_model` / `apply_flag_settings` 実測（`mem_1Ci4SZf1LzuvRDKGDLWnKq`）に基づき初版設計・実装を作成。次ターン API 要求への実反映と稼働中背景 subagent の継続は実機確認項目として分離。
+- 2026-12-24: §3 セッション名の双方向同期を追加（`mem_1Ci62rLYn5kbffxLjZVSGq`、2.1.355 で frame を実測）。GUI での反映は実機確認待ち。

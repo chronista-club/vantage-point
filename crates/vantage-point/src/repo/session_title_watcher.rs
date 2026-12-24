@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::conversation::ConversationEvent;
+use crate::conversation::{ClaudeConfigHandle, ConversationEvent};
 use crate::lane::session_registry::{self, SessionKey, TitleOrigin};
 
 pub(crate) const DEFAULT_INFER_BASE_URL: &str = "http://127.0.0.1:1234";
@@ -1377,6 +1377,8 @@ pub(crate) struct SessionTitleHandle {
     policy: WatcherPolicy,
     infer: Arc<dyn LocalTitleInfer>,
     on_updated: Option<TitleUpdateNotifier>,
+    /// 保存した名前を渡す先（この session を動かしている Claude host）。
+    engine: Mutex<Option<ClaudeConfigHandle>>,
     enabled: bool,
     /// 役割（`bokka.kdl` の `role`）の置き場。`None` は全 ON 扱い（テスト）。
     roles_path: Option<PathBuf>,
@@ -1415,6 +1417,7 @@ impl SessionTitleHandle {
             policy,
             infer,
             on_updated,
+            engine: Mutex::new(None),
             enabled,
             roles_path: None,
             chain_store: None,
@@ -1435,6 +1438,18 @@ impl SessionTitleHandle {
     pub(crate) fn with_chain_store(mut self, store: Option<vp_chains::ChainStore>) -> Self {
         self.chain_store = store;
         self
+    }
+
+    /// 以後、自動で付けた名前をこの Claude host にも渡す。
+    pub(crate) fn bind_engine(&self, engine: ClaudeConfigHandle) {
+        *self.engine.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    }
+
+    fn sync_engine_title(&self) {
+        let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(engine) = engine.clone() {
+            engine.spawn_title_sync();
+        }
     }
 
     fn roles(&self) -> vp_bokka::RoleStates {
@@ -2039,7 +2054,12 @@ impl SessionTitleHandle {
         })
         .await
         {
-            Ok(Ok(saved)) => saved,
+            Ok(Ok(saved)) => {
+                if saved {
+                    self.sync_engine_title();
+                }
+                saved
+            }
             Ok(Err(e)) => {
                 tracing::debug!("session_title_watcher: auto title 保存失敗: {e}");
                 false

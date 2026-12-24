@@ -1,0 +1,328 @@
+//! 稼働中の `ClaudeHost` と VP の間の契約（synthetic 注入 / session 名の双方向同期）を、
+//! 実 CLI 2.1.355 で観測した frame の形を返す fake claude で確かめる。
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::conversation::{ChatEngineSlot, ChatHost, ClaudeHost, ClaudeHostConfig};
+use crate::lane::session_registry::{self, SessionEntry, SessionMode, TitleOrigin};
+use crate::repo::lane::LaneAddress;
+use crate::repo::state::{RepoState, build_test_app_state, insert_test_lane};
+use crate::repo::unison_server::dispatch_repo_method;
+
+/// stdin を全行 log に残す。rename_session には実 CLI と同じ順（title frame → 応答）で返し、
+/// `/rename X` という発話には title frame だけを返す。
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+case "$*" in *--input-format*) ;; *) exit 1 ;; esac
+frame() { printf '{"type":"system","subtype":"session_title_changed","title":"%s","session_id":"s"}\n' "$1"; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '@DIR@/stdin.log'
+  rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      [ -f '@DIR@/startup-title' ] && frame "$(cat '@DIR@/startup-title')"
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"default","displayName":"Default"}]}}}\n' "$rid" ;;
+    *'"subtype":"rename_session"'*)
+      t=$(printf '%s\n' "$line" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')
+      if [ -f '@DIR@/interleave' ]; then frame "$(cat '@DIR@/interleave')"; rm '@DIR@/interleave'; fi
+      frame "$t"
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'/rename '*)
+      frame "$(printf '%s\n' "$line" | sed -n 's/.*\/rename \([^"]*\)".*/\1/p')" ;;
+  esac
+done
+"#;
+
+struct Rig {
+    state: Arc<RepoState>,
+    addr: LaneAddress,
+    dir: PathBuf,
+    notified: Arc<AtomicUsize>,
+    _isolated: crate::test_env::StateDirGuard,
+}
+
+impl Rig {
+    async fn new(repo: &str) -> Self {
+        let isolated = crate::test_env::state_dir_async().await;
+        let state = build_test_app_state().await;
+        let addr = insert_test_lane(&state, repo, SessionMode::Gui).await;
+        let dir = isolated.path().to_path_buf();
+        let script = dir.join("fake-claude");
+        std::fs::write(
+            &script,
+            FAKE_CLAUDE.replace("@DIR@", &dir.to_string_lossy()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            state,
+            addr,
+            dir,
+            notified: Arc::default(),
+            _isolated: isolated,
+        }
+    }
+
+    /// host を起こして pool に載せ、initialize の応答（= catalog 通知 1 回）まで待つ。
+    async fn start(&self) {
+        let notified = Arc::clone(&self.notified);
+        let host = ClaudeHost::spawn_with_projection_observer(
+            ClaudeHostConfig {
+                cwd: self.dir.to_string_lossy().into_owned(),
+                repo: self.addr.repo.clone(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                resume_session_id: None,
+                settings: Default::default(),
+                claude_cli_path: Some(self.dir.join("fake-claude").to_string_lossy().into()),
+            },
+            None,
+            Some(Arc::new(move || {
+                notified.fetch_add(1, Ordering::SeqCst);
+            })),
+        )
+        .expect("spawn");
+        self.state
+            .lane_pool
+            .write()
+            .await
+            .insert_chat_engine_for_test(
+                &self.addr,
+                1,
+                ChatEngineSlot {
+                    host: ChatHost::Claude(host),
+                    pump: tokio::spawn(async {}),
+                    last_event_at: Default::default(),
+                    turn_active: Default::default(),
+                },
+            );
+        self.until("initialize 応答", |r| r.notified() >= 1).await;
+    }
+
+    fn notified(&self) -> usize {
+        self.notified.load(Ordering::SeqCst)
+    }
+
+    fn stdin(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("stdin.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    fn renames(&self) -> Vec<String> {
+        self.stdin()
+            .iter()
+            .filter(|v| v["request"]["subtype"] == "rename_session")
+            .map(|v| v["request"]["title"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn users(&self) -> Vec<Value> {
+        self.stdin()
+            .into_iter()
+            .filter(|v| v["type"] == "user")
+            .collect()
+    }
+
+    fn entry(&self) -> SessionEntry {
+        session_registry::load(&self.addr.repo, "lead", "claude").sessions[0].clone()
+    }
+
+    async fn until(&self, what: &str, cond: impl Fn(&Self) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !cond(self) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what} に届かない: renames={:?} entry={:?}",
+                self.renames(),
+                self.entry().title
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 連鎖が無いことを見るための静止待ち。
+    async fn settle(&self) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    async fn call(&self, method: &str, mut payload: Value) -> Value {
+        payload["lane"] = json!(self.addr.canonical());
+        dispatch_repo_method(&self.state, method, payload)
+            .await
+            .unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+}
+
+#[tokio::test]
+async fn only_automatic_injection_is_marked_synthetic() {
+    let rig = Rig::new("syn").await;
+    rig.start().await;
+    rig.call("conversation_submit", json!({"prompt": "人の発話"}))
+        .await;
+    rig.call("conversation_nudge", json!({"text": "wire 配送"}))
+        .await;
+    rig.call("lane_nudge", json!({"text": "手動 nudge"})).await;
+    rig.until("3 発話", |r| r.users().len() == 3).await;
+    let users = rig.users();
+    assert!(
+        users[0].get("isSynthetic").is_none(),
+        "人の発話には付けない: {}",
+        users[0]
+    );
+    for (i, text) in [(1, "wire 配送"), (2, "手動 nudge")] {
+        assert_eq!(users[i]["isSynthetic"], true, "{}", users[i]);
+        assert_eq!(users[i]["message"]["content"][0]["text"], text);
+    }
+}
+
+#[tokio::test]
+async fn vp_rename_reaches_engine_once_and_echo_does_not_loop() {
+    let rig = Rig::new("push").await;
+    rig.start().await;
+    let before = rig.notified();
+    rig.call("session_set_title", json!({"session": 1, "title": "設計"}))
+        .await;
+    rig.until("rename 1 回", |r| r.renames().len() == 1).await;
+    rig.settle().await;
+    assert_eq!(rig.renames(), ["設計"], "往復は 1 回で収束する");
+    assert_eq!(rig.notified(), before, "自分の echo で再投影しない");
+
+    // 同名の再設定は engine に送らず、解除も送らない（CLI は空の title を拒否する）。
+    rig.call("session_set_title", json!({"session": 1, "title": "設計"}))
+        .await;
+    rig.call("session_set_title", json!({"session": 1, "title": null}))
+        .await;
+    rig.settle().await;
+    assert_eq!(rig.renames(), ["設計"]);
+    assert_eq!(rig.entry().title, None);
+}
+
+#[tokio::test]
+async fn auto_title_reaches_engine_and_echo_keeps_auto_origin() {
+    let rig = Rig::new("auto").await;
+    rig.start().await;
+    rig.call(
+        "session_auto_title",
+        json!({"session": 1, "stage": "apply", "proposed": "設計の相談"}),
+    )
+    .await;
+    rig.until("rename 1 回", |r| r.renames().len() == 1).await;
+    rig.settle().await;
+    let entry = rig.entry();
+    assert_eq!(rig.renames(), [entry.title.clone().unwrap()]);
+    assert_eq!(
+        entry.title_origin,
+        Some(TitleOrigin::Auto),
+        "echo で Manual に昇格させると、以後の自動命名が止まる"
+    );
+}
+
+/// GUI chat のターン完了で走る裏の自動命名も、同じ host に届く。
+#[tokio::test]
+async fn background_naming_handle_pushes_saved_title() {
+    use crate::repo::session_title_watcher::{SessionTitleHandle, SessionTitleTarget};
+    let rig = Rig::new("bg").await;
+    rig.start().await;
+    let handle = SessionTitleHandle::for_session(
+        SessionTitleTarget {
+            state_dir: crate::config::vp_state_dir(),
+            repo: "bg".into(),
+            lane: "lead".into(),
+            default_agent: "claude".into(),
+            session: 1,
+            cwd: None,
+        },
+        None,
+    );
+    let engine = rig
+        .state
+        .lane_pool
+        .read()
+        .await
+        .claude_live_config_handle(&rig.addr, 1)
+        .unwrap();
+    handle.bind_engine(engine);
+    handle.apply_proposed_title("裏の命名", false, false).await;
+    rig.until("rename 1 回", |r| r.renames().len() == 1).await;
+    assert_eq!(rig.renames(), ["裏の命名"]);
+}
+
+#[tokio::test]
+async fn engine_rename_updates_registry_once_and_is_not_sent_back() {
+    let rig = Rig::new("pull").await;
+    rig.start().await;
+    let before = rig.notified();
+    for _ in 0..2 {
+        rig.call("conversation_submit", json!({"prompt": "/rename 調査"}))
+            .await;
+    }
+    rig.until("registry 反映", |r| {
+        r.entry().title.as_deref() == Some("調査")
+    })
+    .await;
+    rig.settle().await;
+    assert_eq!(rig.entry().title_origin, Some(TitleOrigin::Manual));
+    assert_eq!(rig.notified(), before + 1, "同名の 2 通目は変更なし");
+    assert_eq!(rig.renames(), Vec::<String>::new(), "engine へ送り返さない");
+}
+
+/// resume 直後の frame は変更ではなく現在値の申告。休眠中に VP で変えた名前を古い名前で潰さない。
+#[tokio::test]
+async fn name_changed_while_dormant_wins_over_startup_frame() {
+    let rig = Rig::new("wake").await;
+    session_registry::set_title("wake", "lead", "claude", Some(1), Some("新しい名前")).unwrap();
+    std::fs::write(rig.dir.join("startup-title"), "古い名前").unwrap();
+    rig.start().await;
+    rig.until("起動時の同期", |r| r.renames().len() == 1).await;
+    rig.settle().await;
+    assert_eq!(rig.renames(), ["新しい名前"]);
+    assert_eq!(rig.entry().title.as_deref(), Some("新しい名前"));
+}
+
+/// VP で名前を解除した session を起こしても、engine に残る旧名で復活させない。
+#[tokio::test]
+async fn cleared_title_is_not_revived_by_startup_frame() {
+    let rig = Rig::new("clear").await;
+    std::fs::write(rig.dir.join("startup-title"), "古い名前").unwrap();
+    rig.start().await;
+    rig.settle().await;
+    assert_eq!(rig.entry().title, None);
+}
+
+/// VP の rename の処理前に engine 側で別名が付いても、両者は最後に処理された名前で一致する。
+#[tokio::test]
+async fn interleaved_engine_rename_converges_to_engine_final_name() {
+    let rig = Rig::new("race").await;
+    rig.start().await;
+    std::fs::write(rig.dir.join("interleave"), "割り込み").unwrap();
+    rig.call("session_set_title", json!({"session": 1, "title": "VP 側"}))
+        .await;
+    rig.until("rename 1 回", |r| r.renames().len() == 1).await;
+    rig.settle().await;
+    assert_eq!(rig.renames(), ["VP 側"]);
+    assert_eq!(rig.entry().title.as_deref(), Some("VP 側"));
+}
+
+#[tokio::test]
+async fn finished_engine_does_not_fail_registry_update() {
+    let rig = Rig::new("dead").await;
+    rig.start().await;
+    {
+        let mut pool = rig.state.lane_pool.write().await;
+        pool.drop_chat_engine(&rig.addr, Some(1));
+    }
+    rig.call(
+        "session_set_title",
+        json!({"session": 1, "title": "休眠中"}),
+    )
+    .await;
+    assert_eq!(rig.entry().title.as_deref(), Some("休眠中"));
+}
