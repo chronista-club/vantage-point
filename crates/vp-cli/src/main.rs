@@ -132,6 +132,10 @@ enum Commands {
     #[command(subcommand)]
     Auth(commands::auth::AuthCommands),
 
+    /// Remote World（LAN / Tailscale 越しの接続）— `vp remote status` / `pair` / `revoke`
+    #[command(subcommand)]
+    Remote(commands::remote::RemoteCommands),
+
     /// Window screenshot — vp-app window を PNG 保存 (canonical screenshot 機構)
     #[command(alias = "screenshot")]
     Shot {
@@ -511,6 +515,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::auth::execute(cmd))
         }
+        Commands::Remote(cmd) => commands::remote::execute(cmd),
         Commands::Shot {
             output,
             window,

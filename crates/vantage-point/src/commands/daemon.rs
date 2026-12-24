@@ -510,6 +510,10 @@ fn status() -> Result<()> {
                 if let Some(hub) = json.get("hub").and_then(|v| v.as_str()) {
                     println!("  Hub: {}", hub);
                 }
+                match super::remote::from_health(&json) {
+                    Some(info) => super::remote::print_info(&info),
+                    None => println!("  Remote QUIC: 停止中"),
+                }
             }
             if let Some(processes) = crate::daemon_client::list_processes_blocking() {
                 println!("  Processes: {}", processes.len());

@@ -51,6 +51,8 @@ pub struct DaemonState {
     pub actor_registry: Arc<RwLock<crate::capability::ActorRegistry>>,
     pub(crate) link: Arc<crate::daemon::link::LinkHub>,
     pub usage: Arc<crate::usage::UsageService>,
+    /// Remote World listener が待ち受けている間だけ値を持つ。
+    pub(crate) remote: super::remote::RemoteInfoCell,
 }
 
 impl Default for DaemonState {
@@ -86,6 +88,7 @@ impl Default for DaemonState {
             actor_registry: Arc::new(RwLock::new(crate::capability::ActorRegistry::new())),
             link: Arc::new(crate::daemon::link::LinkHub::new()),
             usage: Arc::new(crate::usage::UsageService::inert()),
+            remote: Default::default(),
         }
     }
 }
@@ -169,6 +172,7 @@ impl DaemonState {
             actor_registry: a.actor_registry,
             link: Arc::new(crate::daemon::link::LinkHub::new()),
             usage: a.usage,
+            remote: Default::default(),
         }
     }
 }
@@ -1518,8 +1522,32 @@ pub fn prepare_state_dir_on_boot() {
 
 /// ⚠️ disk state の整え（[`prepare_state_dir_on_boot`]）はここでは**やらない** — 呼び手が
 /// 本関数を `tokio::spawn` するため、repo 起動と並走して race になる。
+/// credential なしの面なので loopback にだけ bind する（LAN からは `remote` の認証必須 listener へ）。
+/// `[::1]` は CLI / vp-app / watchdog の接続先なので必須、`127.0.0.1` は IPv4 で繋ぐ client 用。
+async fn bind_loopback_quic(
+    server: &Arc<ProtocolServer>,
+    port: u16,
+) -> anyhow::Result<(QuicServer, Option<QuicServer>)> {
+    let build = || {
+        QuicServer::builder(server.clone())
+            .cert_source(CertSource::dev_localhost())
+            .build()
+    };
+    let mut v6 = build();
+    v6.bind(&format!("[::1]:{port}")).await?;
+    let port = v6.local_addr().map_or(port, |addr| addr.port());
+    let mut v4 = build();
+    let v4 = match v4.bind(&format!("127.0.0.1:{port}")).await {
+        Ok(()) => Some(v4),
+        Err(e) => {
+            tracing::warn!("127.0.0.1:{port} の QUIC bind 失敗（[::1] のみで継続）: {e}");
+            None
+        }
+    };
+    Ok((v6, v4))
+}
+
 pub async fn start_daemon_server(state: Arc<DaemonState>, port: u16) {
-    let addr = format!("[::]:{}", port);
     let server =
         ProtocolServer::with_identity("vp-daemon", env!("CARGO_PKG_VERSION"), "vantage-point");
 
@@ -1573,23 +1601,33 @@ pub async fn start_daemon_server(state: Arc<DaemonState>, port: u16) {
     register_daemon_channels(&server, &state).await;
 
     // listen は内部で cert なし固定の QuicServer::new() を使うので、CertSource 明示には builder が要る。
-    tracing::info!("Daemon Unison QUIC サーバー起動: {}", addr);
-    let server = Arc::new(server);
-    let mut quic = QuicServer::builder(server)
-        .cert_source(CertSource::dev_localhost())
-        .build();
-    if let Err(e) = quic.bind(&addr).await {
-        tracing::error!("Daemon Unison サーバー bind 失敗: {}", e);
-        return;
-    }
-    tracing::info!("Daemon Unison QUIC listening on {:?}", quic.local_addr());
+    let (v6, v4) = match bind_loopback_quic(&Arc::new(server), port).await {
+        Ok(bound) => bound,
+        Err(e) => {
+            tracing::error!("Daemon Unison サーバー bind 失敗: {}", e);
+            return;
+        }
+    };
+    tracing::info!(
+        "Daemon Unison QUIC listening on {:?} / {:?}",
+        v6.local_addr(),
+        v4.as_ref().and_then(|q| q.local_addr())
+    );
     // quic.start() は永久 block するため watchdog は別 task で並走させる。
     tokio::spawn(quic_liveness_watchdog(port));
     tokio::spawn(crate::conversation::vpcode_catalog::refresh_loop());
     tokio::spawn(crate::daemon::scratch_gc::run_loop());
-    if let Err(e) = quic.start().await {
-        tracing::error!("Daemon Unison サーバーエラー: {}", e);
-    }
+    let serve = async |quic: &QuicServer| {
+        if let Err(e) = quic.start().await {
+            tracing::error!("Daemon Unison サーバーエラー: {}", e);
+        }
+    };
+    // 同じ task で回す（呼び出し側の abort で両方止まる）。
+    tokio::join!(serve(&v6), async {
+        if let Some(v4) = &v4 {
+            serve(v4).await;
+        }
+    });
 }
 
 pub(crate) async fn register_usage_channel(
@@ -2501,6 +2539,29 @@ mod tests {
         assert_eq!(resp["version"], env!("CARGO_PKG_VERSION"));
         assert!(resp["started_at"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(resp["auth_targets"].is_object());
+    }
+
+    #[tokio::test]
+    async fn local_quic_needs_no_credential_on_both_loopbacks() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let state = build_test_daemon_state().await;
+        let server = Arc::new(ProtocolServer::new());
+        register_daemon_channels(&server, &state).await;
+        let (v6, v4) = bind_loopback_quic(&server, 0).await.unwrap();
+        let v4 = v4.expect("IPv4 loopback");
+        let addrs = [v6.local_addr().unwrap(), v4.local_addr().unwrap()];
+        assert_eq!(addrs[0].port(), addrs[1].port());
+        tokio::spawn(async move { tokio::join!(v6.start(), v4.start()) });
+        for addr in addrs {
+            assert!(addr.ip().is_loopback(), "LAN に bind しない: {addr}");
+            let client = unison::ProtocolClient::insecure_localhost().unwrap();
+            client.connect(&format!("quic://{addr}")).await.unwrap();
+            let channel = client.open_channel("daemon-control").await.unwrap();
+            let _: serde_json::Value = channel
+                .request("lanes/list", &serde_json::json!({}))
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

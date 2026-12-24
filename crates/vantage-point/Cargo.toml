@@ -133,6 +133,13 @@ socket2 = { version = "0.6", features = ["all"] }
 # TLS (QUIC サーバーの CryptoProvider 初期化用)
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
+# Remote World listener（docs/design/103-remote-world-auth.md）
+# jsonwebtoken は surrealdb と同じ版・同じ aws-lc backend に揃える（backend が 2 つ有効だと実行時に panic する）。
+jsonwebtoken = { version = "10.4", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+if-addrs = "0.15"
+
 # PTY (pseudo-terminal) for shell sessions
 portable-pty = "0.9"
 
@@ -191,6 +198,8 @@ windows = { version = "0.62", features = [
 # shutdown の期限テストを実時間ではなく仮想時間で進める。
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.27.0"
+# 署名側（test の IdP）だけが PEM を読む
+jsonwebtoken = { version = "10.4", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 # 棚卸し 項目 8 / 8-2: ConversationEvent の TS 型を生成（test 時のみ）。出力先は workspace の
 # `.cargo/config.toml` の TS_RS_EXPORT_DIR（= crates/vp-app）相対で `webview/src/generated/`。
 ts-rs = { version = "12", features = ["serde-compat"] }

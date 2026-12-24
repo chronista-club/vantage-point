@@ -122,7 +122,7 @@ pub(crate) fn admit(peer: SocketAddr, origin: Option<&str>) -> Result<(), Reject
 }
 
 /// dual-stack listener は IPv4 client を v4-mapped `::ffff:127.x.x.x` で見せる。これを忘れると Chrome からの接続が全部落ちる。
-fn is_loopback(ip: IpAddr) -> bool {
+pub(crate) fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {

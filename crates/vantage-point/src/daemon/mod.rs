@@ -11,6 +11,7 @@ pub mod machine_capabilities;
 pub mod process;
 pub mod protocol;
 pub mod pty_slot;
+pub(crate) mod remote;
 pub mod scratch_gc;
 pub mod server;
 pub(crate) mod term_modes;

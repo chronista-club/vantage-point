@@ -58,6 +58,9 @@ pub struct HealthResponse {
     pub idle_timeout_minutes: u64,
     /// `+` メニューの非表示枠と ⌘D の起動先。設定ページを開かなくても vp-app が起動直後から使えるように載せる。
     pub new_pane: crate::settings_file::NewPaneEffective,
+    /// Remote World listener が待ち受けている時だけ。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::daemon::remote::RemoteInfo>,
 }
 
 pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
@@ -150,6 +153,7 @@ pub(crate) async fn build_health_response(state: &DaemonState) -> HealthResponse
         actions_sidebar_error: actions_snapshot.sidebar_error,
         actions_error: actions_snapshot.error,
         actions_imported: actions_snapshot.imported,
+        remote: state.remote.get().cloned(),
     }
 }
 

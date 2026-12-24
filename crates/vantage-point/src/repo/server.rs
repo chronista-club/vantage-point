@@ -663,6 +663,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     let world_dir = crate::resolve::world_dir();
     crate::world::seed_context(std::path::Path::new(&world_dir))?;
     control_channels.start(&world_dir).await?;
+    let remote_listener = crate::daemon::remote::start(&daemon_state, port).await;
     let daemon_handle = tokio::spawn(crate::daemon::server::start_daemon_server(
         daemon_state,
         port,
@@ -679,7 +680,11 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .as_ref()
             .map(|w| w.as_str().to_string())
             .unwrap_or_default();
-        let endpoints = crate::node::endpoint::local_advertised_endpoints(port);
+        // local port は loopback 専用なので、外から届く Remote listener の port だけを広告する。
+        let endpoints = remote_listener
+            .as_ref()
+            .map(|r| crate::node::endpoint::local_advertised_endpoints(r.info.port))
+            .unwrap_or_default();
 
         let wire_store = wiremsg_store.clone();
         let wire_notifier = wire_notifier.clone();
@@ -834,6 +839,9 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     serve_with_cleanup(listener, app, shutdown_token_clone, async move {
         // HTTP の受付・drain が終わってから MIDI を解放し、遅い actor/repo cleanup に進む。
         daemon_handle.abort();
+        if let Some(remote) = remote_listener {
+            remote.shutdown().await;
+        }
         #[cfg(feature = "midi")]
         if let Some(task) = midi_task_for_shutdown {
             task.shutdown().await;
@@ -949,6 +957,21 @@ async fn spawn_lane_lifecycle_monitor(
         .map_err(anyhow::Error::msg)
 }
 
+/// credential なしの HTTP（health は ACTIONS の本文を含み、shutdown は daemon を止める）を LAN に見せない。
+/// bind を loopback に絞ると、先に loopback を取った別プロセスがいるだけで daemon が起動できなくなるので、peer で断る。
+async fn reject_non_loopback(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !crate::daemon::link::is_loopback(peer.ip()) {
+        tracing::warn!("loopback 以外からの HTTP を拒否: {peer}");
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
 /// cleanup の待機中に新しい HTTP 操作を受け付けないよう、serve の終了を先に待つ。
 async fn serve_with_cleanup(
     listener: tokio::net::TcpListener,
@@ -959,7 +982,8 @@ async fn serve_with_cleanup(
     // `/link` が peer address で loopback を判定するため ConnectInfo を全 route に載せる
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app.layer(axum::middleware::from_fn(reject_non_loopback))
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown.cancelled().await;
@@ -1261,6 +1285,43 @@ mod tests {
             StatusCode::NOT_FOUND,
             "無い route は 404 のまま"
         );
+    }
+
+    #[tokio::test]
+    async fn http_is_refused_for_non_loopback_peers() {
+        use axum::extract::connect_info::ConnectInfo;
+        use tower::ServiceExt;
+        for (peer, refused) in [
+            ("127.0.0.1:50000", false),
+            ("[::1]:50000", false),
+            ("[::ffff:127.0.0.1]:50000", false),
+            ("192.168.1.9:50000", true),
+            ("[::ffff:192.168.1.9]:50000", true),
+            ("100.100.1.2:50000", true),
+            ("[2001:db8::1]:50000", true),
+        ] {
+            for (method, uri) in [("GET", "/api/health"), ("POST", "/api/shutdown")] {
+                let mut req = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+                let status = daemon_router()
+                    .await
+                    .layer(axum::middleware::from_fn(reject_non_loopback))
+                    .oneshot(req)
+                    .await
+                    .unwrap()
+                    .status();
+                assert_eq!(
+                    status == axum::http::StatusCode::FORBIDDEN,
+                    refused,
+                    "{peer} {uri}: {status}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
