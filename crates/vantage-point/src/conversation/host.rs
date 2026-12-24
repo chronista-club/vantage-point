@@ -21,6 +21,7 @@ const INIT_REQUEST_ID: &str = "vp-init-1";
 const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+type ControlReceiver = oneshot::Receiver<Result<serde_json::Value, String>>;
 type PendingControlMap = HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>;
 /// catalog 到着や engine 側の改名など、lane 投影に出る値が変わった時の通知口。
 pub type ProjectionObserver = Arc<dyn Fn() + Send + Sync>;
@@ -126,15 +127,17 @@ struct TitleLink {
     label: String,
     sync: Mutex<TitleSync>,
     gate: tokio::sync::Mutex<()>,
+    on_adopted: Option<ProjectionObserver>,
 }
 
 impl TitleLink {
-    fn new(repo: &str, label: &str) -> Self {
+    fn new(repo: &str, label: &str, on_adopted: Option<ProjectionObserver>) -> Self {
         Self {
             repo: repo.to_string(),
             label: label.to_string(),
             sync: Mutex::default(),
             gate: tokio::sync::Mutex::default(),
+            on_adopted,
         }
     }
 
@@ -155,22 +158,39 @@ impl TitleLink {
         sync.begin_push(current)
     }
 
-    /// engine が名乗った名前を受ける。registry を書き換えたら true。
-    fn receive(&self, title: &str, startup: bool) -> bool {
-        use crate::lane::session_registry as registry;
+    fn finish_push(&self, accepted: bool) {
         let mut sync = self.sync();
-        if !sync.observe(title, startup) {
-            return false;
+        if let Some(title) = sync.finish_push(accepted) {
+            self.adopt(&title);
         }
+    }
+
+    /// engine が名乗った名前を受ける。
+    fn receive(&self, title: &str, startup: bool) {
+        let mut sync = self.sync();
+        if sync.observe(title, startup) {
+            self.adopt(title);
+        }
+    }
+
+    /// engine の名前を registry に書き、変わった時だけ投影を配る。呼び手は `sync` の lock を持ったまま呼ぶ
+    /// （判断と書き込みの間に [`Self::begin_push`] を挟ませない）。
+    fn adopt(&self, title: &str) {
+        use crate::lane::session_registry as registry;
         let (lane, key) = registry::parse_session_label(&self.label);
-        registry::adopt_engine_title(&self.repo, lane, "claude", key, title).unwrap_or_else(|e| {
-            tracing::warn!(
+        match registry::adopt_engine_title(&self.repo, lane, "claude", key, title) {
+            Ok(true) => {
+                if let Some(notify) = &self.on_adopted {
+                    notify();
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
                 "Claude 側の session 名を registry に書けず（repo={}, lane={}）: {e}",
                 self.repo,
                 self.label
-            );
-            false
-        })
+            ),
+        }
     }
 }
 
@@ -207,7 +227,11 @@ impl ClaudeConfigHandle {
         .await;
     }
 
-    async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    /// request を書き、応答の受け口を返す。受け口は process の終了でも解放される。
+    async fn begin_control(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<(String, ControlReceiver), String> {
         if self.is_finished() {
             return Err("Claude engine が終了しました".to_string());
         }
@@ -237,6 +261,11 @@ impl ClaudeConfigHandle {
                 .remove(&request_id);
             return Err(format!("Claude への設定送信に失敗: {e}"));
         }
+        Ok((request_id, rx))
+    }
+
+    async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let (request_id, rx) = self.begin_control(request).await?;
         match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("Claude engine が終了しました".to_string()),
@@ -295,13 +324,15 @@ impl ClaudeConfigHandle {
             let Some(title) = self.title.begin_push() else {
                 return;
             };
-            let result = self
-                .send_control(serde_json::json!({
-                    "subtype": "rename_session",
-                    "title": title,
-                }))
-                .await;
-            self.title.sync().finish_push(result.is_ok());
+            let request = serde_json::json!({ "subtype": "rename_session", "title": title });
+            // 誰も結果を待たないので timeout を置かない。先に諦めると、遅れて届く echo を人の改名と取り違える。
+            let result = match self.begin_control(request).await {
+                Ok((_, rx)) => rx
+                    .await
+                    .unwrap_or_else(|_| Err("Claude engine が終了しました".to_string())),
+                Err(e) => Err(e),
+            };
+            self.title.finish_push(result.is_ok());
             if let Err(e) = result {
                 tracing::debug!(
                     "conversation: session 名を Claude へ渡せず（registry は更新済み）: {e}"
@@ -513,7 +544,11 @@ impl ClaudeHost {
             Arc::new(Mutex::new(HashMap::new()));
         let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_gate = Arc::new(tokio::sync::Mutex::new(()));
-        let title = Arc::new(TitleLink::new(&config.repo, &config.lane));
+        let title = Arc::new(TitleLink::new(
+            &config.repo,
+            &config.lane,
+            on_projection.clone(),
+        ));
         let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
         let (init_ready_tx, init_ready) = watch::channel(false);
         let exited = Arc::new(AtomicBool::new(false));
@@ -576,11 +611,7 @@ impl ClaudeHost {
                 if let Some(name) = title_changed(&line) {
                     // `initialize` の応答も同じ stdout に載るので、この判定は行順で決まる。
                     let startup = !*init_ready_tx.borrow();
-                    if pump_title.receive(&name, startup)
-                        && let Some(notify) = on_projection.as_ref()
-                    {
-                        notify();
-                    }
+                    pump_title.receive(&name, startup);
                     continue;
                 }
                 crate::usage::passive::observe_claude_line(&line);

@@ -29,8 +29,13 @@ while IFS= read -r line; do
     *'"subtype":"rename_session"'*)
       t=$(printf '%s\n' "$line" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')
       if [ -f '@DIR@/interleave' ]; then frame "$(cat '@DIR@/interleave')"; rm '@DIR@/interleave'; fi
+      if [ -f '@DIR@/reject' ]; then
+        printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"rejected"}}\n' "$rid"
+        continue
+      fi
       frame "$t"
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'"text":"die"'*) exit 0 ;;
     *'/rename '*)
       frame "$(printf '%s\n' "$line" | sed -n 's/.*\/rename \([^"]*\)".*/\1/p')" ;;
   esac
@@ -315,14 +320,48 @@ async fn interleaved_engine_rename_converges_to_engine_final_name() {
 async fn finished_engine_does_not_fail_registry_update() {
     let rig = Rig::new("dead").await;
     rig.start().await;
-    {
-        let mut pool = rig.state.lane_pool.write().await;
-        pool.drop_chat_engine(&rig.addr, Some(1));
-    }
+    let engine = {
+        let pool = rig.state.lane_pool.read().await;
+        pool.claude_live_config_handle(&rig.addr, 1).unwrap()
+    };
+    rig.call("conversation_submit", json!({"prompt": "die"}))
+        .await;
+    rig.until("process の終了", |_| engine.is_finished()).await;
+    // slot が残ったまま（idle 回収の前）と、回収された後。
+    rig.call(
+        "session_set_title",
+        json!({"session": 1, "title": "終了後"}),
+    )
+    .await;
+    assert_eq!(rig.entry().title.as_deref(), Some("終了後"));
+    rig.state
+        .lane_pool
+        .write()
+        .await
+        .drop_chat_engine(&rig.addr, Some(1));
     rig.call(
         "session_set_title",
         json!({"session": 1, "title": "休眠中"}),
     )
     .await;
     assert_eq!(rig.entry().title.as_deref(), Some("休眠中"));
+}
+
+/// 拒否されても呼び出しは成功し、registry は engine に残った名前へ 1 回だけ揃う。
+#[tokio::test]
+async fn rejected_rename_settles_on_name_left_in_engine() {
+    let rig = Rig::new("reject").await;
+    rig.start().await;
+    let before = rig.notified();
+    std::fs::write(rig.dir.join("interleave"), "割り込み").unwrap();
+    std::fs::write(rig.dir.join("reject"), "").unwrap();
+    rig.call("session_set_title", json!({"session": 1, "title": "VP 側"}))
+        .await;
+    rig.until("engine の名前", |r| {
+        r.entry().title.as_deref() == Some("割り込み")
+    })
+    .await;
+    rig.settle().await;
+    assert_eq!(rig.renames(), ["VP 側"], "再送を連鎖させない");
+    assert_eq!(rig.notified(), before + 1);
 }

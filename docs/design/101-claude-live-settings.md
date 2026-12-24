@@ -48,15 +48,15 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 | engine → VP | `{"type":"system","subtype":"session_title_changed","title":…,"session_id":…}` | rename 1 回につき 1 通で、`control_response` より前に届く。同名でも毎回届く。`/rename` でも届く。CLI の AI 生成 title では出ない（CLI 内の schema 説明） |
 | engine → VP（起動時） | 同上 | 名前を持つ会話を `--resume` すると、`initialize` の応答より前に現在値が届く |
 
-- **VP → engine は reconcile**（`ClaudeConfigHandle::sync_title`）。変更した値を渡すのではなく、送る直前に registry を読み、engine が最後に名乗った名前と違うときだけ `rename_session` を送る。呼ぶのは、registry の名前を書いた後（`session_set_title` / 自動命名 / handoff の種まき）と、`ClaudeHost` の起動時（休眠中の変更を渡す）。host ごとに直列化し、結果を待たずに裏で行うので、休眠中・終了済み・拒否・timeout でも registry の更新は成功する。
+- **VP → engine は reconcile**（`ClaudeConfigHandle::spawn_title_sync`）。変更した値を渡すのではなく、送る直前に registry を読み、engine が最後に名乗った名前と違うときだけ `rename_session` を送る。呼ぶのは、registry の名前を書いた後（`session_set_title` / 自動命名 / handoff の種まき）と、`ClaudeHost` の起動時（休眠中の変更を渡す）。host ごとに直列化し、結果を待たずに裏で行うので、休眠中・終了済み・拒否でも `session_set_title` 等の registry 更新は成功する。timeout は置かない（先に諦めると、遅れて届く echo を人の改名と取り違える）。応答待ちは process の終了でも解ける。
 - **engine → VP** は registry に `Manual` として書き、`projection_notify` で lane 投影を配信する（自動命名の完了と同じ通知口）。engine の別名は人が `/rename` で付けたものなので、既存の Manual 名も上書きする。
 - **収束の規則**（`TitleSync`、純粋関数）:
-  - 送信中の名前と同じ frame は自分の echo。registry にも投影にも触らない。`Auto` の名前を echo で `Manual` に昇格させると自動命名が止まるため、「同じ名前を書き直す」もしない。
+  - 送信中に届いた frame では何も書かない。名前の文字列だけでは自分の echo と人の改名を区別できないため、応答で送信が閉じた時に、最後に見えた名前だけで決める。送った名前なら何もしない。違う名前（echo の後の改名、または拒否されて engine に残った名前）なら registry に書く。
+  - 同じ名前は書き直さない。`Auto` を `Manual` に変えると自動命名が止まる。
   - engine が前回名乗った名前と同じ frame は変更ではない。
-  - 送信中に届いた別名は書かない。CLI はその後で VP の名前を処理するので、両者は VP の名前で一致する。
   - `initialize` の応答より前の frame は、覚えるだけで registry に書かない。書くと、休眠中に VP で変えた名前や解除した名前が古い名前に戻る。
   - engine から受けた名前をきっかけに `rename_session` を送ることはない。
-- **揃わないもの**: VP での解除は engine に伝わらない（CLI に名前を消す口が無い）。TUI で `/rename` した名前は、その会話を GUI で起こしても VP に取り込まない。
+- **揃わないもの**: VP での解除は engine に伝わらない（CLI に名前を消す口が無い）。TUI で `/rename` した名前は、その会話を GUI で起こしても VP に取り込まない。engine 側で付いた 80 文字超の名前は、VP では先頭 80 文字になる（engine へは送り返さない）。
 
 ## やってはいけない
 
