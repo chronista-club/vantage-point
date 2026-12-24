@@ -157,7 +157,7 @@ private struct SettingsView: View {
                     let isActive = account.id == store.activeAccountID
                     Button { Task { await store.switchAccount(account.id) } } label: {
                         HStack {
-                            Text(account.label).foregroundStyle(.primary)
+                            Text(account.label).foregroundStyle(Color.primary)
                             Spacer()
                             if isActive { Image(systemName: "checkmark").accessibilityHidden(true) }
                         }
