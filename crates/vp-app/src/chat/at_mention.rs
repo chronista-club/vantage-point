@@ -13,7 +13,7 @@ pub const MAX_VISIBLE_AT_ITEMS: usize = 12;
 /// caret の位置で入力中の `@` の語。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtToken {
-    /// 確定時に置き換える範囲（byte）。caret の後ろに続く path の残りも含む。
+    /// 確定時に置き換える範囲（byte）。
     pub range: Range<usize>,
     pub query: String,
 }
@@ -35,14 +35,13 @@ fn closing_quote_end(text: &str, open: usize, caret: usize) -> Option<usize> {
 }
 
 /// caret 直前の `@` の語を取り出す。`@` は文頭か空白の直後だけ（メールアドレスでは開かない）。
-/// 空白を含む path は CLI と同じく `@"…"` と書く。閉じ引用符があればそこまで、無ければ path の
-/// 続きと言える ASCII の連なりまでを置き換える（分かち書きしない日本語の本文を消さない）。
+/// 空白を含む path は CLI と同じく `@"…"` と書く。閉じ引用符があればそこまでを置き換える。
+///
+/// それ以外は caret の後ろを置き換えない。path の残りか、`@` を差し込んだ先の本文かは文字列から決められず、
+/// 間違えると利用者の文が消える。
 #[must_use]
 pub fn at_token(text: &str, caret: usize) -> Option<AtToken> {
     let before = text.get(..caret)?;
-    let word_end = text[caret..]
-        .find(|c: char| !(c.is_ascii_alphanumeric() || "/._-+".contains(c)))
-        .map_or(text.len(), |i| caret + i);
     let starts_word = |at: usize| {
         text[..at]
             .chars()
@@ -56,7 +55,7 @@ pub fn at_token(text: &str, caret: usize) -> Option<AtToken> {
         && !before[start + 2..].contains('"')
     {
         return Some(AtToken {
-            range: start..closing_quote_end(text, start + 2, caret).unwrap_or(word_end),
+            range: start..closing_quote_end(text, start + 2, caret).unwrap_or(caret),
             query: before[start + 2..].to_string(),
         });
     }
@@ -70,7 +69,7 @@ pub fn at_token(text: &str, caret: usize) -> Option<AtToken> {
         return None;
     }
     Some(AtToken {
-        range: start..word_end,
+        range: start..caret,
         query: query.to_string(),
     })
 }
@@ -264,15 +263,15 @@ mod tests {
     }
 
     #[test]
-    fn token_covers_the_rest_of_the_word_after_the_caret() {
-        assert_eq!(token("@src/m|ain.rs を"), some("@src/main.rs", "src/m"));
-        assert_eq!(
-            token("@ma|を直して"),
-            some("@ma", "ma"),
-            "続く本文は語に入れない"
-        );
-        assert_eq!(token("@a| @b"), some("@a", "a"));
+    fn text_after_the_caret_is_never_part_of_the_word() {
+        for rest in ["を直して", "the bug", "ain.rs を", " @b"] {
+            assert_eq!(token(&format!("@ma|{rest}")), some("@ma", "ma"), "{rest}");
+        }
         assert_eq!(token("@a @b|"), some("@b", "b"));
+        assert_eq!(
+            accept("fix @ma|the bug", "src/main.rs"),
+            "fix @src/main.rs the bug"
+        );
     }
 
     #[test]
@@ -333,10 +332,13 @@ mod tests {
 
     /// 語が変われば文字列も変わる、ふつうの打鍵。
     fn typed(st: &mut AtMentionState, token: Option<AtToken>) -> Option<String> {
-        let text = token.as_ref().map_or_else(String::new, |t| {
-            format!("{}@{}", " ".repeat(t.range.start), t.query)
-        });
-        st.observe_text(&text);
+        if let Some(t) = &token {
+            let head = " ".repeat(t.range.start);
+            st.observe_text(&head);
+            st.observe_text(&format!("{head}@{}", t.query));
+        } else {
+            st.observe_text("");
+        }
         st.sync(token)
     }
 
