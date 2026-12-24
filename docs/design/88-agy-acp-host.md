@@ -610,7 +610,8 @@ Todo `mem_1Ci643BppxAnuEECunmb9X`。wire の形の実測表と共有 host の口
 
 - ヘッダの「Fork」: 最新の位置から
 - 応答の見出しの右の「ここから Fork」: その応答を含む turn の直後から。同じ turn の応答はどれを選んでも
-  同じ場所で分岐するので、**turn の最後の応答にだけ**出す。turn の最中は出さない
+  同じ場所で分岐するので、**turn の最後の応答にだけ**出す。turn の最中は出さない。画面は発話ごとに turn を
+  区切るので、途中で steer した turn では、前の応答から分岐しても steer の後まで写る可能性がある（未確認）
 
 | 分岐先 | 手順 |
 |---|---|
@@ -620,12 +621,19 @@ Todo `mem_1Ci643BppxAnuEECunmb9X`。wire の形の実測表と共有 host の口
 - **Sub-lane へは、生きている process で分岐しない**。別の `cwd` への分岐を頼むと、元の会話と新しい会話の
   両方の prompt に、相手の worktree が作業 root として残る（実測。`session/close` でも、load し直しても消えない）。
   分岐先の agent が元の worktree を編集する事故につながる
+- **Sub-lane へは、押した時点の最後の応答の id に固定して分岐する**。worktree の用意（fetch・submodule・
+  post-setup）の間も元の chat には発言できる。「最新」のまま頼むと、その間の往復や、答えの途中の発話まで写る。
+  id を指定した分岐は、応答の途中でも位置がずれない（実測）。最後の発話に本文の応答が無い時（途中で止めた等）は
+  断り、前の応答の「ここから Fork」を案内する
 - **会話 id を記録してから公開する**。逆だと、GUI が会話 id の無い session の engine を起こし、新規の会話で
   上書きし得る
 - 分岐に失敗したら、作った worktree と lane を取り消す（`wip/<slug>` の branch は残る。自動の名前は、
   残った branch を避けて次の番号になる）
 - 名前を省くと `<元の lane>-fork`、使われていれば `-fork-2` から。lead からは `chat-fork`
-- 応答の途中の会話、console（tui）で開いている会話、agy 以外の会話は断る
+- 押した時に応答の途中の会話、console（tui）で開いている会話、agy 以外の会話は断る。止まっていた engine を
+  起こしたら元の会話を開けず、新規の会話に替わっていた時も断る
+- 分岐先の engine が、分岐した会話を load できなかった時は、ほかの agy の session と同じ扱いになる
+  （新規の会話に替わり、chat に `Notice` が出る。§8.3）。元の会話は残っているので、もう一度分岐できる
 - **写らないもの**: 元の worktree の未 commit の変更。Sub-lane の起点は通常の作成と同じ（`base-ref`）
 
 応答の id は、共有 host の `MessageAnchor`（本文の前に 1 件）で届く。履歴の控えにも入るので、chat を

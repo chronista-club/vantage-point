@@ -611,6 +611,20 @@ impl AcpConfigHandle {
         })
     }
 
+    /// 最後の turn の、最後の応答の id。その turn に本文の応答が無ければ None。会話の確定まで待つ。
+    pub(crate) async fn latest_reply_id(&self) -> Result<Option<String>, String> {
+        let history = self.host.history().await.map_err(|e| e.to_string())?;
+        Ok(history
+            .events
+            .into_iter()
+            .rev()
+            .take_while(|e| !matches!(e, ConversationEvent::UserMessage { .. }))
+            .find_map(|e| match e {
+                ConversationEvent::MessageAnchor { message_id } => Some(message_id),
+                _ => None,
+            }))
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.host.is_busy()
     }

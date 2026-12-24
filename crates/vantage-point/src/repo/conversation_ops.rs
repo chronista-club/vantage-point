@@ -578,12 +578,15 @@ pub(crate) async fn handle_conversation_session_fork(
     }
 }
 
-async fn fork_to_session(
+/// 分岐元の chat の engine。止まっていれば起こし、分岐したい会話を開いていることを確かめる。
+///
+/// 起こした engine が会話を読み込めないと、新規の会話に切り替わる（chat に `Notice` が出る）。
+/// そのまま分岐すると、空の会話を「分岐した」と見せてしまう。
+async fn fork_source(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
     source: &crate::repo::lane::pool::ResolvedSession,
-    message_id: Option<&str>,
-) -> Result<crate::lane::session_registry::SessionKey, String> {
+) -> Result<(crate::conversation::AcpConfigHandle, Option<String>), String> {
     let handle = {
         let mut pool = state.lane_pool.write().await;
         pool.ensure_chat_engine_reported(addr, Some(source.key), &state.topic_router)
@@ -591,6 +594,30 @@ async fn fork_to_session(
             .map_err(|e| e.to_string())?;
         pool.intent_config_handle(crate::conversation::EngineKind::Agy, addr, source.key)?
     };
+    let latest_reply = handle.latest_reply_id().await?;
+    let opened = state
+        .lane_pool
+        .read()
+        .await
+        .resolve_chat_session(addr, Some(source.key))
+        .map_err(|e| e.to_string())?
+        .conversation;
+    if source.conversation.is_some() && opened != source.conversation {
+        return Err("元の会話を開けず、新しい会話に切り替わりました。分岐していません".into());
+    }
+    if handle.is_busy() {
+        return Err("応答の途中です。終わってから分岐してください".into());
+    }
+    Ok((handle, latest_reply))
+}
+
+async fn fork_to_session(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    source: &crate::repo::lane::pool::ResolvedSession,
+    message_id: Option<&str>,
+) -> Result<crate::lane::session_registry::SessionKey, String> {
+    let (handle, _) = fork_source(state, addr, source).await?;
     let conversation = handle.fork(message_id).await?;
     let key = state
         .lane_pool
@@ -610,28 +637,27 @@ async fn fork_to_lane(
     message_id: Option<String>,
     name: Option<String>,
 ) -> Result<crate::repo::lane::LaneInfo, String> {
-    use crate::conversation::{AcpEngine, AcpHostConfig, EngineKind};
+    use crate::conversation::{AcpEngine, AcpHostConfig};
     use crate::repo::lane::lifecycle::{ForkSeed, build_create_lane_req, create_forked_sub};
 
     let conversation = source
         .conversation
         .clone()
         .ok_or("まだ会話がありません。発言してから分岐してください")?;
-    let (busy, taken) = {
-        let pool = state.lane_pool.read().await;
-        let busy = pool
-            .intent_config_handle(EngineKind::Agy, addr, source.key)
-            .is_ok_and(|handle| handle.is_busy());
-        let taken: std::collections::HashSet<String> = pool
-            .list()
-            .into_iter()
-            .map(|lane| lane.address.name)
-            .collect();
-        (busy, taken)
-    };
-    if busy {
-        return Err("応答の途中です。終わってから分岐してください".into());
-    }
+    let (_, latest_reply) = fork_source(state, addr, source).await?;
+    // worktree を用意する間も、元の chat には発言できる。「最新」のまま頼むと、その分や答えの途中まで
+    // 写るので、押した時点の応答に固定する（id を指定した分岐は、応答の途中でも位置がずれない。実測）。
+    let message_id = message_id.or(latest_reply).ok_or(
+        "最後の発話に本文の応答がないため、分岐する位置を決められません。前の応答の「ここから Fork」を使ってください",
+    )?;
+    let taken: std::collections::HashSet<String> = state
+        .lane_pool
+        .read()
+        .await
+        .list()
+        .into_iter()
+        .map(|lane| lane.address.name)
+        .collect();
     let name = match name {
         Some(name) => name,
         None => {
@@ -664,7 +690,7 @@ async fn fork_to_lane(
                     additional_directories: Vec::new(),
                 },
                 conversation,
-                message_id,
+                Some(message_id),
             ))
         }),
     };
@@ -2804,6 +2830,66 @@ mod tests {
             agent.params_of("session/fork")[0]["_meta"]["jetbrains"]["air"]["fork"]["messageId"],
             "step-3"
         );
+
+        // Sub-lane への分岐は、頼んだ時点の最後の応答に固定する。後から会話が進んでも動かない。
+        let source_session = |key| {
+            let pool = state.lane_pool.clone();
+            let addr = addr.clone();
+            async move {
+                pool.read()
+                    .await
+                    .resolve_chat_session(&addr, Some(key))
+                    .unwrap()
+            }
+        };
+        let (handle, none) = super::fork_source(&state, &addr, &source_session(source).await)
+            .await
+            .unwrap();
+        assert_eq!(none, None, "応答がまだ無い");
+        let err = fork(serde_json::json!({"target": "lane"}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("本文の応答がない"), "{err}");
+        for (prompt, reply) in [("q1", Some("step-1")), ("q2", Some("step-4")), ("q3", None)] {
+            state
+                .lane_pool
+                .read()
+                .await
+                .submit_chat(&addr, Some(source), prompt, &[])
+                .await
+                .unwrap();
+            if let Some(id) = reply {
+                agent.update(serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk", "messageId": id,
+                    "content": {"type": "text", "text": "a"},
+                }));
+            }
+            while !agent
+                .params_of("session/prompt")
+                .iter()
+                .any(|p| p["prompt"][0]["text"] == prompt)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            agent.end_turn();
+            while handle.is_busy() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                handle.latest_reply_id().await.unwrap().as_deref(),
+                reply,
+                "前の turn の応答を最新と取り違えない（{prompt}）"
+            );
+        }
+
+        // engine が別の会話を開いていたら、その会話を分岐しない。
+        let mut stale = source_session(source).await;
+        stale.conversation = Some("lost-1".into());
+        let err = super::fork_source(&state, &addr, &stale)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("新しい会話に切り替わりました"), "{err}");
 
         // 断る場面では、session を増やさない。
         let before = reg.sessions.len();

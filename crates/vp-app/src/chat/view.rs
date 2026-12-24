@@ -1467,9 +1467,6 @@ pub(crate) fn observe_status_pill(
     observe_pill(shell, lane, session_key, PillId::Status, active, cx)
 }
 
-/// 軽量 1 行の Status Header: `[working / implementing / you / idle …]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
-/// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
-#[allow(clippy::too_many_arguments)]
 /// 会話の分岐の操作。閉じている時はチップ 1 つで、押すと分岐先（新タブ / 新 Sub-lane）を並べる。
 fn render_fork_chips(
     shell: &VpShell,
@@ -1546,6 +1543,9 @@ fn render_fork_chips(
     row.into_any_element()
 }
 
+/// 軽量 1 行の Status Header: `[working / implementing / you / idle …]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
+/// Model / Permission / Context と engine 設定は Composer 直上の Engine Control Strip が持つ。
+#[allow(clippy::too_many_arguments)]
 fn render_status_header(
     shell: &mut VpShell,
     lane: &str,
