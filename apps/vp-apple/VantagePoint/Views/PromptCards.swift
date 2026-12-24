@@ -194,7 +194,7 @@ struct CodexCard: View {
             if request.needsForm { Text("入力フォームへの回答は、Mac で行ってください。").creoText(.bodyHelper) }
             if let error = request.error { Text(error).creoText(.bodyCaption).foregroundStyle(theme.semanticError) }
             HStack {
-                WideButton(title: request.questions.isEmpty || request.isPermissions ? "拒否" : "答えない", isPrimary: false) {
+                WideButton(title: request.cancelsTurnOnDeny ? "許可せず中断" : request.questions.isEmpty || request.isPermissions ? "拒否" : "答えない", isPrimary: false) {
                     store.respond(request.requestID, .deny, summary: "")
                 }
                 WideButton(title: request.phase == .sending ? "送信中…" : request.phase == .checking ? "確認中…" : request.questions.isEmpty || request.isPermissions ? "許可" : "回答する") {

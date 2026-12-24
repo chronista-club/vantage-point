@@ -65,7 +65,7 @@ struct CockpitView: View {
             } actions: {
                 NewChatMenu(lane: lane).buttonStyle(.borderedProminent)
             }
-        } else if store.link == .online, !store.repos.isEmpty {
+        } else if store.link == .online, !store.repos.isEmpty, !store.repos.contains(where: \.isRunning) {
             ContentUnavailableView {
                 Label("動いている repo がありません", systemImage: "moon.zzz")
             } actions: {

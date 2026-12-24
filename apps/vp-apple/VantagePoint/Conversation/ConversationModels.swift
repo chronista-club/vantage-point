@@ -76,6 +76,8 @@ struct CodexInteraction: Sendable, Equatable, Identifiable {
     var canAccept: Bool
     /// 値の入力フォームを伴う要求。手元では拒否だけできる。
     var needsForm: Bool
+    /// 拒否すると、turn ごと止まる。
+    var cancelsTurnOnDeny: Bool
     var phase: PromptCard.Phase = .open
     var error: String?
     var id: String { requestID }
@@ -89,7 +91,13 @@ struct CodexInteraction: Sendable, Equatable, Identifiable {
         details = (json["details"] ?? json["detail"])?.displayText ?? ""
         questions = Question.list(json["questions"])
         canAccept = json["can_accept"]?.bool ?? true
+        cancelsTurnOnDeny = json["cancel_on_deny"]?.bool ?? false
         let elicitation = json["elicitation"]
+        // MCP の承認では details が空で、何を許すのかはここにしか無い。
+        if let message = elicitation?["message"]?.string {
+            let text = [elicitation?["server_name"]?.string, message].compactMap(\.self).filter { !$0.isEmpty }.joined(separator: ": ")
+            details = [text, details].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
         needsForm = !(elicitation?["fields"]?.array ?? []).isEmpty || elicitation?["url"]?.string != nil
     }
 }

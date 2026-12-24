@@ -20,9 +20,9 @@ private actor ScriptedSession: WorldSession {
         LaneInfo(json: json(#"{"address":{"key":"r/lane/\#(name)","name":"\#(name)","repo":"r"},"sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true,"progress":{"phase":"\#(phase)"}}]}}"#), repoPath: "/r")!
     }
     func stop() { release(SessionError.notConnected) }
-    var isAlive = true
-    func die() { isAlive = false }
-    func resume() -> Bool { isAlive }
+    func resume() {}
+    private(set) var reconnects = 0
+    func reconnect() { reconnects += 1 }
     func open(_ target: ConversationTarget?) { opened.append(target) }
     private func wait() async throws { try await withCheckedThrowingContinuation { gate = $0 } }
     var isWaiting: Bool { gate != nil }
@@ -138,25 +138,24 @@ private actor ScriptedSession: WorldSession {
         #expect(store.target == target && store.focusLanes[5]?.key == target?.laneKey)
     }
 
-    @Test(arguments: [true, false]) func unconfirmedAnswerWaitsForFreshState(alive: Bool) async throws {
+    @Test(arguments: [("requesting", PromptCard.Phase.open), ("working", .answered)])
+    func unconfirmedAnswerIsDecidedOnlyByTheNextConnection(phase: String, expected: PromptCard.Phase) async throws {
         let (store, session) = try await opened()
         let target = try #require(store.target)
         session.sink.yield(.conversation(target, json(#"{"kind":"question","request_id":"q","questions":[]}"#)))
         try await until { store.conversation?.openPrompts.count == 1 }
-        if !alive { await session.die() }
         store.respond("q", .allow, summary: "はい")
         try await until { await session.isWaiting }
         await session.release(SessionError.unconfirmed("切断"))
-        if alive {
-            // lane はまだ返事を待っている = 届いていない。
-            try await until { store.conversation?.prompt("q")?.phase == .open }
-        } else {
-            try await until { store.conversation?.prompt("q")?.phase == .checking }
-            try await Task.sleep(for: .milliseconds(50))
-            #expect(store.conversation?.prompt("q")?.phase == .checking)
-            session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "working")]))
-            try await until { store.conversation?.prompt("q")?.phase == .answered }
-        }
+        try await until { await session.reconnects == 1 }
+        // 前の接続から遅れて届いた一覧では決めない。
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: phase)]))
+        try await until { store.lanes.count == 1 }
+        #expect(store.conversation?.prompt("q")?.phase == .checking)
+        session.sink.yield(.link(.retrying("切断")))
+        session.sink.yield(.link(.online))
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: phase)]))
+        try await until { store.conversation?.prompt("q")?.phase == expected }
     }
 
     @Test func draftsDoNotLeakIntoAnotherWorld() async throws {

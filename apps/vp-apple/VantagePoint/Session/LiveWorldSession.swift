@@ -47,13 +47,15 @@ actor LiveWorldSession: WorldSession {
         sink.finish()
     }
 
-    func resume() async -> Bool {
+    func resume() async {
         backoffSleep?.cancel()
-        guard let connection else { return false }
-        if (try? await rpc(connection, channel: "daemon-control", "ping", [:], timeout: .seconds(3))) != nil { return true }
-        await connection.disconnect()
-        return false
+        guard let connection else { return }
+        if (try? await rpc(connection, channel: "daemon-control", "ping", [:], timeout: .seconds(3))) == nil {
+            await connection.disconnect()
+        }
     }
+
+    func reconnect() async { await connection?.disconnect() }
 
     private func supervise() async {
         var backoff: Duration = .milliseconds(500)

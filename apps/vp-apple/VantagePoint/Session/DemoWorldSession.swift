@@ -31,7 +31,8 @@ actor DemoWorldSession: WorldSession {
         sink.finish()
     }
 
-    func resume() -> Bool { true }
+    func resume() {}
+    func reconnect() {}
 
     func open(_ target: ConversationTarget?) {
         self.target = target

@@ -90,6 +90,13 @@ struct ConversationState: Sendable, Equatable {
             contextTokens = event["context_tokens"]?.int ?? contextTokens
             contextWindow = event["context_window"]?.int ?? contextWindow
             closeTurn()
+            // turn が終わったなら、待っている要求はもう無い（Mac で答えたなど）。送信中のものは結果を待つ。
+            for i in items.indices {
+                if case .prompt(var card) = items[i].kind, card.phase == .open || card.phase == .checking {
+                    card.phase = .expired
+                    items[i].kind = .prompt(card)
+                }
+            }
         case "error":
             isStreaming = false
             isReplaying = false
@@ -122,8 +129,7 @@ struct ConversationState: Sendable, Equatable {
                 switch old[r.requestID]?.phase {
                 // 受け付けられなくなった非同期質問は、送信中のまま残さない。
                 case .sending where !(r.kind == "async_question" && !r.canAccept): r.phase = .sending
-                // 確かめている間に届いた一覧にまだあるなら、回答は届いていない。
-                case .checking: r.error = Self.notDelivered
+                case .checking: r.phase = .checking
                 default: break
                 }
                 return r
@@ -230,23 +236,26 @@ struct ConversationState: Sendable, Equatable {
         }
     }
 
-    /// daemon の最新の状態と突き合わせる。返事を待っていないなら、届いたか分からない回答は届いており、
+    /// daemon の状態と突き合わせる。返事を待っていないなら、届いたか分からない回答は届いており、
     /// 再生をまたいで持ち越したカードはほかで答えられている。
-    mutating func settlePrompts(stillRequesting: Bool) {
+    /// `decidesUnconfirmed` は、回答を送った接続より後の接続で得た状態の時だけ真にする。
+    mutating func settlePrompts(stillRequesting: Bool, decidesUnconfirmed: Bool) {
         for i in items.indices {
             guard case .prompt(var card) = items[i].kind else { continue }
             switch (card.phase, stillRequesting) {
-            case (.checking, true):
+            case (.checking, true) where decidesUnconfirmed:
                 card.phase = .open
                 card.summary = nil
                 card.error = Self.notDelivered
-            case (.checking, false): card.phase = .answered
+            case (.checking, false) where decidesUnconfirmed: card.phase = .answered
             case (.open, false) where card.isCarried: card.phase = .expired
             default: continue
             }
             items[i].kind = .prompt(card)
         }
-        for i in codexInteractions.indices where codexInteractions[i].phase == .checking && stillRequesting {
+        guard decidesUnconfirmed else { return }
+        if !stillRequesting { codexInteractions.removeAll { $0.phase == .checking } }
+        for i in codexInteractions.indices where codexInteractions[i].phase == .checking {
             codexInteractions[i].phase = .open
             codexInteractions[i].error = Self.notDelivered
         }

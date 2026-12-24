@@ -28,8 +28,10 @@ protocol WorldSession: Sendable {
     var updates: AsyncStream<WorldUpdate> { get }
     func start() async
     func stop() async
-    /// 接続が生きているかを確かめる。生きていなければすぐ繋ぎ直し、false を返す。
-    @discardableResult func resume() async -> Bool
+    /// 前面に戻った時。生きていなければすぐ繋ぎ直す。
+    func resume() async
+    /// 今の接続を捨てて繋ぎ直す。
+    func reconnect() async
     func open(_ target: ConversationTarget?) async
     func submit(_ target: ConversationTarget, prompt: String, clientID: String) async throws
     /// `thenMode` は回答が届いた後に切り替える permission mode。戻り値は、その切り替えだけが失敗した理由。

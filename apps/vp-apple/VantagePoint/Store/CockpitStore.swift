@@ -55,6 +55,9 @@ final class CockpitStore {
     @ObservationIgnored private var lastSession: [String: Int] = [:]
     /// 今の接続で lane の状態が届いた repo。
     @ObservationIgnored private var freshRepos: Set<String> = []
+    /// つながるたびに進む番号と、届いたか分からない回答を送った時の番号。
+    @ObservationIgnored private var connectionSerial = 0
+    @ObservationIgnored private var unconfirmedSince: [ConversationTarget: Int] = [:]
 
     static let demoWorld = World(id: "demo", name: "Demo World", endpoints: [], credential: .creoID)
     private static let savedWorldsKey = "saved-worlds"
@@ -261,7 +264,7 @@ final class CockpitStore {
         link = .connecting
         (repos, lanes, chatAgents, slots) = ([], [], [], FocusSlots())
         (selectedLaneKey, target, banner) = (nil, nil, nil)
-        (conversations, boards, lastSession) = ([:], [:], [:])
+        (conversations, boards, lastSession, unconfirmedSince) = ([:], [:], [:], [:])
     }
 
     private func closeSession() {
@@ -309,6 +312,7 @@ final class CockpitStore {
         case .link(let state):
             link = state
             freshRepos = []
+            if state == .online { connectionSerial += 1 }
             // 接続の途中で失効した時に、一覧へ戻るとサインインのボタンが出るようにする。
             if case .stopped = state { Task { isSignedIn = await auth.isSignedIn } }
         case .repos(let list): repos = list
@@ -334,7 +338,8 @@ final class CockpitStore {
     private func settlePrompts(_ target: ConversationTarget) {
         guard freshRepos.contains(target.repoPath),
               let session = lanes.first(where: { $0.key == target.laneKey })?.sessions.first(where: { $0.key == target.session }) else { return }
-        conversations[target]?.settlePrompts(stillRequesting: session.phase == "requesting")
+        conversations[target]?.settlePrompts(
+            stillRequesting: session.phase == "requesting", decidesUnconfirmed: connectionSerial > unconfirmedSince[target] ?? 0)
     }
 
     // MARK: - Lane と session
@@ -461,8 +466,9 @@ final class CockpitStore {
             } catch SessionError.unconfirmed {
                 guard epoch == mine else { return }
                 conversations[target]?.suspectResponse(requestID)
-                // 接続が生きていれば手元の lane の状態は最新。切れていれば、繋ぎ直した後に届く状態で決まる。
-                if await session.resume(), epoch == mine { settlePrompts(target) }
+                // 手元の lane の状態は、回答より前のものかもしれない。繋ぎ直した後に届く状態だけで決める。
+                unconfirmedSince[target] = connectionSerial
+                await session.reconnect()
             } catch {
                 guard epoch == mine else { return }
                 conversations[target]?.failResponse(requestID, error: error.localizedDescription)

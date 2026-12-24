@@ -165,15 +165,15 @@ private func state(_ events: [String]) -> ConversationState {
     @Test func unansweredCardSurvivesAReplayUntilTheLaneSaysOtherwise() {
         var s = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"履歴"}"#, #"{"kind":"replay_end","in_flight":false}"#])
         #expect(s.items.count == 2 && s.prompt("q1")?.phase == .open)
-        s.settlePrompts(stillRequesting: true)
+        s.settlePrompts(stillRequesting: true, decidesUnconfirmed: true)
         #expect(s.prompt("q1")?.phase == .open)
-        s.settlePrompts(stillRequesting: false)
+        s.settlePrompts(stillRequesting: false, decidesUnconfirmed: true)
         #expect(s.prompt("q1")?.phase == .expired)
     }
 
     @Test func freshCardIsNotClosedByAnOlderLaneState() {
         var s = state([Self.ask])
-        s.settlePrompts(stillRequesting: false)
+        s.settlePrompts(stillRequesting: false, decidesUnconfirmed: true)
         #expect(s.prompt("q1")?.phase == .open)
     }
 
@@ -203,7 +203,9 @@ private func state(_ events: [String]) -> ConversationState {
             s.apply(json(#"{"kind":"replay_start"}"#))
             s.apply(json(#"{"kind":"replay_end","in_flight":false}"#))
             #expect(s.prompt("q1")?.phase == .checking)
-            s.settlePrompts(stillRequesting: requesting)
+            s.settlePrompts(stillRequesting: requesting, decidesUnconfirmed: false)
+            #expect(s.prompt("q1")?.phase == .checking, "回答より前かもしれない状態では決めない")
+            s.settlePrompts(stillRequesting: requesting, decidesUnconfirmed: true)
             #expect(s.prompt("q1")?.phase == expected)
         }
     }
@@ -215,6 +217,22 @@ private func state(_ events: [String]) -> ConversationState {
         s.suspectResponse("codex:1")
         let again = s.beginResponse("codex:1", summary: "")
         s.apply(json(snapshot))
+        #expect(s.codexInteractions.first?.phase == .checking)
+        s.settlePrompts(stillRequesting: true, decidesUnconfirmed: true)
         #expect(first && !again && s.codexInteractions.first?.phase == .open && s.codexInteractions.first?.error != nil)
+    }
+
+    @Test func finishedTurnClosesCardsAnsweredElsewhere() {
+        var s = state([Self.ask, #"{"kind":"turn_completed","session_id":"s"}"#])
+        #expect(s.prompt("q1")?.phase == .expired)
+        let pressed = s.beginResponse("q1", summary: "許可")
+        #expect(!pressed)
+    }
+
+    /// 形は crates/vantage-point/src/conversation/codex_interactions.rs の MCP 承認。
+    @Test func mcpApprovalShowsWhatIsBeingAllowed() {
+        let s = state([#"{"kind":"codex_interactions","requests":[{"request_id":"codex:1","kind":"mcp_elicitation","title":"MCP サーバーからの手続き","details":"","questions":[],"blocking":true,"can_accept":true,"elicitation":{"server_name":"docs","message":"Allow Search?","url":null,"fields":[]}}]}"#])
+        #expect(s.codexInteractions.first?.details == "docs: Allow Search?")
+        #expect(s.codexInteractions.first?.needsForm == false)
     }
 }
