@@ -12,7 +12,14 @@ final class DemoWalkthroughTests: XCTestCase {
 
         let composer = app.descendants(matching: .any)["composer"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        // 続いた思考と tool は 1 行にたたまれ、押すと 1 件ずつ見える。
+        let group = app.buttons["activity-group"].firstMatch
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["思考"].exists)
         snap(app, "2-chat")
+        group.tap()
+        XCTAssertTrue(app.buttons["思考"].waitForExistence(timeout: 5))
+        snap(app, "2b-activity-open")
 
         app.buttons.matching(NSPredicate(format: "label CONTAINS 'couch-cockpit' AND label CONTAINS '返事待ち'")).firstMatch.tap()
         let option = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '設計図を先に'")).firstMatch
