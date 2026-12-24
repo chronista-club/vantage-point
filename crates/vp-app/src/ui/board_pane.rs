@@ -15,15 +15,16 @@ use std::sync::{Arc, LazyLock};
 use creo_ui::tokens::Rgb;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant,
-    CreoScrollList, CreoSurface, CreoTheme, SurfaceElevation, SurfacePadding, logical_px,
-    readable_brand_text, to_hsla, to_rgba, tokens,
+    CreoIconSize, CreoInput, CreoListGap, CreoPill, CreoPillShape, CreoPillSize, CreoPillVariant,
+    CreoScrollList, CreoSurface, CreoTheme, PresenceDot, SurfaceElevation, SurfacePadding,
+    logical_px, readable_brand_text, to_hsla, to_rgba, tokens,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Pixels, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, canvas, div, img, relative,
+    AnyElement, AppContext as _, Bounds, ClipboardItem, Context, Entity, Focusable,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img,
+    relative,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -66,6 +67,8 @@ pub enum BoardWebViewKind {
     MarkdownWithMermaid,
     /// draw.io（`<mxfile>`）。ページの SVG を `<img>` で載せ、ズーム・パンを付ける
     Drawio,
+    /// `browser` / `url` アイテム専用の分離 Browser WebView（`http(s)://` 遷移を許可）
+    Browser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,12 +331,389 @@ pub fn contains_mermaid_fence(src: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_browser_content_type(ct: &str) -> bool {
+    matches!(ct.trim().to_ascii_lowercase().as_str(), "browser" | "url")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserItemSpec {
+    pub url: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserSchemeTag {
+    Local,
+    Https,
+    Http,
+}
+
+impl BrowserSchemeTag {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "LOCAL",
+            Self::Https => "HTTPS",
+            Self::Http => "HTTP",
+        }
+    }
+}
+
+const MAX_BROWSER_URL_BYTES: usize = 4096;
+
+/// `localhost` / `127.0.0.1` / `[::1]` が直後に区切り文字か終端で続くかを判定する（`localhost.evil.com` を除外）。
+fn starts_with_loopback_host(s: &str) -> bool {
+    for prefix in ["localhost", "127.0.0.1", "[::1]"] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let next = s.as_bytes().get(prefix.len()).copied();
+            if matches!(
+                next,
+                None | Some(b':') | Some(b'/') | Some(b'?') | Some(b'#')
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Browser アイテムの URL を正規化・検証する（calculation）。
+/// - 前後空白を除去し、空・制御文字（NUL / 改行等）・4096 bytes 超は拒否。
+/// - スキーム省略時: `localhost` / `127.0.0.1` / `[::1]` なら `http://` を補完、
+///   それ以外で空白を含まずホスト部に `.` を含み `:` を含まない場合（例 `docs.rs/gpui`）は `https://` を補完。
+/// - `http://` / `https://` かつ非空ホストのみ許可（`file:`, `javascript:`, `data:`, `blob:`, `about:`, `mailto:` 等は拒否）。
+pub fn normalize_browser_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL を入力してください".to_string());
+    }
+    if trimmed.len() > MAX_BROWSER_URL_BYTES {
+        return Err("URL が長すぎます（4096 バイト以内）".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("URL に制御文字は含められません".to_string());
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else if starts_with_loopback_host(trimmed) {
+        format!("http://{trimmed}")
+    } else {
+        let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+        let authority = &trimmed[..authority_end];
+        let valid_bare_host = !trimmed.chars().any(char::is_whitespace)
+            && authority.contains('.')
+            && !authority.contains(':')
+            && authority.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !authority.split('.').any(str::is_empty);
+        if valid_bare_host {
+            format!("https://{trimmed}")
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let parsed = reqwest::Url::parse(&candidate)
+        .map_err(|_| "有効な http:// または https:// URL を入力してください".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "許可されていないスキームです（{}:// は開けません）",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("ホスト名が空の URL は開けません".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+/// `browser` / `url` アイテムの `content` を解釈する（素の URL 文字列または JSON `{"url":..., "title":...}`）。
+pub fn parse_browser_item_spec(content: &str) -> Result<BrowserItemSpec, String> {
+    let trimmed = content.trim();
+    if trimmed.starts_with('{') {
+        let val: Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Browser アイテムの JSON を解析できません: {e}"))?;
+        let obj = val.as_object().ok_or_else(|| {
+            "Browser アイテムの JSON はオブジェクトである必要があります".to_string()
+        })?;
+        let raw_url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Browser アイテムの JSON に文字列の 'url' がありません".to_string())?;
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let url = normalize_browser_url(raw_url)?;
+        return Ok(BrowserItemSpec { url, title });
+    }
+    Ok(BrowserItemSpec {
+        url: normalize_browser_url(trimmed)?,
+        title: None,
+    })
+}
+
+/// URL バー先頭のスキームピルを分類する（`LOCAL` / `HTTPS` / `HTTP`）。
+#[must_use]
+pub fn browser_scheme_tag(url: &str) -> BrowserSchemeTag {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return BrowserSchemeTag::Http;
+    };
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return BrowserSchemeTag::Local;
+    }
+    if parsed.scheme() == "https" {
+        BrowserSchemeTag::Https
+    } else {
+        BrowserSchemeTag::Http
+    }
+}
+
+/// サムネサブラベル・チップ向けのコンパクトな `host[:port][/path]` 表示。
+#[must_use]
+pub fn format_browser_host_label(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return truncate_label(url.trim(), 32);
+    };
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return truncate_label(url.trim(), 32);
+    };
+    let mut out = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let path = parsed.path();
+    if !path.is_empty() && path != "/" {
+        out.push_str(path);
+    }
+    truncate_label(&out, 36)
+}
+
+/// Browser 専用 WebView のナビゲーション判定。
+/// `http://` / `https://`（非空ホスト）および `about:blank` のみ内部遷移を許可し、
+/// `mailto:` は外部ブラウザ、それ以外（`file:`, `javascript:`, `data:`, `blob:`, カスタムスキーム等）は拒否。
+#[must_use]
+pub fn classify_browser_navigation_url(url: &str) -> NavigationDecision {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_BROWSER_URL_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return NavigationDecision::Deny;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "about:blank" || lower.starts_with("about:blank#") {
+        return NavigationDecision::AllowInWebView;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return NavigationDecision::Deny;
+    };
+    match parsed.scheme() {
+        "http" | "https" if parsed.host_str().is_some_and(|h| !h.is_empty()) => {
+            NavigationDecision::AllowInWebView
+        }
+        "mailto" => NavigationDecision::OpenExternalBrowser,
+        _ => NavigationDecision::Deny,
+    }
+}
+
+/// `target="_blank"` / `window.open` で外部ブラウザへ逃がしてよい URL か判定する。
+#[must_use]
+pub fn should_open_browser_popup_externally(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_BROWSER_URL_BYTES
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    reqwest::Url::parse(trimmed).is_ok_and(|parsed| match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "mailto" => true,
+        _ => false,
+    })
+}
+
+const BROWSER_EXTERNAL_OPEN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(1500);
+const URL_BAR_EDIT_GRACE: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// `BoardWebViewHost` のロード世代とアイテム ID がイベントと一致するか検証する（遅延/キャンセル誤帰属の防止）。
+#[must_use]
+pub(crate) fn accept_browser_nav_event(
+    current_epoch: u64,
+    loaded_item_id: Option<&str>,
+    event_epoch: u64,
+    event_item_id: &str,
+) -> bool {
+    event_epoch == current_epoch && loaded_item_id == Some(event_item_id)
+}
+
+/// 2 つの URL が同一オリジン（scheme + host + port）か判定する。
+#[must_use]
+pub(crate) fn same_browser_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a), reqwest::Url::parse(b)) else {
+        return false;
+    };
+    ua.origin().is_tuple() && ua.origin() == ub.origin()
+}
+
+/// 外部ブラウザ起動（`mailto:` / `target="_blank"`）の連打・JS ループスパムをクールダウンで抑止する。
+#[must_use]
+fn allow_external_open_with_cooldown(
+    last_at: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) -> bool {
+    if let Some(prev) = *last_at
+        && now.saturating_duration_since(prev) < cooldown
+    {
+        return false;
+    }
+    *last_at = Some(now);
+    true
+}
+
+/// URL バーがフォーカス残留・IME 固着状態でも、直近のキー編集猶予を過ぎていれば子 WebView の遷移 URL へ強制追従する。
+#[must_use]
+pub(crate) fn should_force_sync_url_bar_from_webview(
+    last_edit_elapsed: Option<std::time::Duration>,
+) -> bool {
+    last_edit_elapsed.is_none_or(|d| d >= URL_BAR_EDIT_GRACE)
+}
+
+/// `+ Browser` / Local URL チップで追加した直後に、当該 Lane 先頭の新規アイテム到着へ切り替えるか判定する。
+#[must_use]
+pub(crate) fn should_follow_new_browser_item(
+    pending: Option<&(String, Option<String>)>,
+    lane_addr: &str,
+    current_first_id: Option<&str>,
+) -> bool {
+    let Some((target_lane, prev_first_id)) = pending else {
+        return false;
+    };
+    if target_lane != lane_addr {
+        return false;
+    }
+    match current_first_id {
+        Some(cur) => prev_first_id.as_deref() != Some(cur),
+        None => false,
+    }
+}
+
+/// `item.content` の変化検知用ハッシュ。
+#[must_use]
+pub fn browser_content_signature(content: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Browser アイテムの署名と表示 URL を 3 分岐で解決する（calculation）。
+/// 1. 中間フレーム (`prev_sig == Some(sig)`): `source_sig` / `pending` を維持し `last_url`（送信済みの新 URL や 302 先）を返す。
+/// 2. 自己 `board_update` エコー到着 (`pending_self_sig == Some(sig)`): `source_sig` を進め `pending` を消し、`last_url` を維持する。
+/// 3. 外部 `board_update` / 初回観測: `pending` を消し、`source_sig = sig` / `last_url = spec_url` に切り替える。
+#[must_use]
+pub(crate) fn apply_browser_source_update(
+    source_sig_by_item: &mut std::collections::HashMap<String, u64>,
+    pending_self_update_sig_by_item: &mut std::collections::HashMap<String, u64>,
+    last_url_by_item: &mut std::collections::HashMap<String, String>,
+    item_id: &str,
+    spec_url: &str,
+    sig: u64,
+) -> String {
+    let prev_sig = source_sig_by_item.get(item_id).copied();
+    let pending_self_sig = pending_self_update_sig_by_item.get(item_id).copied();
+    if prev_sig == Some(sig) {
+        return last_url_by_item
+            .get(item_id)
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| spec_url.to_string());
+    }
+    if pending_self_sig == Some(sig) {
+        pending_self_update_sig_by_item.remove(item_id);
+        source_sig_by_item.insert(item_id.to_string(), sig);
+        return last_url_by_item
+            .get(item_id)
+            .filter(|u| !u.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| spec_url.to_string());
+    }
+    pending_self_update_sig_by_item.remove(item_id);
+    source_sig_by_item.insert(item_id.to_string(), sig);
+    last_url_by_item.insert(item_id.to_string(), spec_url.to_string());
+    spec_url.to_string()
+}
+
+/// `item.content` が外部 `board_update` で書き換わっていなければ直近の表示 URL（ページ内遷移先）を優先し、
+/// 書き換わっていれば新しい `spec_url` を優先する。
+#[must_use]
+pub fn resolve_browser_display_url(
+    spec_url: &str,
+    source_sig: u64,
+    prev_source_sig: Option<u64>,
+    last_url: Option<&str>,
+) -> String {
+    if prev_source_sig == Some(source_sig)
+        && let Some(last) = last_url.filter(|u| !u.trim().is_empty())
+    {
+        return last.to_string();
+    }
+    spec_url.to_string()
+}
+
+/// URL バー確定時に `board_update` へ送る新しい `content` を組み立てる（JSON 形式なら `title` 等を保持）。
+#[must_use]
+pub fn browser_updated_content(existing_content: &str, new_url: &str) -> String {
+    let trimmed = existing_content.trim();
+    if trimmed.starts_with('{')
+        && let Ok(mut val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("url".to_string(), Value::String(new_url.to_string()));
+        if let Ok(serialized) = serde_json::to_string(&val) {
+            return serialized;
+        }
+    }
+    new_url.to_string()
+}
+
+/// daemon `show` に渡す browser（`Content::Url`）の RepoMessage。
+#[must_use]
+pub fn browser_show_body(url: &str, title: Option<String>, lane: Option<String>) -> Value {
+    let mut body = serde_json::json!({
+        "type": "show",
+        "pane_id": "main",
+        "content": { "url": url },
+        "append": false,
+    });
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        body["title"] = Value::String(title);
+    }
+    if let Some(lane) = lane {
+        body["lane"] = Value::String(lane);
+    }
+    body
+}
+
+#[must_use]
 pub fn classify_render_mode(item: &BoardItem) -> BoardRenderMode {
     match item.content_type.trim().to_ascii_lowercase().as_str() {
         "html" => BoardRenderMode::ChildWebView(BoardWebViewKind::Html),
         "svg" => BoardRenderMode::ChildWebView(BoardWebViewKind::Svg),
         "mermaid" => BoardRenderMode::ChildWebView(BoardWebViewKind::Mermaid),
         "drawio" => BoardRenderMode::ChildWebView(BoardWebViewKind::Drawio),
+        "browser" | "url" => BoardRenderMode::ChildWebView(BoardWebViewKind::Browser),
         "image" => BoardRenderMode::NativeGpui,
         "markdown" | "md" => {
             if contains_mermaid_fence(&item.content) {
@@ -419,6 +799,7 @@ pub fn content_type_badge(item: &BoardItem) -> &'static str {
         "svg" => "SVG",
         "mermaid" => "Mermaid",
         "drawio" => "Draw.io",
+        "browser" | "url" => "Browser",
         "image" => "Image",
         "markdown" | "md" => "Markdown",
         "json" => "JSON",
@@ -635,6 +1016,15 @@ pub fn item_label(item: &BoardItem, index: usize) -> String {
     if let Some(title) = item.title.as_deref().filter(|s| !s.trim().is_empty()) {
         return format!("#{} {}", index + 1, truncate_label(title.trim(), 24));
     }
+    if is_browser_content_type(&item.content_type) {
+        if let Ok(spec) = parse_browser_item_spec(&item.content) {
+            let label = spec
+                .title
+                .unwrap_or_else(|| format_browser_host_label(&spec.url));
+            return format!("#{} {}", index + 1, truncate_label(&label, 24));
+        }
+        return format!("#{} {}", index + 1, content_type_badge(item));
+    }
     if item.content_type.trim().eq_ignore_ascii_case("image") {
         if let Some(name) = item
             .source_path
@@ -681,6 +1071,7 @@ pub enum BoardThumbnailKind {
     Table,
     Diagram,
     Image,
+    Browser,
     UiLayout,
     Code,
     Document,
@@ -720,8 +1111,11 @@ fn contains_diff_hunk(src: &str) -> bool {
 #[must_use]
 pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     let ct = item.content_type.trim().to_ascii_lowercase();
-    // html / svg / mermaid / drawio / image は型そのものが形を決めるので、本文の行頭パターンでは Diff にしない。
-    let markup = matches!(ct.as_str(), "html" | "svg" | "mermaid" | "drawio" | "image");
+    // html / svg / mermaid / drawio / image / browser / url は型そのものが形を決めるので、本文の行頭パターンでは Diff にしない。
+    let markup = matches!(
+        ct.as_str(),
+        "html" | "svg" | "mermaid" | "drawio" | "image" | "browser" | "url"
+    );
     let blocks = if is_markdown_type(&ct) {
         parse_markdown(&item.content)
     } else {
@@ -750,6 +1144,9 @@ pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     });
     if ct == "image" {
         return BoardThumbnailKind::Image;
+    }
+    if matches!(ct.as_str(), "browser" | "url") {
+        return BoardThumbnailKind::Browser;
     }
     if matches!(ct.as_str(), "mermaid" | "svg" | "drawio") || has_mermaid_fence {
         return BoardThumbnailKind::Diagram;
@@ -788,9 +1185,16 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
             BoardThumbnailKind::Code => "MD · Code",
             BoardThumbnailKind::UiLayout
             | BoardThumbnailKind::Image
+            | BoardThumbnailKind::Browser
             | BoardThumbnailKind::Document => "Markdown",
         }
         .to_string();
+    }
+    if is_browser_content_type(&ct) {
+        if let Ok(spec) = parse_browser_item_spec(&item.content) {
+            return format_browser_host_label(&spec.url);
+        }
+        return "Browser".to_string();
     }
     // 型名は 3 段目のピル（content_type_badge）と揃え、ピルが Text に丸める diff / patch / log だけ名乗り直す。
     let type_label = match ct.as_str() {
@@ -1254,6 +1658,18 @@ pub fn wrap_board_html(item: &BoardItem, kind: BoardWebViewKind, theme: &CreoThe
             ),
             Err(reason) => drawio_notice_html(&[], &reason, theme),
         },
+        BoardWebViewKind::Browser => match parse_browser_item_spec(&item.content) {
+            Ok(spec) => {
+                let escaped = escape_html(&spec.url);
+                format!(
+                    r#"<!DOCTYPE html><html><head><meta charset="utf-8">{csp}<style>{vars}{BOARD_BASE_STYLE}</style></head><body><div class="vp-drawio-notice"><h3>Browser</h3><p><a href="{escaped}">{escaped}</a></p></div></body></html>"#
+                )
+            }
+            Err(reason) => format!(
+                r#"<!DOCTYPE html><html><head><meta charset="utf-8">{csp}<style>{vars}{BOARD_BASE_STYLE}</style></head><body><div class="vp-drawio-notice"><h3>Browser</h3><p>{}</p></div></body></html>"#,
+                escape_html(&reason)
+            ),
+        },
     }
 }
 
@@ -1469,6 +1885,16 @@ pub(crate) struct BoardWebViewHost {
     last_bounds: Option<LogicalRect>,
     loaded_key: Option<String>,
     init_error: Option<String>,
+    browser_webview: Option<wry::WebView>,
+    browser_visible: bool,
+    browser_last_bounds: Option<LogicalRect>,
+    browser_loaded_item_id: Option<String>,
+    browser_loaded_url: Option<String>,
+    browser_init_error: Option<String>,
+    browser_nav_epoch: Arc<std::sync::atomic::AtomicU64>,
+    browser_current_url: Arc<std::sync::Mutex<Option<(String, u64, String)>>>,
+    browser_external_open_last_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    event_proxy: Option<crate::event_proxy::EventLoopProxy<crate::events::AppEvent>>,
     rt_handle: tokio::runtime::Handle,
 }
 
@@ -1480,11 +1906,37 @@ impl BoardWebViewHost {
             last_bounds: None,
             loaded_key: None,
             init_error: None,
+            browser_webview: None,
+            browser_visible: false,
+            browser_last_bounds: None,
+            browser_loaded_item_id: None,
+            browser_loaded_url: None,
+            browser_init_error: None,
+            browser_nav_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            browser_current_url: Arc::new(std::sync::Mutex::new(None)),
+            browser_external_open_last_at: Arc::new(std::sync::Mutex::new(None)),
+            event_proxy: None,
             rt_handle,
         }
     }
 
-    /// 子 WKWebView が握った NSWindow.firstResponder を親 GPUIView へ返す。
+    pub(crate) fn set_event_proxy(
+        &mut self,
+        proxy: crate::event_proxy::EventLoopProxy<crate::events::AppEvent>,
+    ) {
+        self.event_proxy = Some(proxy);
+    }
+
+    pub(crate) fn browser_epoch(&self) -> u64 {
+        self.browser_nav_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn browser_loaded_item_id(&self) -> Option<&str> {
+        self.browser_loaded_item_id.as_deref()
+    }
+
+    /// 子 WebView（静的・Browser とも）が握った NSWindow.firstResponder / HWND フォーカスを親 GPUIView へ返す。
     /// GPUIView は acceptsFirstResponder を持たないため、返さないとキー入力・IME が止まる。
     pub(crate) fn focus_parent(&self) {
         if let Some(wv) = self.webview.as_ref()
@@ -1492,18 +1944,66 @@ impl BoardWebViewHost {
         {
             tracing::warn!(%err, "board child webview focus_parent failed");
         }
+        if let Some(wv) = self.browser_webview.as_ref()
+            && let Err(err) = wv.focus_parent()
+        {
+            tracing::warn!(%err, "board browser webview focus_parent failed");
+        }
+    }
+
+    fn hide_static(&mut self) {
+        if self.visible
+            && let Some(wv) = self.webview.as_ref()
+        {
+            if let Err(err) = wv.focus_parent() {
+                tracing::warn!(%err, "board child webview focus_parent failed");
+            }
+            if let Err(err) = wv.set_visible(false) {
+                tracing::warn!(%err, "board child webview set_visible(false) failed");
+            }
+        }
+        self.visible = false;
+    }
+
+    pub(crate) fn hide_browser(&mut self) {
+        if self.browser_visible
+            && let Some(wv) = self.browser_webview.as_ref()
+        {
+            if let Err(err) = wv.focus_parent() {
+                tracing::warn!(%err, "board browser webview focus_parent failed");
+            }
+            if let Err(err) = wv.set_visible(false) {
+                tracing::warn!(%err, "board browser webview set_visible(false) failed");
+            }
+        }
+        self.browser_visible = false;
+    }
+
+    /// Browser WebView を完全にアンロードして破棄する（音声・動画・WebSocket・JS タイマー停止＋履歴隔離）。
+    pub(crate) fn teardown_browser(&mut self) {
+        self.browser_nav_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(wv) = self.browser_webview.take() {
+            let _ = wv.focus_parent();
+            let _ = wv.set_visible(false);
+            let _ = wv.load_url("about:blank");
+            drop(wv);
+        }
+        self.browser_visible = false;
+        self.browser_last_bounds = None;
+        self.browser_loaded_item_id = None;
+        self.browser_loaded_url = None;
+        self.browser_init_error = None;
+        if let Ok(mut guard) = self.browser_current_url.lock() {
+            *guard = None;
+        }
     }
 
     pub(crate) fn hide(&mut self) {
         // visible が既に false でも focus が残っている可能性があるので、webview があれば常に返す
         self.focus_parent();
-        if self.visible
-            && let Some(wv) = self.webview.as_ref()
-            && let Err(err) = wv.set_visible(false)
-        {
-            tracing::warn!(%err, "board child webview set_visible(false) failed");
-        }
-        self.visible = false;
+        self.hide_static();
+        self.hide_browser();
     }
 
     pub(crate) fn teardown(&mut self) {
@@ -1516,10 +2016,62 @@ impl BoardWebViewHost {
         self.last_bounds = None;
         self.loaded_key = None;
         self.init_error = None;
+
+        self.teardown_browser();
     }
 
     pub(crate) fn clear_init_error(&mut self) {
         self.init_error = None;
+        self.browser_init_error = None;
+    }
+
+    pub(crate) fn browser_go_back(&self) {
+        if let Some(wv) = self.browser_webview.as_ref()
+            && let Err(err) = wv.go_back()
+        {
+            tracing::warn!(%err, "board browser webview go_back failed");
+        }
+    }
+
+    pub(crate) fn browser_go_forward(&self) {
+        if let Some(wv) = self.browser_webview.as_ref()
+            && let Err(err) = wv.go_forward()
+        {
+            tracing::warn!(%err, "board browser webview go_forward failed");
+        }
+    }
+
+    pub(crate) fn browser_reload(&self) {
+        if let Some(wv) = self.browser_webview.as_ref()
+            && let Err(err) = wv.reload()
+        {
+            tracing::warn!(%err, "board browser webview reload failed");
+        }
+    }
+
+    /// URL バー確定時の強制遷移。別オリジンまたは別アイテムなら WebView を破棄して作り直し、
+    /// `ECONNREFUSED` 時に直前の別サイトが居座ることと履歴の混線を防ぐ。
+    pub(crate) fn browser_reset_and_load(&mut self, item_id: &str, url: &str) {
+        let same_item = self.browser_loaded_item_id.as_deref() == Some(item_id);
+        let same_origin = self
+            .browser_loaded_url
+            .as_deref()
+            .is_some_and(|prev| same_browser_origin(prev, url));
+        if !same_item || !same_origin {
+            self.teardown_browser();
+            return;
+        }
+        if let Ok(mut guard) = self.browser_current_url.lock() {
+            *guard = None;
+        }
+        if let Some(wv) = self.browser_webview.as_ref() {
+            if let Err(err) = wv.load_url(url) {
+                tracing::warn!(url = %url, %err, "board browser webview load_url failed");
+            } else {
+                self.browser_loaded_item_id = Some(item_id.to_string());
+                self.browser_loaded_url = Some(url.to_string());
+            }
+        }
     }
 
     pub(crate) fn sync(
@@ -1529,8 +2081,9 @@ impl BoardWebViewHost {
         content_key: &str,
         html: &str,
     ) {
+        self.teardown_browser();
         if !rect.is_valid() {
-            self.hide();
+            self.hide_static();
             return;
         }
         if self.webview.is_none() {
@@ -1614,6 +2167,198 @@ impl BoardWebViewHost {
             }
         }
     }
+
+    pub(crate) fn sync_browser(
+        &mut self,
+        window: &Window,
+        rect: LogicalRect,
+        item_id: &str,
+        url: &str,
+    ) {
+        self.hide_static();
+        if !rect.is_valid() {
+            self.hide_browser();
+            return;
+        }
+        // アイテム切替または別オリジンへの外部/強制遷移時は既存 Browser WebView を破棄して新世代で作り直す。
+        // 1) 未起動ポート（ECONNREFUSED）時に前サイトが画面に残らない
+        // 2) 別アイテム・別オリジンの履歴が「戻る」で混線しない
+        // 3) 各 WebView が不変 (bound_item_id, bound_epoch) を握るため遅延イベントを誤帰属しない
+        let item_changed = self.browser_webview.is_some()
+            && self.browser_loaded_item_id.as_deref() != Some(item_id);
+        let cur_epoch = self.browser_epoch();
+        let already_navigated_here = self
+            .browser_current_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|(cur_id, ev_epoch, cur_url)| {
+                ev_epoch == cur_epoch && cur_id == item_id && cur_url == url
+            });
+        let cross_origin_replace = self.browser_webview.is_some()
+            && !already_navigated_here
+            && self
+                .browser_loaded_url
+                .as_deref()
+                .is_some_and(|prev| !same_browser_origin(prev, url));
+        if item_changed || cross_origin_replace {
+            self.teardown_browser();
+        }
+        if self.browser_webview.is_none() {
+            if self.browser_init_error.is_some() {
+                return;
+            }
+            let bound_epoch = self
+                .browser_nav_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .wrapping_add(1);
+            let bound_item_id = item_id.to_string();
+            let nav_rt = self.rt_handle.clone();
+            let win_rt = self.rt_handle.clone();
+            let nav_cooldown = Arc::clone(&self.browser_external_open_last_at);
+            let win_cooldown = Arc::clone(&self.browser_external_open_last_at);
+            let epoch_for_load = Arc::clone(&self.browser_nav_epoch);
+            let current_url_for_load = Arc::clone(&self.browser_current_url);
+            let notify_proxy = self.event_proxy.clone();
+            let builder = wry::WebViewBuilder::new()
+                .with_bounds(rect.to_wry_rect())
+                .with_visible(true)
+                .with_url(url)
+                .with_navigation_handler(move |target_url| {
+                    match classify_browser_navigation_url(&target_url) {
+                        NavigationDecision::AllowInWebView => true,
+                        NavigationDecision::OpenExternalBrowser => {
+                            let allowed = nav_cooldown.lock().ok().is_some_and(|mut last| {
+                                allow_external_open_with_cooldown(
+                                    &mut last,
+                                    std::time::Instant::now(),
+                                    BROWSER_EXTERNAL_OPEN_COOLDOWN,
+                                )
+                            });
+                            if allowed {
+                                let target = target_url.clone();
+                                nav_rt.spawn_blocking(move || {
+                                    if let Err(err) = webbrowser::open(&target) {
+                                        tracing::warn!(url = %target, %err, "failed to open browser mailto externally");
+                                    }
+                                });
+                            } else {
+                                tracing::debug!(url = %target_url, "throttled browser mailto external open");
+                            }
+                            false
+                        }
+                        NavigationDecision::Deny => {
+                            tracing::debug!(url = %target_url, "blocked board browser webview navigation");
+                            false
+                        }
+                    }
+                })
+                .with_new_window_req_handler(move |target_url, _features| {
+                    if should_open_browser_popup_externally(&target_url) {
+                        let allowed = win_cooldown.lock().ok().is_some_and(|mut last| {
+                            allow_external_open_with_cooldown(
+                                &mut last,
+                                std::time::Instant::now(),
+                                BROWSER_EXTERNAL_OPEN_COOLDOWN,
+                            )
+                        });
+                        if allowed {
+                            let target = target_url.clone();
+                            win_rt.spawn_blocking(move || {
+                                if let Err(err) = webbrowser::open(&target) {
+                                    tracing::warn!(url = %target, %err, "failed to open browser popup link externally");
+                                }
+                            });
+                        } else {
+                            tracing::debug!(url = %target_url, "throttled browser popup external open");
+                        }
+                    }
+                    wry::NewWindowResponse::Deny
+                })
+                .with_on_page_load_handler(move |_event, loaded_url| {
+                    if epoch_for_load.load(std::sync::atomic::Ordering::SeqCst) != bound_epoch {
+                        return;
+                    }
+                    if classify_browser_navigation_url(&loaded_url)
+                        != NavigationDecision::AllowInWebView
+                    {
+                        return;
+                    }
+                    let Ok(normalized) = normalize_browser_url(&loaded_url) else {
+                        return;
+                    };
+                    if let Ok(mut guard) = current_url_for_load.lock() {
+                        *guard = Some((bound_item_id.clone(), bound_epoch, normalized.clone()));
+                    }
+                    if let Some(ref proxy) = notify_proxy {
+                        let _ = proxy.send_event(crate::events::AppEvent::BoardBrowserNavigated {
+                            item_id: bound_item_id.clone(),
+                            epoch: bound_epoch,
+                            url: normalized,
+                        });
+                    }
+                });
+
+            match builder.build_as_child(window) {
+                Ok(wv) => {
+                    tracing::info!(
+                        ?rect,
+                        item_id,
+                        bound_epoch,
+                        "mounted lazy board browser webview"
+                    );
+                    self.browser_webview = Some(wv);
+                    self.browser_visible = true;
+                    self.browser_last_bounds = Some(rect);
+                    self.browser_loaded_item_id = Some(item_id.to_string());
+                    self.browser_loaded_url = Some(url.to_string());
+                    self.browser_init_error = None;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to mount board browser webview");
+                    self.browser_init_error = Some(err.to_string());
+                }
+            }
+            return;
+        }
+
+        if let Some(wv) = self.browser_webview.as_ref() {
+            let cur_epoch = self.browser_epoch();
+            let url_changed = self.browser_loaded_url.as_deref() != Some(url);
+            let already_navigated_here = self
+                .browser_current_url
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|(cur_id, ev_epoch, cur_url)| {
+                    ev_epoch == cur_epoch && cur_id == item_id && cur_url == url
+                });
+            if url_changed && already_navigated_here {
+                // ページ内遷移で既にこの URL にいる場合は load_url を再送せず、SPA 状態・履歴を守る。
+                self.browser_loaded_url = Some(url.to_string());
+            } else if url_changed {
+                if let Err(err) = wv.load_url(url) {
+                    tracing::warn!(url = %url, %err, "board browser webview load_url failed");
+                } else {
+                    self.browser_loaded_url = Some(url.to_string());
+                }
+            }
+            if self.browser_last_bounds != Some(rect) {
+                if let Err(err) = wv.set_bounds(rect.to_wry_rect()) {
+                    tracing::warn!(%err, "board browser webview set_bounds failed");
+                } else {
+                    self.browser_last_bounds = Some(rect);
+                }
+            }
+            if !self.browser_visible {
+                if let Err(err) = wv.set_visible(true) {
+                    tracing::warn!(%err, "board browser webview set_visible(true) failed");
+                } else {
+                    self.browser_visible = true;
+                }
+            }
+        }
+    }
 }
 
 impl Drop for BoardWebViewHost {
@@ -1652,6 +2397,48 @@ pub(crate) struct BoardUiState {
     pub(crate) creo_pending: std::collections::HashMap<String, String>,
     /// `ID をコピー` を押した直後の item（メニューの文言で知らせる）
     pub(crate) creo_copied_item: Option<String>,
+    /// Browser アイテムの追加バーと URL 同期状態
+    pub(crate) browser: BoardBrowserState,
+}
+
+/// Board の Browser アイテム（`browser` / `url`）の UI 状態。
+#[derive(Default)]
+pub(crate) struct BoardBrowserState {
+    pub(crate) add_open: bool,
+    pub(crate) add_input: Option<Entity<CreoInput>>,
+    pub(crate) url_input: Option<Entity<CreoInput>>,
+    /// item id → 最後に確認した `item.content` の署名（外部 `board_update` で変わったら新 URL を優先）
+    pub(crate) source_sig_by_item: std::collections::HashMap<String, u64>,
+    /// item id → URL バーから送信済みで自己 `board_update` エコー待ちの署名（中間フレームの巻き戻し防止）
+    pub(crate) pending_self_update_sig_by_item: std::collections::HashMap<String, u64>,
+    /// item id → 直近に表示した正規化 URL（同じ Lane 内で別アイテムへ切り替えて戻った時に復元）
+    pub(crate) last_url_by_item: std::collections::HashMap<String, String>,
+    /// URL 入力欄に最後にプログラムから同期した `(item_id, url)`
+    pub(crate) url_input_synced: Option<(String, String)>,
+    /// ユーザーが URL 入力欄を最後に編集（文字変更 or IME 変換開始）した時刻
+    pub(crate) last_url_input_edit_at: Option<std::time::Instant>,
+    /// 子 WebView 側で実際に発生した最新遷移。編集猶予を過ぎていればフォーカス残留や IME 固着中でも追従同期する
+    pub(crate) pending_webview_nav_sync: Option<(String, String)>,
+    /// `+ Browser` / Local URL チップで追加した直後の追従先 `(lane_addr, 追加前の先頭 item_id)`
+    pub(crate) follow_newest_for_lane: Option<(String, Option<String>)>,
+}
+
+impl BoardBrowserState {
+    pub(crate) fn retain_items(&mut self, alive: &std::collections::HashSet<&str>) {
+        self.source_sig_by_item
+            .retain(|id, _| alive.contains(id.as_str()));
+        self.pending_self_update_sig_by_item
+            .retain(|id, _| alive.contains(id.as_str()));
+        self.last_url_by_item
+            .retain(|id, _| alive.contains(id.as_str()));
+        if self
+            .url_input_synced
+            .as_ref()
+            .is_some_and(|(id, _)| !alive.contains(id.as_str()))
+        {
+            self.url_input_synced = None;
+        }
+    }
 }
 
 /// Board の `image` item を GPUI で直接描く状態（表示中の 1 枚だけを保持）。
@@ -1864,7 +2651,15 @@ impl BoardUiState {
             creo_menu_item: None,
             creo_pending: std::collections::HashMap::new(),
             creo_copied_item: None,
+            browser: BoardBrowserState::default(),
         }
+    }
+
+    pub(crate) fn set_event_proxy(
+        &mut self,
+        proxy: crate::event_proxy::EventLoopProxy<crate::events::AppEvent>,
+    ) {
+        self.webview_host.borrow_mut().set_event_proxy(proxy);
     }
 
     pub(crate) fn focus_parent(&self) {
@@ -1873,6 +2668,10 @@ impl BoardUiState {
 
     pub(crate) fn hide_webview(&self) {
         self.webview_host.borrow_mut().hide();
+    }
+
+    pub(crate) fn teardown_browser(&self) {
+        self.webview_host.borrow_mut().teardown_browser();
     }
 
     pub(crate) fn teardown(&self) {
@@ -2269,6 +3068,46 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
                     .child(thumb_bar(10.0, 5.0, faint))
                     .child(thumb_bar(9.0, 8.0, ink)),
             ),
+        BoardThumbnailKind::Browser => div()
+            .w(logical_px(30.0))
+            .h(logical_px(22.0))
+            .rounded(logical_px(2.5))
+            .border_1()
+            .border_color(to_rgba(ink))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .h(logical_px(6.0))
+                    .px(logical_px(2.5))
+                    .bg(to_rgba(faint))
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(1.5))
+                    .child(
+                        div()
+                            .w(logical_px(2.5))
+                            .h(logical_px(2.5))
+                            .rounded_full()
+                            .bg(to_rgba(ink)),
+                    )
+                    .child(thumb_bar(14.0, 1.5, ink)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        CreoIcon::new(CreoIconName::Globe)
+                            .size(CreoIconSize::Xs)
+                            .color(to_hsla(theme.text_tertiary)),
+                    ),
+            ),
         BoardThumbnailKind::UiLayout => div()
             .flex()
             .gap(logical_px(2.0))
@@ -2444,16 +3283,358 @@ fn render_board_thumbnail_card(
         .into_any_element()
 }
 
+fn render_add_browser_drawer(
+    shell: &mut VpShell,
+    repo_path: &str,
+    lane_addr: &str,
+    lane_name: &str,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let add_input = shell.ensure_add_browser_input(cx);
+    let lane_key = (repo_path.to_string(), lane_addr.to_string());
+    let local_entries: Vec<(String, String, String, creo_ui_gpui::PresenceState)> = shell
+        .lanes_panel
+        .local_urls_by_lane
+        .get(&lane_key)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let normalized = normalize_browser_url(&entry.url).ok()?;
+                    let probe = shell.lanes_panel.local_url_probes.get(&(
+                        repo_path.to_string(),
+                        lane_addr.to_string(),
+                        entry.id.clone(),
+                    ));
+                    let dot = super::lanes_panel::probe_presence_state(probe);
+                    Some((entry.id.clone(), entry.label.clone(), normalized, dot))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(div().flex_1().min_w_0().child(add_input))
+        .child(
+            CreoButton::new("board-add-browser-submit", "追加")
+                .variant(CreoButtonVariant::Primary)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, win, cx| {
+                    shell.submit_add_browser_input(win, cx);
+                })),
+        )
+        .child(
+            CreoButton::new("board-add-browser-close", "閉じる")
+                .variant(CreoButtonVariant::Ghost)
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(|shell, _ev, _win, cx| {
+                    shell.close_add_browser_drawer(cx);
+                })),
+        );
+
+    let mut drawer = div()
+        .id("board-add-browser-drawer")
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(tokens::SPACING_XS))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(row);
+
+    if !local_entries.is_empty() {
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                div()
+                    .text_size(logical_px(10.0))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child("Local URLs:"),
+            );
+        for (idx, (id, label, url, dot_state)) in local_entries.into_iter().enumerate() {
+            let chip_lane_addr = lane_addr.to_string();
+            let chip_lane_name = lane_name.to_string();
+            let chip_url = url.clone();
+            let chip_title = Some(label.clone());
+            let host_label = format_browser_host_label(&url);
+            let display = if label.trim().is_empty() || label == id {
+                host_label
+            } else {
+                format!("{label} · {host_label}")
+            };
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("board-local-url-chip-{idx}")))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("{display} を Browser で開く")))
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(4.0))
+                    .px(logical_px(6.0))
+                    .py(logical_px(2.0))
+                    .rounded(logical_px(tokens::RADIUS_XS))
+                    .bg(to_rgba(theme.surface_surface))
+                    .border_1()
+                    .border_color(to_rgba(theme.surface_border_subtle))
+                    .cursor_pointer()
+                    .hover({
+                        let border = to_rgba(theme.surface_border);
+                        move |s| s.border_color(border)
+                    })
+                    .child(
+                        PresenceDot::new(
+                            SharedString::from(format!("board-local-url-dot-{idx}")),
+                            dot_state,
+                        )
+                        .diameter(6.0),
+                    )
+                    .child(
+                        div()
+                            .max_w(logical_px(220.0))
+                            .truncate()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                            .text_color(to_rgba(theme.text_primary))
+                            .child(SharedString::from(display)),
+                    )
+                    .on_click(cx.listener(move |shell, _ev, win, cx| {
+                        shell.pin_browser_url(
+                            &chip_lane_addr,
+                            &chip_lane_name,
+                            &chip_url,
+                            chip_title.clone(),
+                            win,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        drawer = drawer.child(chips);
+    }
+
+    drawer.into_any_element()
+}
+
+fn browser_nav_icon_btn(
+    id: &'static str,
+    aria_label: &'static str,
+    icon: CreoIconName,
+    enabled: bool,
+    theme: &CreoTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let icon_color = to_hsla(if enabled {
+        theme.text_secondary
+    } else {
+        theme.text_tertiary
+    });
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex_shrink_0()
+        .w(logical_px(24.0))
+        .h(logical_px(24.0))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+        })
+        .when(!enabled, |d| d.opacity(0.45))
+        .child(CreoIcon::new(icon).size(CreoIconSize::Xs).color(icon_color))
+}
+
+fn render_browser_bar(
+    shell: &mut VpShell,
+    item_id: &str,
+    effective_url: Option<&str>,
+    theme: &CreoTheme,
+    window: &mut Window,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let mut url_input = shell.ensure_browser_url_input(cx);
+    let target_text = effective_url.unwrap_or("");
+    let is_focused = url_input.read(cx).focus_handle(cx).is_focused(window);
+    let is_composing = url_input.read(cx).is_composing();
+    let sync_key = (item_id.to_string(), target_text.to_string());
+
+    let pending_force = shell
+        .board_ui
+        .browser
+        .pending_webview_nav_sync
+        .as_ref()
+        .is_some_and(|(id, u)| id == item_id && u == target_text);
+    let force_sync = pending_force
+        && should_force_sync_url_bar_from_webview(
+            shell
+                .board_ui
+                .browser
+                .last_url_input_edit_at
+                .map(|t| t.elapsed()),
+        );
+    if force_sync {
+        shell.board_ui.browser.pending_webview_nav_sync = None;
+        if is_composing {
+            // 子 WebView 側へ直接クリックして遷移した後に IME 変換状態が固着している場合は
+            // エンティティごと作り直して marked_range とフォーカスを確実に解除する。
+            shell.board_ui.browser.url_input = None;
+            url_input = shell.ensure_browser_url_input(cx);
+        }
+        shell.board_ui.browser.url_input_synced = Some(sync_key);
+        shell.board_ui.browser.last_url_input_edit_at = None;
+        url_input.update(cx, |inp, cx| {
+            inp.set_text(target_text.to_string(), window, cx)
+        });
+        if is_focused {
+            window.focus(&shell.focus_handle, cx);
+        }
+    } else if !is_focused
+        && !is_composing
+        && shell.board_ui.browser.url_input_synced.as_ref() != Some(&sync_key)
+    {
+        shell.board_ui.browser.url_input_synced = Some(sync_key);
+        shell.board_ui.browser.last_url_input_edit_at = None;
+        url_input.update(cx, |inp, cx| {
+            inp.set_text(target_text.to_string(), window, cx)
+        });
+    }
+
+    let has_valid_url = effective_url.is_some();
+    let scheme_pill = effective_url.map(|url| {
+        let tag = browser_scheme_tag(url);
+        let variant = match tag {
+            BrowserSchemeTag::Local => CreoPillVariant::Brand,
+            BrowserSchemeTag::Https => CreoPillVariant::Success,
+            BrowserSchemeTag::Http => CreoPillVariant::Warning,
+        };
+        CreoPill::new(tag.label())
+            .variant(variant)
+            .shape(CreoPillShape::Square)
+            .size(CreoPillSize::S)
+    });
+
+    let back_btn = browser_nav_icon_btn(
+        "board-browser-back",
+        "戻る",
+        CreoIconName::ArrowLeft,
+        has_valid_url,
+        theme,
+    )
+    .when(has_valid_url, |d| {
+        d.on_click(cx.listener(|shell, _ev, _win, _cx| {
+            shell.browser_go_back();
+        }))
+    });
+    let forward_btn = browser_nav_icon_btn(
+        "board-browser-forward",
+        "進む",
+        CreoIconName::ArrowRight,
+        has_valid_url,
+        theme,
+    )
+    .when(has_valid_url, |d| {
+        d.on_click(cx.listener(|shell, _ev, _win, _cx| {
+            shell.browser_go_forward();
+        }))
+    });
+    let reload_btn = browser_nav_icon_btn(
+        "board-browser-reload",
+        "リロード",
+        CreoIconName::Refresh,
+        has_valid_url,
+        theme,
+    )
+    .when(has_valid_url, |d| {
+        d.on_click(cx.listener(|shell, _ev, _win, _cx| {
+            shell.browser_reload();
+        }))
+    });
+    let external_url = effective_url.map(str::to_string);
+    let external_btn = browser_nav_icon_btn(
+        "board-browser-open-external",
+        "外部ブラウザで開く",
+        CreoIconName::ExternalLink,
+        has_valid_url,
+        theme,
+    )
+    .when_some(external_url, |d, url| {
+        d.on_click(cx.listener(move |shell, _ev, _win, _cx| {
+            shell.open_external_url(url.clone());
+        }))
+    });
+
+    let mut bar = div()
+        .id("board-browser-bar")
+        .w_full()
+        .flex_shrink_0()
+        .px(logical_px(tokens::SPACING_S))
+        .py(logical_px(4.0))
+        .bg(to_rgba(theme.surface_bg_subtle))
+        .border_b_1()
+        .border_color(to_rgba(theme.surface_border_subtle))
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(back_btn)
+        .child(forward_btn)
+        .child(reload_btn);
+    if let Some(pill) = scheme_pill {
+        bar = bar.child(pill);
+    }
+    bar.child(div().flex_1().min_w_0().child(url_input))
+        .child(external_btn)
+        .into_any_element()
+}
+
 pub(crate) fn render_board_pane(
     shell: &mut VpShell,
     repo_path: &str,
     lane: &LaneInfo,
+    window: &mut Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = shell.creo_theme(cx);
     let lane_addr = lane.address.key();
     let lane_name = lane.address.name.clone();
     let snapshot = active_lane_board_snapshot(shell, repo_path, lane);
+    if should_follow_new_browser_item(
+        shell.board_ui.browser.follow_newest_for_lane.as_ref(),
+        &lane_addr,
+        snapshot.items.first().map(|it| it.id.as_str()),
+    ) && let Some(newest) = snapshot.items.first()
+    {
+        shell.board_ui.browser.follow_newest_for_lane = None;
+        shell
+            .board_ui
+            .selected_item_by_lane
+            .insert(lane_addr.clone(), newest.id.clone());
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::BoardMutate {
+                method: "board_set_cursor".to_string(),
+                body: serde_json::json!({
+                    "scope": "lane",
+                    "lane": board_rpc_lane_arg(&lane_name),
+                    "item_id": newest.id,
+                }),
+            },
+            &mut shell.ui,
+            &shell.runtime,
+        );
+    }
     let override_id = shell
         .board_ui
         .selected_item_by_lane
@@ -2465,7 +3646,44 @@ pub(crate) fn render_board_pane(
         let alive: std::collections::HashSet<&str> =
             snapshot.items.iter().map(|it| it.id.as_str()).collect();
         shell.board_ui.drawio.retain_items(&alive);
+        shell.board_ui.browser.retain_items(&alive);
     }
+    // browser: 選択中アイテムの URL を検証し、有効なら直近遷移 URL または item.content 由来の URL を決める。
+    let browser_view: Option<Result<String, String>> = match selected.as_ref() {
+        Some(item)
+            if render_mode == Some(BoardRenderMode::ChildWebView(BoardWebViewKind::Browser)) =>
+        {
+            let sig = browser_content_signature(&item.content);
+            match parse_browser_item_spec(&item.content) {
+                Ok(spec) => {
+                    let effective = apply_browser_source_update(
+                        &mut shell.board_ui.browser.source_sig_by_item,
+                        &mut shell.board_ui.browser.pending_self_update_sig_by_item,
+                        &mut shell.board_ui.browser.last_url_by_item,
+                        &item.id,
+                        &spec.url,
+                        sig,
+                    );
+                    Some(Ok(effective))
+                }
+                Err(reason) => {
+                    shell
+                        .board_ui
+                        .browser
+                        .pending_self_update_sig_by_item
+                        .remove(&item.id);
+                    shell
+                        .board_ui
+                        .browser
+                        .source_sig_by_item
+                        .insert(item.id.clone(), sig);
+                    shell.board_ui.browser.last_url_by_item.remove(&item.id);
+                    Some(Err(reason))
+                }
+            }
+        }
+        _ => None,
+    };
     // draw.io: 選択中なら現在の姿（ページ・書き出しキー）を求め、書き出しと元ファイルの見張りを手配する。
     let drawio_view = match selected.as_ref() {
         Some(item)
@@ -2522,7 +3740,19 @@ pub(crate) fn render_board_pane(
         overlay_open,
         render_mode,
     );
-    if !can_show_webview {
+    let browser_invalid = matches!(browser_view.as_ref(), Some(Err(_)));
+    let viewing_browser_item =
+        render_mode == Some(BoardRenderMode::ChildWebView(BoardWebViewKind::Browser));
+    if !shell.board_ui.open
+        || shell.active_section != NavSection::Lanes
+        || !viewing_browser_item
+        || browser_invalid
+    {
+        // Board 閉鎖・他セクション・Browser 以外のアイテム・不正 URL へ離れたら完全破棄して裏実行を止める。
+        shell.board_ui.teardown_browser();
+    }
+    if !can_show_webview || browser_invalid {
+        // 一時ポップオーバー（overlay_open）表示中などは非表示＋フォーカス返還に留め、復帰時に状態を保つ。
         shell.board_ui.hide_webview();
     }
 
@@ -2534,6 +3764,24 @@ pub(crate) fn render_board_pane(
         .flex()
         .items_center()
         .gap(logical_px(tokens::SPACING_XS));
+
+    {
+        let add_repo_path = repo_path.to_string();
+        let add_lane_addr = lane_addr.clone();
+        let add_open = shell.board_ui.browser.add_open;
+        actions = actions.child(
+            CreoButton::new("board-add-browser-btn", "+ Browser")
+                .variant(if add_open {
+                    CreoButtonVariant::Secondary
+                } else {
+                    CreoButtonVariant::Ghost
+                })
+                .size(CreoButtonSize::S)
+                .on_click(cx.listener(move |shell, _ev, win, cx| {
+                    shell.toggle_add_browser_drawer(&add_repo_path, &add_lane_addr, win, cx);
+                })),
+        );
+    }
 
     if let Some(ref item) = selected
         && drawio_view.is_some()
@@ -2581,8 +3829,14 @@ pub(crate) fn render_board_pane(
 
     if let Some(ref item) = selected {
         let is_image = item.content_type.eq_ignore_ascii_case("image");
+        let is_browser = is_browser_content_type(&item.content_type);
         let copy_target = if is_image {
             item.source_path.clone()
+        } else if is_browser {
+            match browser_view.as_ref() {
+                Some(Ok(url)) => Some(url.clone()),
+                _ => Some(item.content.clone()),
+            }
         } else {
             Some(item.content.clone())
         };
@@ -2601,16 +3855,18 @@ pub(crate) fn render_board_pane(
             );
         }
 
-        let export_item = item.clone();
-        actions = actions.child(
-            CreoButton::new("board-browser-btn", "Browser")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(move |shell, _ev, win, cx| {
-                    let theme = cx.creo_theme_for_window(win);
-                    shell.open_board_item_in_browser(&export_item, &theme);
-                })),
-        );
+        if !is_browser {
+            let export_item = item.clone();
+            actions = actions.child(
+                CreoButton::new("board-browser-btn", "Browser")
+                    .variant(CreoButtonVariant::Ghost)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _ev, win, cx| {
+                        let theme = cx.creo_theme_for_window(win);
+                        shell.open_board_item_in_browser(&export_item, &theme);
+                    })),
+            );
+        }
     }
 
     if item_count > 0 {
@@ -2823,7 +4079,16 @@ pub(crate) fn render_board_pane(
         bar.child(right)
     });
 
-    // 3b. draw.io のページ切替（複数ページの時だけ）
+    // 3b. Browser のミニマルナビゲーションバー（選択中が browser / url の時だけ）
+    let browser_bar = match (selected.as_ref(), browser_view.as_ref()) {
+        (Some(item), Some(view)) => {
+            let eff = view.as_ref().ok().map(String::as_str);
+            Some(render_browser_bar(shell, &item.id, eff, &theme, window, cx))
+        }
+        _ => None,
+    };
+
+    // 3c. draw.io のページ切替（複数ページの時だけ）
     let page_bar = match (selected.as_ref(), drawio_view.as_ref()) {
         (Some(item), Some(view)) => match view.pages.as_ref() {
             Ok(pages) if pages.len() > 1 => {
@@ -2948,6 +4213,125 @@ pub(crate) fn render_board_pane(
                     .child(content_el)
                     .into_any_element()
             }
+            BoardRenderMode::ChildWebView(BoardWebViewKind::Browser) => {
+                match browser_view.as_ref() {
+                    Some(Err(reason)) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(logical_px(tokens::SPACING_L))
+                        .child(
+                            CreoSurface::new()
+                                .elevation(SurfaceElevation::Card)
+                                .padding(SurfacePadding::M)
+                                .map_div(|d| {
+                                    d.max_w(logical_px(420.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(logical_px(tokens::SPACING_XS))
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(logical_px(tokens::SPACING_XS))
+                                        .child(
+                                            CreoIcon::new(CreoIconName::Warning)
+                                                .size(CreoIconSize::S)
+                                                .color(to_hsla(theme.semantic_warning)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(to_rgba(theme.text_primary))
+                                                .child("無効な Browser URL"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                        .text_color(to_rgba(theme.text_secondary))
+                                        .child(SharedString::from(reason.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                        .text_color(to_rgba(theme.text_tertiary))
+                                        .child("上部の URL バーに有効な http:// または https:// URL を入力して Enter で修正できます。"),
+                                ),
+                        )
+                        .into_any_element(),
+                    Some(Ok(effective_url)) => {
+                        if !can_show_webview {
+                            let reason = if overlay_open {
+                                "ポップオーバー表示中は子 WebView を一時非表示にしています"
+                            } else {
+                                "Lanes セクションに戻ると子 WebView を再表示します"
+                            };
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p(logical_px(tokens::SPACING_L))
+                                .child(
+                                    div()
+                                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                        .text_color(to_rgba(theme.text_tertiary))
+                                        .child(reason),
+                                )
+                                .into_any_element()
+                        } else {
+                            let init_err = shell
+                                .board_ui
+                                .webview_host
+                                .borrow()
+                                .browser_init_error
+                                .clone();
+                            let host = shell.board_ui.webview_host.clone();
+                            let item_id = item.id.clone();
+                            let url = effective_url.clone();
+                            let mut stage = div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .relative()
+                                .bg(to_rgba(theme.surface_bg_base))
+                                .child(
+                                    canvas(
+                                        |bounds, _window, _cx| bounds,
+                                        move |bounds, _, window, _cx| {
+                                            let rect = LogicalRect::from_gpui_bounds(bounds);
+                                            host.borrow_mut().sync_browser(
+                                                window, rect, &item_id, &url,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                );
+                            if let Some(err) = init_err {
+                                stage = stage.child(
+                                    div().p(logical_px(tokens::SPACING_M)).child(
+                                        CreoPill::new(SharedString::from(format!(
+                                            "WebView 初期化エラー: {err}"
+                                        )))
+                                        .variant(CreoPillVariant::Error)
+                                        .size(CreoPillSize::S),
+                                    ),
+                                );
+                            }
+                            stage.into_any_element()
+                        }
+                    }
+                    None => div().flex_1().min_h_0().w_full().into_any_element(),
+                }
+            }
             BoardRenderMode::ChildWebView(kind) => {
                 if !can_show_webview {
                     let reason = if overlay_open {
@@ -3068,6 +4452,11 @@ pub(crate) fn render_board_pane(
     };
 
     container = container.child(header);
+    if shell.board_ui.browser.add_open {
+        let drawer =
+            render_add_browser_drawer(shell, repo_path, &lane_addr, &lane_name, &theme, cx);
+        container = container.child(drawer);
+    }
     if let Some(notice) = shell.board_ui.notice.clone() {
         container = container.child(
             div()
@@ -3114,6 +4503,9 @@ pub(crate) fn render_board_pane(
     }
     if let Some(meta) = meta_bar {
         container = container.child(meta);
+    }
+    if let Some(bar) = browser_bar {
+        container = container.child(bar);
     }
     if let Some(bar) = page_bar {
         container = container.child(bar);
@@ -3171,11 +4563,287 @@ impl VpShell {
         self.board_ui.confirm_clear = false;
         self.ui.board_open = false;
         self.board_ui.clear_image_viewer(cx);
+        self.board_ui.teardown_browser();
         self.board_ui.hide_webview();
         // 開いたままのメニューを持ち越すと、次に開いた時に WebView が隠れ続ける。
         self.board_ui.creo_menu_item = None;
         self.board_ui.creo_copied_item = None;
+        self.board_ui.browser.add_open = false;
         cx.notify();
+    }
+
+    pub(crate) fn ensure_add_browser_input(&mut self, cx: &mut Context<Self>) -> Entity<CreoInput> {
+        if let Some(existing) = self.board_ui.browser.add_input.as_ref() {
+            return existing.clone();
+        }
+        let shell_weak = cx.weak_entity();
+        let entity = cx.new(|cx| {
+            CreoInput::new("http://localhost:3000 または https://...", cx).on_submit(
+                move |_text, window, cx| {
+                    let shell_weak = shell_weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell_weak.update(cx, |shell, cx| {
+                            shell.submit_add_browser_input(window, cx);
+                        });
+                    });
+                },
+            )
+        });
+        self.board_ui.browser.add_input = Some(entity.clone());
+        entity
+    }
+
+    pub(crate) fn ensure_browser_url_input(&mut self, cx: &mut Context<Self>) -> Entity<CreoInput> {
+        if let Some(existing) = self.board_ui.browser.url_input.as_ref() {
+            return existing.clone();
+        }
+        let shell_weak = cx.weak_entity();
+        let entity = cx.new(|cx| {
+            CreoInput::new("http://localhost:3000 または https://...", cx).on_submit(
+                move |_text, window, cx| {
+                    let shell_weak = shell_weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell_weak.update(cx, |shell, cx| {
+                            shell.submit_browser_url_bar(window, cx);
+                        });
+                    });
+                },
+            )
+        });
+        cx.observe(&entity, |shell, input, cx| {
+            let inp = input.read(cx);
+            let synced = shell
+                .board_ui
+                .browser
+                .url_input_synced
+                .as_ref()
+                .map(|(_, text)| text.as_str());
+            if inp.is_composing() || synced != Some(inp.text()) {
+                shell.board_ui.browser.last_url_input_edit_at = Some(std::time::Instant::now());
+            }
+        })
+        .detach();
+        self.board_ui.browser.url_input = Some(entity.clone());
+        entity
+    }
+
+    pub(crate) fn toggle_add_browser_drawer(
+        &mut self,
+        repo_path: &str,
+        lane_addr: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board_ui.browser.add_open {
+            self.board_ui.browser.add_open = false;
+            cx.notify();
+            return;
+        }
+        self.board_ui.browser.add_open = true;
+        self.board_ui.notice = None;
+        let input = self.ensure_add_browser_input(cx);
+        window.focus(&input.read(cx).focus_handle(cx), cx);
+        super::lanes_panel::load_local_urls(self, repo_path.to_string(), lane_addr.to_string(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_add_browser_drawer(&mut self, cx: &mut Context<Self>) {
+        self.board_ui.browser.add_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn submit_add_browser_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.board_ui.browser.add_input.clone() else {
+            return;
+        };
+        if input.read(cx).is_composing() {
+            return;
+        }
+        let raw = input.read(cx).text().to_string();
+        let Some((_, lane)) = super::workspace::find_active_lane_in(&self.ui.sidebar_state)
+            .map(|(r, l)| (r.to_string(), l.clone()))
+        else {
+            self.board_ui.notice = Some("アクティブな lane が見つかりません".to_string());
+            cx.notify();
+            return;
+        };
+        self.pin_browser_url(
+            &lane.address.key(),
+            &lane.address.name,
+            &raw,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn pin_browser_url(
+        &mut self,
+        lane_addr: &str,
+        lane_name: &str,
+        raw_url: &str,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = match normalize_browser_url(raw_url) {
+            Ok(url) => url,
+            Err(reason) => {
+                self.board_ui.notice = Some(reason);
+                cx.notify();
+                return;
+            }
+        };
+        self.board_ui.notice = None;
+        self.board_ui.browser.add_open = false;
+        if let Some(input) = self.board_ui.browser.add_input.clone() {
+            input.update(cx, |inp, cx| inp.set_text("", window, cx));
+        }
+        // 過去アイテム閲覧中でも daemon は scrollback 保護で cursor を動かさないため、
+        // GUI から追加したときだけ新着先頭アイテム到着への追従を予約する。
+        let prev_first_id = super::workspace::find_active_lane_in(&self.ui.sidebar_state)
+            .filter(|(_, lane)| lane.address.key() == lane_addr)
+            .and_then(|(repo_path, lane)| {
+                active_lane_board_snapshot(self, repo_path, lane)
+                    .items
+                    .first()
+                    .map(|it| it.id.clone())
+            });
+        self.board_ui.browser.follow_newest_for_lane = Some((lane_addr.to_string(), prev_first_id));
+        self.board_ui.selected_item_by_lane.remove(lane_addr);
+        let body = browser_show_body(&normalized, title, board_rpc_lane_arg(lane_name));
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::BoardMutate {
+                method: "show".to_string(),
+                body,
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_browser_url_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.board_ui.browser.url_input.clone() else {
+            return;
+        };
+        if input.read(cx).is_composing() {
+            return;
+        }
+        let raw = input.read(cx).text().to_string();
+        let normalized = match normalize_browser_url(&raw) {
+            Ok(url) => url,
+            Err(reason) => {
+                self.board_ui.notice = Some(reason);
+                cx.notify();
+                return;
+            }
+        };
+        let Some((repo_path, lane)) = super::workspace::find_active_lane_in(&self.ui.sidebar_state)
+            .map(|(r, l)| (r.to_string(), l.clone()))
+        else {
+            return;
+        };
+        let lane_addr = lane.address.key();
+        let snapshot = active_lane_board_snapshot(self, &repo_path, &lane);
+        let override_id = self
+            .board_ui
+            .selected_item_by_lane
+            .get(&lane_addr)
+            .map(String::as_str);
+        let Some(item) = resolve_selected_item(&snapshot, override_id).cloned() else {
+            return;
+        };
+        if !is_browser_content_type(&item.content_type) {
+            return;
+        }
+        self.board_ui.notice = None;
+        let updated_content = browser_updated_content(&item.content, &normalized);
+        // `source_sig_by_item` はまだ進めず pending に記録する。
+        // これにより ①エコー到着前の中間フレームでも新 URL を維持し、②即時 302 リダイレクト後の
+        // 自己エコー到着でも 302 先から巻き戻らず、③外部 board_update 到着時だけ切り替わる。
+        self.board_ui
+            .browser
+            .pending_self_update_sig_by_item
+            .insert(item.id.clone(), browser_content_signature(&updated_content));
+        self.board_ui
+            .browser
+            .last_url_by_item
+            .insert(item.id.clone(), normalized.clone());
+        self.board_ui.browser.url_input_synced = Some((item.id.clone(), normalized.clone()));
+        self.board_ui.browser.last_url_input_edit_at = None;
+        self.board_ui.browser.pending_webview_nav_sync = None;
+        input.update(cx, |inp, cx| inp.set_text(normalized.clone(), window, cx));
+        self.board_ui
+            .webview_host
+            .borrow_mut()
+            .browser_reset_and_load(&item.id, &normalized);
+
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::BoardMutate {
+                method: "board_update".to_string(),
+                body: serde_json::json!({
+                    "scope": "lane",
+                    "lane": board_rpc_lane_arg(&lane.address.name),
+                    "id": item.id,
+                    "content": updated_content,
+                    "content_type": item.content_type,
+                }),
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_board_browser_navigated(&mut self, item_id: &str, epoch: u64, url: &str) {
+        let accepted = {
+            let host = self.board_ui.webview_host.borrow();
+            accept_browser_nav_event(
+                host.browser_epoch(),
+                host.browser_loaded_item_id(),
+                epoch,
+                item_id,
+            )
+        };
+        if !accepted {
+            return;
+        }
+        if classify_browser_navigation_url(url) != NavigationDecision::AllowInWebView {
+            return;
+        }
+        let Ok(normalized) = normalize_browser_url(url) else {
+            return;
+        };
+        let changed = self
+            .board_ui
+            .browser
+            .last_url_by_item
+            .get(item_id)
+            .map(String::as_str)
+            != Some(normalized.as_str());
+        self.board_ui
+            .browser
+            .last_url_by_item
+            .insert(item_id.to_string(), normalized.clone());
+        if changed {
+            self.board_ui.browser.pending_webview_nav_sync =
+                Some((item_id.to_string(), normalized));
+        }
+    }
+
+    pub(crate) fn browser_go_back(&self) {
+        self.board_ui.webview_host.borrow().browser_go_back();
+    }
+
+    pub(crate) fn browser_go_forward(&self) {
+        self.board_ui.webview_host.borrow().browser_go_forward();
+    }
+
+    pub(crate) fn browser_reload(&self) {
+        self.board_ui.webview_host.borrow().browser_reload();
     }
 
     /// Board で選択中の `image` item について、表示中の 1 枚だけ原寸（元ファイル）または縮小版（thumb）を
@@ -3299,7 +4967,7 @@ impl VpShell {
     }
 
     pub(crate) fn ensure_active_board_loaded(&mut self) {
-        if !self.board_ui.open {
+        if !self.board_ui.open || self.active_section != super::NavSection::Lanes {
             return;
         }
         let Some((repo_path, lane)) = super::workspace::find_active_lane_in(&self.ui.sidebar_state)
@@ -3360,6 +5028,9 @@ impl VpShell {
         item_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.board_ui.webview_host.borrow().browser_loaded_item_id() == Some(item_id) {
+            self.board_ui.teardown_browser();
+        }
         crate::app::dispatch_window_event(
             crate::events::AppEvent::BoardMutate {
                 method: "board_delete_item".to_string(),
@@ -3380,6 +5051,7 @@ impl VpShell {
         if let Some(addr) = self.ui.sidebar_state.active_lane_address.as_deref() {
             self.board_ui.selected_item_by_lane.remove(addr);
         }
+        self.board_ui.teardown_browser();
         self.board_ui.hide_webview();
         crate::app::dispatch_window_event(
             crate::events::AppEvent::BoardMutate {
@@ -4883,6 +6555,457 @@ mod tests {
 
         assert!(hover.border == theme.surface_border);
         assert!(hover.bg == idle.bg);
+    }
+
+    #[test]
+    fn browser_url_normalization_accepts_http_https_and_safe_shorthands() {
+        assert_eq!(
+            normalize_browser_url("http://localhost:3000").as_deref(),
+            Ok("http://localhost:3000/")
+        );
+        assert_eq!(
+            normalize_browser_url("  localhost:5173/app?a=1  ").as_deref(),
+            Ok("http://localhost:5173/app?a=1")
+        );
+        assert_eq!(
+            normalize_browser_url("localhost").as_deref(),
+            Ok("http://localhost/")
+        );
+        assert_eq!(
+            normalize_browser_url("127.0.0.1:8080/health").as_deref(),
+            Ok("http://127.0.0.1:8080/health")
+        );
+        assert_eq!(
+            normalize_browser_url("[::1]:3000/test").as_deref(),
+            Ok("http://[::1]:3000/test")
+        );
+        assert_eq!(
+            normalize_browser_url("docs.rs/gpui").as_deref(),
+            Ok("https://docs.rs/gpui")
+        );
+        assert_eq!(
+            normalize_browser_url("localhost.evil.com").as_deref(),
+            Ok("https://localhost.evil.com/")
+        );
+        assert_eq!(
+            normalize_browser_url("https://example.com/a/b").as_deref(),
+            Ok("https://example.com/a/b")
+        );
+    }
+
+    #[test]
+    fn browser_url_normalization_rejects_dangerous_or_malformed_inputs() {
+        let too_long = format!("https://example.com/{}", "a".repeat(4096));
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "javascript:alert(1.2)",
+            "data:text/html,<script>alert(1)</script>",
+            "blob:null/1234",
+            "about:blank",
+            "mailto:user@example.com",
+            "ftp://example.com/file",
+            "custom://host/path",
+            "http://",
+            "http://localhost:3000\nfoo",
+            "http://localhost:3000\0",
+            "http://foo bar.com",
+            "/etc/passwd",
+            too_long.as_str(),
+        ] {
+            assert!(
+                normalize_browser_url(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_browser_item_spec_supports_plain_url_and_json_object() {
+        assert_eq!(
+            parse_browser_item_spec("localhost:5173"),
+            Ok(BrowserItemSpec {
+                url: "http://localhost:5173/".to_string(),
+                title: None,
+            })
+        );
+        assert_eq!(
+            parse_browser_item_spec(r#"{"url":"http://localhost:3000","title":"  Vite  "}"#),
+            Ok(BrowserItemSpec {
+                url: "http://localhost:3000/".to_string(),
+                title: Some("Vite".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_browser_item_spec(r#"{"url":"docs.rs/gpui","title":""}"#),
+            Ok(BrowserItemSpec {
+                url: "https://docs.rs/gpui".to_string(),
+                title: None,
+            })
+        );
+        assert!(parse_browser_item_spec(r#"{"url":"javascript:alert(1)"}"#).is_err());
+        assert!(parse_browser_item_spec(r#"{"title":"no url"}"#).is_err());
+        assert!(parse_browser_item_spec(r#"{not-json"#).is_err());
+    }
+
+    #[test]
+    fn browser_items_route_to_separated_browser_webview_and_metadata() {
+        for ct in ["browser", "BROWSER", "url", "Url"] {
+            let item = sample_item("b1", ct, "http://localhost:3000");
+            assert_eq!(
+                classify_render_mode(&item),
+                BoardRenderMode::ChildWebView(BoardWebViewKind::Browser)
+            );
+            assert_eq!(content_type_badge(&item), "Browser");
+            assert_eq!(classify_board_thumbnail(&item), BoardThumbnailKind::Browser);
+            assert_eq!(board_thumbnail_sublabel(&item), "localhost:3000");
+            assert_eq!(item_label(&item, 0), "#1 localhost:3000");
+            assert!(!is_creorizable(&item));
+            assert!(should_show_child_webview(
+                true,
+                NavSection::Lanes,
+                true,
+                false,
+                Some(classify_render_mode(&item))
+            ));
+            assert!(!should_show_child_webview(
+                true,
+                NavSection::Lanes,
+                true,
+                true,
+                Some(classify_render_mode(&item))
+            ));
+        }
+
+        let json_item = sample_item(
+            "b2",
+            "browser",
+            r#"{"url":"https://docs.rs/gpui","title":"GPUI Docs"}"#,
+        );
+        assert_eq!(item_label(&json_item, 1), "#2 GPUI Docs");
+        assert_eq!(board_thumbnail_sublabel(&json_item), "docs.rs/gpui");
+
+        let invalid_item = sample_item("b3", "url", "file:///etc/passwd");
+        assert_eq!(
+            classify_board_thumbnail(&invalid_item),
+            BoardThumbnailKind::Browser
+        );
+        assert_eq!(board_thumbnail_sublabel(&invalid_item), "Browser");
+        assert_eq!(item_label(&invalid_item, 2), "#3 Browser");
+    }
+
+    #[test]
+    fn browser_navigation_policy_allows_http_https_about_blank_and_blocks_dangerous_schemes() {
+        assert_eq!(
+            classify_browser_navigation_url("http://localhost:3000/app"),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(
+            classify_browser_navigation_url("https://example.com/docs"),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(
+            classify_browser_navigation_url("about:blank"),
+            NavigationDecision::AllowInWebView
+        );
+        assert_eq!(
+            classify_browser_navigation_url("mailto:team@example.com"),
+            NavigationDecision::OpenExternalBrowser
+        );
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "blob:null/123",
+            "custom://app",
+            "http://",
+        ] {
+            assert_eq!(
+                classify_browser_navigation_url(blocked),
+                NavigationDecision::Deny,
+                "expected deny for {blocked}"
+            );
+        }
+
+        assert!(should_open_browser_popup_externally("https://example.com"));
+        assert!(should_open_browser_popup_externally(
+            "http://localhost:3000"
+        ));
+        assert!(should_open_browser_popup_externally("mailto:a@example.com"));
+        assert!(!should_open_browser_popup_externally("about:blank"));
+        assert!(!should_open_browser_popup_externally("file:///etc/passwd"));
+        assert!(!should_open_browser_popup_externally("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn browser_scheme_tag_and_display_url_resolution_work_as_expected() {
+        assert_eq!(
+            browser_scheme_tag("http://localhost:3000/"),
+            BrowserSchemeTag::Local
+        );
+        assert_eq!(
+            browser_scheme_tag("http://127.0.0.1:8080/"),
+            BrowserSchemeTag::Local
+        );
+        assert_eq!(
+            browser_scheme_tag("http://[::1]:5173/"),
+            BrowserSchemeTag::Local
+        );
+        assert_eq!(
+            browser_scheme_tag("https://docs.rs/gpui"),
+            BrowserSchemeTag::Https
+        );
+        assert_eq!(
+            browser_scheme_tag("http://example.com/"),
+            BrowserSchemeTag::Http
+        );
+
+        let sig_a = browser_content_signature("http://localhost:3000/");
+        let sig_b = browser_content_signature("http://localhost:5173/");
+        // 初回: spec URL を使用
+        assert_eq!(
+            resolve_browser_display_url("http://localhost:3000/", sig_a, None, None),
+            "http://localhost:3000/"
+        );
+        // 同じ item.content のままページ遷移後: last_url を優先
+        assert_eq!(
+            resolve_browser_display_url(
+                "http://localhost:3000/",
+                sig_a,
+                Some(sig_a),
+                Some("http://localhost:3000/about")
+            ),
+            "http://localhost:3000/about"
+        );
+        // 外部 board_update で item.content が変わったら新しい spec URL を優先
+        assert_eq!(
+            resolve_browser_display_url(
+                "http://localhost:5173/",
+                sig_b,
+                Some(sig_a),
+                Some("http://localhost:3000/about")
+            ),
+            "http://localhost:5173/"
+        );
+
+        assert_eq!(
+            browser_updated_content("http://localhost:3000/", "http://localhost:5173/"),
+            "http://localhost:5173/"
+        );
+        let updated_json = browser_updated_content(
+            r#"{"url":"http://localhost:3000/","title":"Dev"}"#,
+            "http://localhost:5173/",
+        );
+        let parsed: Value = serde_json::from_str(&updated_json).unwrap();
+        assert_eq!(parsed["url"], "http://localhost:5173/");
+        assert_eq!(parsed["title"], "Dev");
+    }
+
+    #[test]
+    fn browser_show_body_uses_content_url_wire_contract() {
+        let body = browser_show_body(
+            "http://localhost:3000/",
+            Some("Vite".to_string()),
+            Some("feat".to_string()),
+        );
+        assert_eq!(body["type"], "show");
+        assert_eq!(body["content"]["url"], "http://localhost:3000/");
+        assert_eq!(body["title"], "Vite");
+        assert_eq!(body["lane"], "feat");
+    }
+
+    #[test]
+    fn browser_and_static_webview_slots_stay_isolated_in_host() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut host = BoardWebViewHost::new(rt.handle().clone());
+        assert!(host.webview.is_none());
+        assert!(host.browser_webview.is_none());
+        assert!(!host.visible);
+        assert!(!host.browser_visible);
+        assert_eq!(host.browser_epoch(), 0);
+        host.browser_go_back();
+        host.browser_go_forward();
+        host.browser_reload();
+        host.browser_reset_and_load("b1", "http://localhost:3000/");
+        // teardown_browser advances epoch so stale PageLoadEvents are always dropped.
+        assert_eq!(host.browser_epoch(), 1);
+        assert!(host.browser_loaded_item_id().is_none());
+        host.hide_browser();
+        host.hide_static();
+        host.hide();
+        host.teardown_browser();
+        assert_eq!(host.browser_epoch(), 2);
+        host.teardown();
+        assert_eq!(host.browser_epoch(), 3);
+    }
+
+    #[test]
+    fn browser_nav_event_validation_and_origin_check_guard_stale_callbacks() {
+        assert!(accept_browser_nav_event(3, Some("b2"), 3, "b2"));
+        assert!(!accept_browser_nav_event(4, Some("b2"), 3, "b2"));
+        assert!(!accept_browser_nav_event(3, Some("b2"), 3, "b1"));
+        assert!(!accept_browser_nav_event(3, None, 3, "b2"));
+
+        assert!(same_browser_origin(
+            "http://localhost:3000/a",
+            "http://localhost:3000/b?x=1"
+        ));
+        assert!(!same_browser_origin(
+            "http://localhost:3000/",
+            "http://localhost:5173/"
+        ));
+        assert!(!same_browser_origin(
+            "https://docs.rs/gpui",
+            "http://localhost:3000/"
+        ));
+        assert!(!same_browser_origin("not-a-url", "http://localhost:3000/"));
+    }
+
+    #[test]
+    fn browser_external_open_cooldown_throttles_spam_and_recovers() {
+        let start = std::time::Instant::now();
+        let cooldown = std::time::Duration::from_millis(1500);
+        let mut last = None;
+        assert!(allow_external_open_with_cooldown(
+            &mut last, start, cooldown
+        ));
+        assert!(!allow_external_open_with_cooldown(
+            &mut last,
+            start + std::time::Duration::from_millis(200),
+            cooldown
+        ));
+        assert!(!allow_external_open_with_cooldown(
+            &mut last,
+            start + std::time::Duration::from_millis(1499),
+            cooldown
+        ));
+        assert!(allow_external_open_with_cooldown(
+            &mut last,
+            start + std::time::Duration::from_millis(1500),
+            cooldown
+        ));
+    }
+
+    #[test]
+    fn browser_url_bar_force_sync_and_follow_new_item_and_302_echo_work() {
+        // 編集猶予（800ms）内はユーザー編集を尊重し、経過後・未編集時は子 WebView 遷移へ追従する。
+        assert!(should_force_sync_url_bar_from_webview(None));
+        assert!(!should_force_sync_url_bar_from_webview(Some(
+            std::time::Duration::from_millis(100)
+        )));
+        assert!(should_force_sync_url_bar_from_webview(Some(
+            std::time::Duration::from_millis(800)
+        )));
+
+        // #2 閲覧中の `+ Browser` 追加後、先頭が新しい item_id に変わった時だけ追従発火する。
+        let pending = ("vp/lane/lead".to_string(), Some("old-head".to_string()));
+        assert!(!should_follow_new_browser_item(
+            Some(&pending),
+            "vp/lane/lead",
+            Some("old-head")
+        ));
+        assert!(!should_follow_new_browser_item(
+            Some(&pending),
+            "vp/lane/other",
+            Some("new-head")
+        ));
+        assert!(should_follow_new_browser_item(
+            Some(&pending),
+            "vp/lane/lead",
+            Some("new-head")
+        ));
+        let pending_empty = ("vp/lane/lead".to_string(), None);
+        assert!(should_follow_new_browser_item(
+            Some(&pending_empty),
+            "vp/lane/lead",
+            Some("first-item")
+        ));
+
+        // 6 ステップ遷移検証:
+        // ① 初期 old_sig → ② URL バー確定 (pending_self_sig = new_sig, last_url = new_url)
+        // → ③ 中間描画フレーム (snapshot はまだ old_sig) でも new_url 維持
+        // → ④ 即時 302 リダイレクト (last_url = login_url)
+        // → ⑤ 自己エコー到着 (new_sig) でも login_url 維持 & pending 解消
+        // → ⑥ 外部 board_update (ext_sig) 到着で ext_url へ切替
+        let mut source_sig_by_item = std::collections::HashMap::new();
+        let mut pending_self_update_sig_by_item = std::collections::HashMap::new();
+        let mut last_url_by_item = std::collections::HashMap::new();
+
+        let item_id = "b1";
+        let old_url = "http://localhost:3000/";
+        let old_sig = browser_content_signature(old_url);
+        let new_url = "http://localhost:3000/dashboard";
+        let new_content = browser_updated_content(old_url, new_url);
+        let new_sig = browser_content_signature(&new_content);
+        let login_url = "http://localhost:3000/login";
+        let ext_url = "http://localhost:5173/";
+        let ext_sig = browser_content_signature(ext_url);
+
+        // ① 初期描画
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                old_url,
+                old_sig,
+            ),
+            old_url
+        );
+        // ② URL バー確定（submit_browser_url_bar 相当）
+        pending_self_update_sig_by_item.insert(item_id.to_string(), new_sig);
+        last_url_by_item.insert(item_id.to_string(), new_url.to_string());
+        // ③ 直後の中間描画フレーム（board_snapshots がまだ old_sig）
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                old_url,
+                old_sig,
+            ),
+            new_url
+        );
+        assert_eq!(pending_self_update_sig_by_item.get(item_id), Some(&new_sig));
+        // ④ 即時 302 リダイレクト
+        last_url_by_item.insert(item_id.to_string(), login_url.to_string());
+        // ⑤ 自己 board_update エコー到着（new_sig）
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                new_url,
+                new_sig,
+            ),
+            login_url
+        );
+        assert_eq!(source_sig_by_item.get(item_id), Some(&new_sig));
+        assert!(!pending_self_update_sig_by_item.contains_key(item_id));
+        // ⑥ 外部 board_update 到着（ext_sig）
+        assert_eq!(
+            apply_browser_source_update(
+                &mut source_sig_by_item,
+                &mut pending_self_update_sig_by_item,
+                &mut last_url_by_item,
+                item_id,
+                ext_url,
+                ext_sig,
+            ),
+            ext_url
+        );
+        assert_eq!(source_sig_by_item.get(item_id), Some(&ext_sig));
+        assert_eq!(
+            last_url_by_item.get(item_id).map(String::as_str),
+            Some(ext_url)
+        );
     }
 
     #[test]

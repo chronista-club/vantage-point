@@ -3087,10 +3087,12 @@ fn value_to_display_string(v: &Value) -> String {
 // ---------------------------------------------------------------------------
 
 /// Build an `EngineSettings` JSON payload for an ACP engine (`agy`, `muse`, `grok`)
-/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`).
+/// updating a single option id (`model`, `thought_level`, `mode`, `reasoning_effort`, `profile`).
 ///
 /// Only engine-accepted keys are emitted (crucial for `GrokSettings`, which has
 /// `#[serde(deny_unknown_fields)]` and accepts only `model` and `reasoning_effort`).
+/// For `grok` and `bokka`, only the changed axis is sent so daemon-side effort normalization
+/// (`grok`) and profile `preferred_model` / explicit `model` intent separation (`bokka`) work cleanly.
 #[must_use]
 pub fn build_acp_settings_payload(
     agent: &str,
@@ -3101,6 +3103,7 @@ pub fn build_acp_settings_payload(
     let (key, allowed_keys): (&str, &[&str]) = match agent {
         "agy" => ("agy", &["model", "thought_level", "mode"]),
         "muse" => ("muse", &["model", "mode"]),
+        "bokka" => ("bokka", &["model", "profile"]),
         "grok" => ("grok", &["model", "reasoning_effort"]),
         _ => return None,
     };
@@ -3109,8 +3112,9 @@ pub fn build_acp_settings_payload(
     }
 
     let mut map = serde_json::Map::new();
-    if agent == "grok" {
-        // Send only the changed axis for Grok so daemon-side effort normalization works cleanly
+    if matches!(agent, "grok" | "bokka") {
+        // Send only the changed axis so daemon-side effort normalization (Grok) and
+        // profile preferred_model vs. explicit model intent separation (Bokka) stay clean,
         // and unknown ACP config options never trigger `deny_unknown_fields`.
         map.insert(
             changed_id.to_string(),
@@ -3314,6 +3318,11 @@ pub fn default_pane_agents() -> Vec<PaneAgentSpec> {
             chat_capable: true,
         },
         PaneAgentSpec {
+            name: "bokka".into(),
+            label: "Bokka".into(),
+            chat_capable: true,
+        },
+        PaneAgentSpec {
             name: "shell".into(),
             label: "Shell".into(),
             chat_capable: false,
@@ -3391,7 +3400,8 @@ pub fn build_new_pane_choices(
         } else {
             agent.label.clone()
         };
-        if !is_hidden(&agent.name, "tui") {
+        let tui_capable = !matches!(agent.name.as_str(), "bokka" | "vpcode");
+        if tui_capable && !is_hidden(&agent.name, "tui") {
             out.push(NewPaneChoice {
                 engine: agent.name.clone(),
                 engine_label: label.clone(),
@@ -3991,6 +4001,32 @@ mod tests {
             build_acp_settings_payload("grok", &grok_opts, "mode", "plan"),
             None
         );
+        let bokka_opts = vec![
+            AcpConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                current_value: "plamo-3-chat".into(),
+                choices: vec![],
+            },
+            AcpConfigOption {
+                id: "profile".into(),
+                name: "Profile".into(),
+                current_value: "default".into(),
+                choices: vec![],
+            },
+        ];
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "model", "qwen3-8b"),
+            Some(json!({"bokka": {"model": "qwen3-8b"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "profile", "namer"),
+            Some(json!({"bokka": {"profile": "namer"}}))
+        );
+        assert_eq!(
+            build_acp_settings_payload("bokka", &bokka_opts, "mode", "plan"),
+            None
+        );
     }
 
     #[test]
@@ -4194,7 +4230,7 @@ mod tests {
 
     #[test]
     fn non_steer_engines_queue_on_enter_and_flush_only_on_turn_completed_or_engine_exited() {
-        for agent in ["opencode", "muse", "vpcode"] {
+        for agent in ["opencode", "muse", "bokka", "vpcode"] {
             assert!(!supports_steer(agent), "{agent} must not support steer");
             let mut st = ChatState::new();
             st.fold_event(&json!({"kind": "message_chunk", "text": "working"}));

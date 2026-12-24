@@ -639,12 +639,18 @@ pub(crate) fn resolve_import_chat_session(
     ui_focused: &HashMap<String, u32>,
 ) -> Option<(String, u32, bool)> {
     let addr = state.active_lane_address.as_deref()?;
-    let lane = state
-        .lanes_by_repo
-        .values()
-        .flatten()
-        .find(|l| l.address.key() == addr);
-    let Some(l) = lane else {
+    let found = state.lanes_by_repo.iter().find_map(|(repo_path, lanes)| {
+        lanes
+            .iter()
+            .find(|l| l.address.key() == addr)
+            .map(|l| (repo_path.as_str(), l))
+    });
+    if let Some((repo_path, _)) = found
+        && super::world_center::is_world_lane_in(state, repo_path, addr)
+    {
+        return None;
+    }
+    let Some((_, l)) = found else {
         return Some((addr.to_string(), 1, false));
     };
     let focused = super::workspace::ui_focus_for_lane(ui_focused, l);
@@ -1804,6 +1810,25 @@ mod tests {
             resolve_import_chat_session(&state, &ui_focused),
             Some(("vp/lane/lead".into(), 1, false))
         );
+
+        // World lane must never be used as an Actions import target
+        state.activity.world_path = Some("/repos/world".into());
+        let world_lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
+            "address": {"repo": "world", "name": "lead", "key": "world/lane/lead"},
+            "state": "running",
+            "sessions": {
+                "root": 1,
+                "focused": 1,
+                "sessions": [{"key": 1, "agent": "claude", "mode": "gui"}]
+            }
+        }))
+        .unwrap();
+        state
+            .lanes_by_repo
+            .insert("/repos/world".into(), vec![world_lane]);
+        state.active_lane_address = Some("world/lane/lead".into());
+        assert_eq!(resolve_import_chat_session(&state, &ui_focused), None);
+        state.active_lane_address = Some("vp/lane/lead".into());
 
         // TUI console focused -> resolves sibling GUI session #1 and flags UI focus switch
         ui_focused.insert("vp/lane/lead".into(), 2);

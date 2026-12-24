@@ -527,7 +527,9 @@ pub(crate) fn dispatch_window_event(
         AppEvent::BoardMutate { method, body } => {
             on_board::board_mutate(ui, boot, &async_action_proxy, method, body)
         }
-        AppEvent::BoardMutateFailed { .. } | AppEvent::BoardMutateDone { .. } => {}
+        AppEvent::BoardMutateFailed { .. }
+        | AppEvent::BoardMutateDone { .. }
+        | AppEvent::BoardBrowserNavigated { .. } => {}
         AppEvent::BoardCreoOpen { memory_id } => {
             on_board::board_creo_open(ui, boot, &async_action_proxy, memory_id)
         }

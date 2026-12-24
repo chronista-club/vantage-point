@@ -6,6 +6,10 @@ pub mod agent_skills;
 pub mod ambient_path;
 pub mod board_pane;
 pub mod bokka_bot;
+pub mod bokka_chat;
+pub mod bokka_lab;
+pub mod bokka_models;
+pub mod bokka_recall;
 pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
@@ -33,6 +37,7 @@ pub mod status_strip;
 pub mod titlebar;
 pub mod workspace;
 pub mod workspace_panes;
+pub mod world_center;
 pub mod world_panel;
 
 use std::collections::HashMap;
@@ -115,7 +120,7 @@ const SHELL_KEY_CONTEXT: &str = "VpShell";
 const NOT_TERMINAL_PANE_CONTEXT: &str = "!TerminalPane";
 const NOT_LANE_SWITCHER_CONTEXT: &str = "!LaneSwitcher";
 
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn is_jis_keyboard_layout(layout_id: &str, layout_name: &str) -> bool {
     let matches_jis = |s: &str| {
         let lower = s.to_ascii_lowercase();
@@ -129,13 +134,13 @@ fn is_jis_keyboard_layout(layout_id: &str, layout_name: &str) -> bool {
     matches_jis(layout_id) || matches_jis(layout_name)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 const MAC_ALL_SHIFTED_DIGIT_KEYS: [&str; 11] = [
     "cmd-!", "cmd-@", "cmd-\"", "cmd-#", "cmd-$", "cmd-%", "cmd-^", "cmd-&", "cmd-'", "cmd-*",
     "cmd-(",
 ];
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn mac_shifted_assign_keys(layout_id: &str, layout_name: &str) -> [&'static str; 8] {
     if is_jis_keyboard_layout(layout_id, layout_name) {
         [
@@ -171,7 +176,7 @@ fn linux_shifted_assign_keys(layout_id: &str, layout_name: &str) -> [&'static st
 /// bindings: first disables all 11 candidate shifted symbols with `gpui::NoAction` (suppressing
 /// stale bindings from the previous layout under GPUI's descending-index resolution), then binds
 /// the 8 symbols for the active layout to `AssignPin1..8`.
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn shifted_pin_rebind_bindings(
     all_keys: &[&'static str; 11],
     active_keys: [&'static str; 8],
@@ -191,19 +196,6 @@ fn shifted_pin_rebind_bindings(
         KeyBinding::new(active_keys[7], AssignPin8, None),
     ]);
     bindings
-}
-
-#[cfg(target_os = "macos")]
-fn rebind_shifted_pin_keys(cx: &mut App, is_jis: bool) {
-    let active = if is_jis {
-        mac_shifted_assign_keys("jis", "")
-    } else {
-        mac_shifted_assign_keys("us", "")
-    };
-    cx.bind_keys(shifted_pin_rebind_bindings(
-        &MAC_ALL_SHIFTED_DIGIT_KEYS,
-        active,
-    ));
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -340,14 +332,13 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
 }
 
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
-/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Cmd+Shift+1..8`)
+/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
-        // Keep `cmd-shift-1..8` first so native macOS `NSMenu` displays `⇧⌘1..⇧⌘8`, and also bind
-        // the layout-specific shifted characters emitted by `gpui_platform_macos::events::parse_keystroke`
-        // (which clears `modifiers.shift` and reports the shifted symbol for digit keys).
+        // Use `ctrl-cmd-1..8` on macOS to avoid collisions with system/app `⇧⌘` shortcuts
+        // (and eliminate US/JIS shifted-digit character translation).
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-[", ToggleSidebar, None),
@@ -363,32 +354,15 @@ pub fn bind_shell_keys(cx: &mut App) {
             KeyBinding::new("cmd-6", SelectPin6, None),
             KeyBinding::new("cmd-7", SelectPin7, None),
             KeyBinding::new("cmd-8", SelectPin8, None),
-            KeyBinding::new("cmd-shift-1", AssignPin1, None),
-            KeyBinding::new("cmd-shift-2", AssignPin2, None),
-            KeyBinding::new("cmd-shift-3", AssignPin3, None),
-            KeyBinding::new("cmd-shift-4", AssignPin4, None),
-            KeyBinding::new("cmd-shift-5", AssignPin5, None),
-            KeyBinding::new("cmd-shift-6", AssignPin6, None),
-            KeyBinding::new("cmd-shift-7", AssignPin7, None),
-            KeyBinding::new("cmd-shift-8", AssignPin8, None),
+            KeyBinding::new("ctrl-cmd-1", AssignPin1, None),
+            KeyBinding::new("ctrl-cmd-2", AssignPin2, None),
+            KeyBinding::new("ctrl-cmd-3", AssignPin3, None),
+            KeyBinding::new("ctrl-cmd-4", AssignPin4, None),
+            KeyBinding::new("ctrl-cmd-5", AssignPin5, None),
+            KeyBinding::new("ctrl-cmd-6", AssignPin6, None),
+            KeyBinding::new("ctrl-cmd-7", AssignPin7, None),
+            KeyBinding::new("ctrl-cmd-8", AssignPin8, None),
         ]);
-        let initial_is_jis = {
-            let layout = cx.keyboard_layout();
-            is_jis_keyboard_layout(layout.id(), layout.name())
-        };
-        rebind_shifted_pin_keys(cx, initial_is_jis);
-        let last_is_jis = std::cell::Cell::new(initial_is_jis);
-        cx.on_keyboard_layout_change(move |cx| {
-            let next_is_jis = {
-                let layout = cx.keyboard_layout();
-                is_jis_keyboard_layout(layout.id(), layout.name())
-            };
-            if last_is_jis.get() != next_is_jis {
-                last_is_jis.set(next_is_jis);
-                rebind_shifted_pin_keys(cx, next_is_jis);
-            }
-        })
-        .detach();
     }
     // On Windows, `KeyBinding::load(..., cx)` runs `WindowsKeyboardMapper::map_key_equivalent`,
     // automatically mapping `ctrl-shift-1..8` to the active layout's shifted digit symbols while
@@ -655,6 +629,10 @@ pub struct VpShell {
     pub(crate) rpeek_host: rpeek_host::RpeekHostState,
     pub(crate) settings_panel: settings_panel::SettingsPanelState,
     pub(crate) world_panel: world_panel::WorldPanelState,
+    pub(crate) world_center: world_center::WorldCenterState,
+    pub(crate) bokka_chat: bokka_chat::BokkaChatState,
+    pub(crate) bokka_lab: bokka_lab::BokkaLabState,
+    pub(crate) bokka_models: bokka_models::BokkaModelsState,
     pub(crate) installed_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
 }
@@ -768,6 +746,9 @@ impl VpShell {
         cx.observe(&actions_panel.capture_input, |_, _, cx| cx.notify())
             .detach();
         let settings_panel = settings_panel::SettingsPanelState::new(cx);
+        let bokka_chat = bokka_chat::BokkaChatState::new(cx);
+        let bokka_lab = bokka_lab::BokkaLabState::new(cx);
+        let bokka_models = bokka_models::BokkaModelsState::new(cx);
 
         let focus_handle = cx.focus_handle();
         // Focus `VpShell` immediately on startup so top-level `on_action` handlers (`⌘1..8`,
@@ -844,7 +825,8 @@ impl VpShell {
         })
         .detach();
 
-        let board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+        let mut board_ui = board_pane::BoardUiState::new(runtime.rt_handle.clone());
+        board_ui.set_event_proxy(runtime.proxy.clone());
         let installed_fonts =
             crate::settings::sanitize_system_font_names(window.text_system().all_font_names());
         let (initial_ui_font, _) = crate::settings::resolve_effective_font(
@@ -890,6 +872,10 @@ impl VpShell {
             rpeek_host: rpeek_host::RpeekHostState::new(rpeek_host::discovery::scan_default()),
             settings_panel,
             world_panel: world_panel::WorldPanelState::default(),
+            world_center: world_center::WorldCenterState::default(),
+            bokka_chat,
+            bokka_lab,
+            bokka_models,
             installed_fonts,
             focus_handle,
         }
@@ -958,6 +944,13 @@ impl VpShell {
                     item_id: Some(id),
                 } => {
                     board_pane::settle_creo_pending(&mut self.board_ui.creo_pending, method, id);
+                }
+                AppEvent::BoardBrowserNavigated {
+                    item_id,
+                    epoch,
+                    url,
+                } => {
+                    self.on_board_browser_navigated(item_id, *epoch, url);
                 }
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
@@ -1093,6 +1086,9 @@ impl VpShell {
                 view.update(cx, |_, cx| cx.notify());
             }
         }
+        if saw_lanes_changed || saw_activity_update {
+            self.reconcile_section_lanes_after_load(cx);
+        }
         self.flush_pending_followups();
         self.sync_rrail_subscriptions();
         self.sync_inspector_active_lane(cx);
@@ -1111,19 +1107,82 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
-        let prev = self.active_section;
-        self.active_section = section;
-        self.ui.viewing_lanes_section = section == NavSection::Lanes;
-        if section != NavSection::Lanes {
+    fn prepare_section_switch(
+        &mut self,
+        prev: NavSection,
+        next: NavSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_section = next;
+        self.ui.viewing_lanes_section = next == NavSection::Lanes;
+        if next != NavSection::Lanes {
             self.board_ui.clear_image_viewer(cx);
+            self.board_ui.teardown_browser();
             self.board_ui.hide_webview();
             self.lane_hud.dismiss_now();
         }
         self.lanes_panel.clear_confirmations();
-        self.lanes_panel.forget_pin_hover();
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
+        self.bokka_models.core.cancel_rm();
+        if prev == NavSection::Devices && next != NavSection::Devices {
+            self.devices_panel.pending_takeover = None;
+            self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
+        }
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.lane_hud.dismiss_now();
+            self.sidebar_motion
+                .on_sidebar_visibility_change(false, true);
+        } else if prev != next {
+            self.sidebar_motion.on_section_change(prev, next);
+        }
+    }
+
+    fn apply_world_transition(
+        &mut self,
+        plan: world_center::WorldTransitionPlan,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(save) = plan.save_last_repo_lane {
+            self.devices_panel.last_active_lane = Some(save);
+        }
+        if let Some(corrected) = plan.corrected_selection {
+            self.world_panel.selection = corrected;
+        }
+        if let Some(target) = plan.select_lane {
+            let msg = serde_json::json!({
+                "t": "lane:select",
+                "path": target.path,
+                "address": target.address,
+            })
+            .to_string();
+            self.send_sidebar_ipc(&msg);
+            self.sync_rrail_subscriptions();
+            self.sync_inspector_active_lane(cx);
+        } else if plan.clear_active_lane {
+            self.ui.sidebar_state.active_lane_address = None;
+            self.sync_rrail_subscriptions();
+            self.sync_inspector_active_lane(cx);
+        }
+        if plan.refresh_chains {
+            self.refresh_chain_runs(cx);
+        }
+    }
+
+    fn reconcile_section_lanes_after_load(&mut self, cx: &mut Context<Self>) {
+        let plan = world_center::reconcile_lanes_after_load(
+            self.active_section,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.devices_panel.last_active_lane.as_ref(),
+        );
+        self.apply_world_transition(plan, cx);
+    }
+
+    pub(crate) fn select_section(&mut self, section: NavSection, cx: &mut Context<Self>) {
+        let prev = self.active_section;
+        self.prepare_section_switch(prev, section, cx);
         if section == NavSection::Devices && prev != NavSection::Devices {
             // Lane Rack の折りたたみの手動指定は Devices を表示している間だけ。開き直したら自動に戻す
             // （表示していない間の抜き差しは LNX snapshot が更新されず、種別の変化を拾えないため）
@@ -1132,45 +1191,20 @@ impl VpShell {
             self.send_sidebar_ipc(r#"{"t":"devices:select"}"#);
             self.sync_inspector_active_lane(cx);
             self.refresh_midi_devices(cx);
-        } else if prev == NavSection::Devices && section != NavSection::Devices {
-            self.devices_panel.pending_takeover = None;
-            self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
-            if section == NavSection::Lanes
-                && self.ui.sidebar_state.active_lane_address.is_none()
-                && let Some(last) = self.devices_panel.last_active_lane.clone()
-            {
-                let exists = self
-                    .ui
-                    .sidebar_state
-                    .lanes_by_repo
-                    .get(&last.path)
-                    .is_some_and(|lanes| lanes.iter().any(|l| l.address.key() == last.address));
-                if exists {
-                    let msg = serde_json::json!({
-                        "t": "lane:select",
-                        "path": last.path,
-                        "address": last.address,
-                    })
-                    .to_string();
-                    self.send_sidebar_ipc(&msg);
-                    self.sync_rrail_subscriptions();
-                    self.sync_inspector_active_lane(cx);
-                }
-            }
         }
+        let world_plan = world_center::plan_world_section_transition(
+            prev,
+            section,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.devices_panel.last_active_lane.as_ref(),
+        );
+        self.apply_world_transition(world_plan, cx);
         if section == NavSection::Lanes && self.board_ui.open {
             if let Some(addr) = self.ui.sidebar_state.active_lane_address.clone() {
                 self.ui.sidebar_state.canvas_unread.remove(&addr);
             }
             self.ensure_active_board_loaded();
-        }
-        if !self.sidebar_open {
-            self.sidebar_open = true;
-            self.lane_hud.dismiss_now();
-            self.sidebar_motion
-                .on_sidebar_visibility_change(false, true);
-        } else {
-            self.sidebar_motion.on_section_change(prev, section);
         }
         self.sync_midi_feedback(cx);
         cx.notify();
@@ -1179,7 +1213,6 @@ impl VpShell {
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         let was_open = self.sidebar_open;
         self.sidebar_open = !self.sidebar_open;
-        self.lanes_panel.forget_pin_hover();
         if self.sidebar_open {
             self.lane_hud.dismiss_now();
         }
@@ -1251,6 +1284,17 @@ impl VpShell {
             self.lane_switcher.selected_index = 0;
             self.lane_switcher.last_query.clear();
         }
+        if world_center::is_world_lane_in(&self.ui.sidebar_state, &repo_path, &address) {
+            let is_root = world_panel::resolve_world_root_lane(&self.ui.sidebar_state)
+                .is_some_and(|(_, root)| root.address.key() == address);
+            let sel = if is_root {
+                world_center::WorldSelection::WorldAgent
+            } else {
+                world_center::WorldSelection::WorldSubLane(address)
+            };
+            self.select_world_target(sel, cx);
+            return;
+        }
         let was_same_active = !self.ui.sidebar_state.devices_active
             && self.ui.sidebar_state.active_lane_address.as_deref() == Some(address.as_str());
         let prev = self.active_section;
@@ -1260,15 +1304,11 @@ impl VpShell {
                 .on_section_change(prev, NavSection::Lanes);
         }
         self.ui.viewing_lanes_section = true;
-        // 別の Repo を選んだら「この枠で開く」の記憶を捨てる（Selected は Primary 枠で開く）。
-        // Atlas 枠の中のクリックは、この後の枠の on_click が記憶し直す（lanes_atlases::expanded_atlas_key）
-        if self.lanes_panel.atlases.selected_atlas_repo.as_deref() != Some(repo_path.as_str()) {
-            self.lanes_panel.atlases.forget_frame_click();
-        }
         self.lanes_panel.clear_confirmations();
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
+        self.bokka_models.core.cancel_rm();
         self.devices_panel.last_active_lane = Some(devices_panel::PinLaneTarget {
             path: repo_path.clone(),
             address: address.clone(),
@@ -1293,6 +1333,47 @@ impl VpShell {
         ) {
             self.maybe_trigger_lane_switch_hud(&repo_path, &address, cx);
         }
+        cx.notify();
+    }
+
+    /// `NavSection::World` を維持したまま World Center の選択対象を切り替える。
+    /// Repo 側の最後選択（`devices_panel.last_active_lane`）や `NavSection::Lanes` を汚さない。
+    pub(crate) fn select_world_target(
+        &mut self,
+        selection: world_center::WorldSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.active_section;
+        if selection != world_center::WorldSelection::BokkaBase {
+            self.bokka_models.core.cancel_rm();
+        }
+        self.world_panel.selection = selection;
+        self.prepare_section_switch(prev, NavSection::World, cx);
+        let plan = world_center::plan_world_section_transition(
+            prev,
+            NavSection::World,
+            &self.ui.sidebar_state,
+            &self.world_panel.selection,
+            self.devices_panel.last_active_lane.as_ref(),
+        );
+        self.apply_world_transition(plan, cx);
+        if prev == NavSection::World {
+            let rec = world_center::reconcile_lanes_after_load(
+                NavSection::World,
+                &self.ui.sidebar_state,
+                &self.world_panel.selection,
+                self.devices_panel.last_active_lane.as_ref(),
+            );
+            self.apply_world_transition(rec, cx);
+            if matches!(
+                self.world_panel.selection,
+                world_center::WorldSelection::BokkaBase
+                    | world_center::WorldSelection::BokkaRole(_)
+            ) {
+                self.refresh_chain_runs(cx);
+            }
+        }
+        self.sync_midi_feedback(cx);
         cx.notify();
     }
 
@@ -1372,7 +1453,34 @@ impl VpShell {
         cx.notify();
     }
 
+    /// 現在 Center にアクティブな lane の Workspace が見えているか。
+    #[must_use]
+    pub(crate) fn is_workspace_lane_visible(&self) -> bool {
+        match self.active_section {
+            NavSection::Lanes | NavSection::Actions => {
+                !self.ui.sidebar_state.devices_active
+                    && workspace::find_active_lane_in(&self.ui.sidebar_state).is_some_and(
+                        |(repo_path, lane)| {
+                            !world_center::is_world_lane_in(
+                                &self.ui.sidebar_state,
+                                repo_path,
+                                &lane.address.key(),
+                            )
+                        },
+                    )
+            }
+            NavSection::World => world_center::world_center_matches_active_lane(
+                &self.ui.sidebar_state,
+                &self.world_panel.selection,
+            ),
+            NavSection::Devices | NavSection::Settings => false,
+        }
+    }
+
     pub(crate) fn promote_active_focused_session_to_lead(&mut self, cx: &mut Context<Self>) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         let Some((addr, focused_key)) = workspace::resolve_active_focused_promote_target(
             &self.ui.sidebar_state,
             &self.ui_focused_session,
@@ -1813,6 +1921,9 @@ impl VpShell {
     }
 
     fn on_toggle_board(&mut self, _: &ToggleBoard, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_section != NavSection::Lanes || !self.is_workspace_lane_visible() {
+            return;
+        }
         self.toggle_board(cx);
     }
 
@@ -1822,6 +1933,9 @@ impl VpShell {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         // ヘッダの Terminal アイコンと同じ — アクティブ lane の作業ディレクトリを外部 Terminal で開く
         if let Some((_, lane)) = workspace::find_active_lane_in(&self.ui.sidebar_state) {
             self.open_lane_in_terminal(lane.cwd.clone());
@@ -1834,6 +1948,9 @@ impl VpShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         observation::toggle(self, cx);
     }
 
@@ -1843,6 +1960,9 @@ impl VpShell {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_workspace_lane_visible() {
+            return;
+        }
         self.quick_new_pane(cx);
     }
 }
@@ -1890,8 +2010,12 @@ impl Render for VpShell {
                 }
             })
         });
-        let main_area = workspace::render_workspace(self, window, cx);
-        let rrail = rrail::render_rrail(self, cx);
+        let main_area = if self.active_section == NavSection::World {
+            world_center::render_world_center(self, window, cx)
+        } else {
+            workspace::render_workspace(self, window, cx)
+        };
+        let rrail = rrail::render_rrail(self, editor_metrics, window, cx);
         let status_strip = status_strip::render_status_strip(self, editor_metrics, window, cx);
 
         let mut left_edge = div().h_full().flex().flex_row().child(
@@ -2981,14 +3105,14 @@ mod tests {
                 KeyBinding::new("cmd-6", SelectPin6, None),
                 KeyBinding::new("cmd-7", SelectPin7, None),
                 KeyBinding::new("cmd-8", SelectPin8, None),
-                KeyBinding::new("cmd-shift-1", AssignPin1, None),
-                KeyBinding::new("cmd-shift-2", AssignPin2, None),
-                KeyBinding::new("cmd-shift-3", AssignPin3, None),
-                KeyBinding::new("cmd-shift-4", AssignPin4, None),
-                KeyBinding::new("cmd-shift-5", AssignPin5, None),
-                KeyBinding::new("cmd-shift-6", AssignPin6, None),
-                KeyBinding::new("cmd-shift-7", AssignPin7, None),
-                KeyBinding::new("cmd-shift-8", AssignPin8, None),
+                KeyBinding::new("ctrl-cmd-1", AssignPin1, None),
+                KeyBinding::new("ctrl-cmd-2", AssignPin2, None),
+                KeyBinding::new("ctrl-cmd-3", AssignPin3, None),
+                KeyBinding::new("ctrl-cmd-4", AssignPin4, None),
+                KeyBinding::new("ctrl-cmd-5", AssignPin5, None),
+                KeyBinding::new("ctrl-cmd-6", AssignPin6, None),
+                KeyBinding::new("ctrl-cmd-7", AssignPin7, None),
+                KeyBinding::new("ctrl-cmd-8", AssignPin8, None),
             ]
         } else {
             vec![

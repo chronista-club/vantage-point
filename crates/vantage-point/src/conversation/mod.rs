@@ -1,6 +1,7 @@
 pub mod acp_config;
 pub mod acp_host;
 pub mod agy_settings;
+pub mod bokka_settings;
 pub mod claude_settings;
 pub mod claude_translate;
 mod codex_async_questions;

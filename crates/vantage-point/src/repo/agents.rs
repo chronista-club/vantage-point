@@ -45,7 +45,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "claude", "codex", "grok", "opencode", "agy", "muse", "shell"
+                "claude", "codex", "grok", "opencode", "agy", "muse", "bokka", "shell"
             ]
         );
         assert!(agents.iter().all(|s| !s.description.is_empty()));

@@ -19,7 +19,8 @@ use crate::conversation::ConversationEvent;
 use crate::lane::session_registry::{self, SessionKey, TitleOrigin};
 
 pub(crate) const DEFAULT_INFER_BASE_URL: &str = "http://127.0.0.1:1234";
-pub(crate) const MAX_AUTO_TITLE_CHARS: usize = 15;
+/// 自動タイトルの表示幅上限（ASCII = 1、非 ASCII = 2。日本語のみ 18 文字相当、英単語混じりでも途中で切れにくくする）。
+pub(crate) const MAX_AUTO_TITLE_DISPLAY_WIDTH: usize = 36;
 
 pub(crate) const MODELS_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) const EMBEDDINGS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -33,8 +34,8 @@ const MAX_PENDING_USER_ITEMS: usize = 4;
 
 const SYSTEM_PROMPT: &str = "\
 あなたは開発セッションのタイトルを付けるアシスタントです。\
-与えられた会話内容から、現在の作業テーマを表す15文字以内・体言止めの自然な日本語タイトルを1行だけ出力してください。\
-括弧・引用符・句点・説明文・思考過程は出力せず、タイトル文字列のみを返してください。";
+与えられた会話内容から、現在の作業テーマを表す15文字前後・体言止めの自然な日本語タイトルを1行だけ出力してください。\
+括弧・引用符・バッククォート・Markdown装飾・句点・説明文・思考過程は出力せず、タイトル文字列のみを返してください。";
 
 /// 1 回目が英語だけだった時の補強指示（日本語必須ガード）。
 const JAPANESE_REINFORCEMENT: &str = "\
@@ -144,7 +145,7 @@ pub(crate) fn validate_loopback_base_url(raw: &str) -> Option<url::Url> {
 }
 
 /// `/v1/models` の一覧からチャットモデルを選択する（PLaMo-3 chat / instruct 第一、Qwen / Gemma 次点、
-/// 翻訳専用 PLaMo は最後。正本は `vp_bokka::resident::chat_model_rank`）。
+/// 翻訳専用モデルは除外。正本は `vp_bokka::resident::chat_model_rank`）。
 pub(crate) fn select_chat_model(models: &[String]) -> Option<String> {
     vp_bokka::resident::select_chat_model(models)
 }
@@ -626,10 +627,10 @@ fn strip_think_blocks(raw: &str) -> String {
     s
 }
 
-/// Markdown の装飾（見出し `#`、強調 `**` / `__` / `*`）を先頭・末尾から剥がす（calculation）。
-/// 本文中の `_` / `*` は触らない。`` ` `` は後段の括弧・引用符処理が扱う。
+/// Markdown の装飾（見出し `#`、強調 `**` / `__` / `*`、文中インラインコード `` ` ``）を剥がす（calculation）。
+/// 本文中の `_` / 単体 `*` は触らない（`snake_case` 等を壊さないため）。
 fn strip_markdown_decoration(s: &str) -> String {
-    let mut s = s.trim().to_string();
+    let mut s = s.trim().replace('`', "").replace("**", "");
     if s.starts_with('#') {
         let rest = s.trim_start_matches('#');
         if rest.starts_with(' ') {
@@ -638,13 +639,11 @@ fn strip_markdown_decoration(s: &str) -> String {
     }
     loop {
         let before = s.clone();
-        for mark in ["**", "__"] {
-            if let Some(rest) = s.strip_prefix(mark) {
-                s = rest.trim().to_string();
-            }
-            if let Some(rest) = s.strip_suffix(mark) {
-                s = rest.trim().to_string();
-            }
+        if let Some(rest) = s.strip_prefix("__") {
+            s = rest.trim().to_string();
+        }
+        if let Some(rest) = s.strip_suffix("__") {
+            s = rest.trim().to_string();
         }
         s = s.trim_matches('*').trim().to_string();
         if s == before {
@@ -653,8 +652,60 @@ fn strip_markdown_decoration(s: &str) -> String {
     }
 }
 
-/// SLM の生応答から 15 文字以内の自然なセッションタイトルを抽出・正規化する。
-/// `<think>` 除去・先頭行抽出・括弧/引用符/句点除去・15 文字クランプ・記号のみ破棄を行う。
+/// タイトルの表示幅（ASCII = 1、非 ASCII = 2）を返す。
+pub(crate) fn title_display_width(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// 表示幅 `max_width` を超えるタイトルを、なるべく空白や助詞の手前で自然に切る。
+fn clamp_title_by_display_width(text: &str, max_width: usize) -> String {
+    if title_display_width(text) <= max_width {
+        return text.to_string();
+    }
+    let mut prefix: Vec<char> = Vec::new();
+    let mut width = 0usize;
+    for ch in text.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if width + w > max_width {
+            break;
+        }
+        width += w;
+        prefix.push(ch);
+    }
+
+    // 末尾が助詞や空白の直後でブツ切れになるのを防ぐため、表示幅 8 以上残る範囲で区切り手前を選ぶ。
+    let mut widths: Vec<usize> = Vec::with_capacity(prefix.len() + 1);
+    widths.push(0);
+    for ch in &prefix {
+        let prev = *widths.last().unwrap_or(&0);
+        widths.push(prev + if ch.is_ascii() { 1 } else { 2 });
+    }
+    let cut = prefix
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, c)| {
+            widths[*i] >= 8
+                && matches!(
+                    c,
+                    ' ' | '　' | 'の' | 'を' | 'に' | 'で' | 'と' | 'が' | 'は' | '、'
+                )
+        })
+        .map_or(prefix.len(), |(i, _)| i);
+
+    prefix[..cut]
+        .iter()
+        .collect::<String>()
+        .trim_end_matches([
+            ' ', '　', '・', '/', '-', '—', '–', '、', ',', '(', '（', '「', '『', '【', ':', '：',
+            '`',
+        ])
+        .trim_end()
+        .to_string()
+}
+
+/// SLM の生応答から自然なセッションタイトルを抽出・正規化する。
+/// `<think>` 除去・先頭行抽出・Markdown/括弧/引用符/句点除去・表示幅クランプ・記号のみ破棄を行う。
 pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
     let without_think = strip_think_blocks(raw);
     let first_line = without_think
@@ -724,20 +775,7 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
         return None;
     }
 
-    let clamped: String = if normalized.chars().count() > MAX_AUTO_TITLE_CHARS {
-        normalized
-            .chars()
-            .take(MAX_AUTO_TITLE_CHARS)
-            .collect::<String>()
-            .trim_end_matches([
-                ' ', '　', '・', '/', '-', '—', '–', '、', ',', '(', '（', '「', '『', '【', ':',
-                '：',
-            ])
-            .trim_end()
-            .to_string()
-    } else {
-        normalized
-    };
+    let clamped = clamp_title_by_display_width(&normalized, MAX_AUTO_TITLE_DISPLAY_WIDTH);
 
     if clamped.is_empty() || !clamped.chars().any(char::is_alphanumeric) {
         return None;
@@ -1082,7 +1120,7 @@ pub(crate) fn heuristic_seed_title(seed: &str) -> Option<String> {
             .split(['。', '：', ':', '（', '('])
             .next()
             .unwrap_or(&stripped);
-        let head = clamp_at_phrase_boundary(head.trim(), MAX_AUTO_TITLE_CHARS);
+        let head = clamp_title_by_display_width(head.trim(), MAX_AUTO_TITLE_DISPLAY_WIDTH);
         if let Some(t) = sanitize_generated_title(&head)
             && contains_japanese(&t)
         {
@@ -1090,28 +1128,6 @@ pub(crate) fn heuristic_seed_title(seed: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// `max` 文字を超える句を、空白や助詞の手前で切って詰める（「…起」のような切れ端を避ける）。
-fn clamp_at_phrase_boundary(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        return text.to_string();
-    }
-    let window = &chars[..max];
-    let cut = window
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(i, c)| {
-            *i >= 4
-                && matches!(
-                    c,
-                    ' ' | '　' | 'の' | 'を' | 'に' | 'で' | 'と' | 'が' | 'は' | '、'
-                )
-        })
-        .map_or(max, |(i, _)| i);
-    chars[..cut].iter().collect::<String>().trim().to_string()
 }
 
 const GENERIC_HEADINGS: &[&str] = &[
@@ -2230,9 +2246,13 @@ mod tests {
             sanitize_generated_title("セッションタイトル自動更新とフェーズ追従機能の実装確認")
                 .expect("clamped");
         assert!(
-            long.chars().count() <= MAX_AUTO_TITLE_CHARS,
-            "15文字以内: {long} ({})",
-            long.chars().count()
+            title_display_width(&long) <= MAX_AUTO_TITLE_DISPLAY_WIDTH,
+            "表示幅上限以内: {long} (width={})",
+            title_display_width(&long)
+        );
+        assert!(
+            !long.ends_with(['と', 'の', 'を', 'に', 'で', 'が', 'は']),
+            "末尾が助詞でブツ切れにならない: {long}"
         );
         assert_eq!(sanitize_generated_title("『』「」。。。"), None);
         assert_eq!(sanitize_generated_title("   \n\t  "), None);
@@ -2995,6 +3015,23 @@ mod tests {
             sanitize_generated_title("snake_case の整理").as_deref(),
             Some("snake_case の整理")
         );
+        // 実機で発生したインラインバッククォート混入 + 英単語混じりタイトルの再現。
+        assert_eq!(
+            sanitize_generated_title("`World Agent` と `Bokka Base` の分離").as_deref(),
+            Some("World Agent と Bokka Base の分離")
+        );
+        assert_eq!(
+            sanitize_generated_title("`World Agent` と **Bokka Base** の画面設計").as_deref(),
+            Some("World Agent と Bokka Base の画面設計")
+        );
+        // 表示幅上限（36）を超える場合は助詞・空白の手前で自然に切る。
+        assert_eq!(
+            sanitize_generated_title(
+                "`World Agent` と `Bokka Base` のセッション切り替え機能の設計と実装"
+            )
+            .as_deref(),
+            Some("World Agent と Bokka Base")
+        );
     }
 
     #[test]
@@ -3299,17 +3336,15 @@ mod tests {
         let spec = "段: C\nMemory: `mem_x`\n\n## 目的\n手動の LM Studio 起動待ちによる無音スキップを根本解決する。\n";
         assert_eq!(
             heuristic_seed_title(spec).as_deref(),
-            Some("手動の LM Studio")
+            Some("手動の LM Studio 起動待ち")
         );
         assert_eq!(
             heuristic_seed_title("## 目的\n# Repo アイコンの基準線レイアウト\n").as_deref(),
             Some("Repo アイコンの基準線レイアウト")
-                .filter(|t| t.chars().count() <= 15)
-                .or(Some("Repo アイコン"))
         );
-        // 英字が先頭で 15 文字に日本語が入らない行は種にしない（SLM に任せる）。
+        // 英字が先頭で表示幅上限内に日本語が入らない行は種にしない（SLM に任せる）。
         assert_eq!(
-            heuristic_seed_title("# Sidebar Repo Icon サイズ Inspector 調整"),
+            heuristic_seed_title("# Sidebar Repo Icon Layout Engine Inspector Architecture 調整"),
             None
         );
         assert_eq!(

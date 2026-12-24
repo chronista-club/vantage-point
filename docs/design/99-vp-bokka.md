@@ -145,7 +145,7 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
   4. `llama-server` とローカル `.gguf` が見つかれば `--host 127.0.0.1 --port <port> --no-webui` で `SpawnLlama` してウォーム常駐させる。
   5. `~/.lmstudio/bin/lms` があれば `lms server start` を 1 回試行し、いずれも無ければ人間と Agent が即実行できる `next_step` 付きで `Unavailable` を記録する。
 - **モデル選択順位（国産 PLaMo 最優先）**:
-  - チャット（命名）: `0` PLaMo-3 chat/instruct/sft → `1` その他 PLaMo（翻訳専用除く）→ `2` Qwen / Gemma → `3` その他チャットモデル → `4` 翻訳専用 PLaMo（Embedding / rerank 系と `mmproj` は除外）。
+  - チャット（命名・対話・比較）: `0` PLaMo-3 chat/instruct/sft → `1` その他 PLaMo（翻訳専用除く）→ `2` Qwen / Gemma → `3` その他チャットモデル（Embedding / rerank 系・`mmproj`・翻訳専用モデル（`translate`）は除外）。
   - Embedding: `plamo` を含む Embedding モデルを最優先し、無ければ他の Embedding モデルへフォールバックする。
 
 ## 母語セッション命名と `session:title` Chain

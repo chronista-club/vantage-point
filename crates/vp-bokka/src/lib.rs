@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub use config::{
     BokkaConfig, DEFAULT_HF_BASE_URL, DEFAULT_PINS, InitResult, PFNET_CATALOG, PinEntry, PinResult,
-    UnpinResult,
+    RECOMMENDED_JP_CATALOG, UnpinResult,
 };
 pub use error::{BokkaError, Result};
 pub use hf::{DownloadedFile, HfClient, RemoteFileSpec, RemoteModelMeta};

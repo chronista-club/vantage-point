@@ -18,7 +18,7 @@ pub enum PaneCommands {
         /// Board が元ファイルを draw.io で開けるよう絶対 path も渡す
         #[arg(long, value_name = "PATH")]
         file: Option<std::path::PathBuf>,
-        /// コンテンツ形式: markdown（デフォルト）, html, log, url, drawio
+        /// コンテンツ形式: markdown（デフォルト）, html, log, browser, url, drawio
         #[arg(long, short)]
         format: Option<String>,
         /// 表示先ペインID（デフォルト: main）
@@ -170,7 +170,7 @@ pub fn content_from_format(format: &str, body: String, source_path: Option<Strin
     match format {
         "html" => Content::Html(body),
         "log" => Content::Log(body),
-        "url" => Content::Url(body),
+        "url" | "browser" => Content::Url(body),
         "drawio" => Content::Drawio {
             xml: body,
             source_path,
@@ -312,6 +312,10 @@ mod tests {
         ));
         assert!(matches!(
             content_from_format("url", "x".into(), None),
+            Content::Url(_)
+        ));
+        assert!(matches!(
+            content_from_format("browser", "http://localhost:3000".into(), None),
             Content::Url(_)
         ));
         assert!(matches!(

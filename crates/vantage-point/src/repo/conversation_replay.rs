@@ -167,6 +167,7 @@ async fn replay_once(
                 | crate::conversation::EngineKind::OpenCode
                 | crate::conversation::EngineKind::Agy
                 | crate::conversation::EngineKind::Muse
+                | crate::conversation::EngineKind::Bokka
         )
     ) {
         let requested = state

@@ -413,7 +413,7 @@ fn is_valid_conversation(agent: &str, id: &str) -> bool {
     match EngineKind::from_agent(agent) {
         Some(EngineKind::Claude) => super::cc_session::is_valid_session_id(id),
         Some(EngineKind::Codex) => super::codex_session::is_valid_thread_id(id),
-        Some(EngineKind::Grok | EngineKind::Agy | EngineKind::Muse) => {
+        Some(EngineKind::Grok | EngineKind::Agy | EngineKind::Muse | EngineKind::Bokka) => {
             !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         }
         Some(EngineKind::OpenCode) => id.strip_prefix("ses_").is_some_and(|rest| {

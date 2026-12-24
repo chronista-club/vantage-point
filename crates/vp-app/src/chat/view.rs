@@ -12,7 +12,8 @@ use std::sync::Arc;
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
     CreoIconSize, CreoInput, CreoInspectableExt, CreoListGap, CreoPill, CreoPillSize,
-    CreoPillVariant, CreoScrollList, CreoTextarea, CreoTheme, SurfacePadding, logical_px,
+    CreoPillVariant, CreoScrollList, CreoSegmentOption, CreoSegmented, CreoSegmentedSize,
+    CreoTextarea, CreoTheme, SurfacePadding, logical_px,
     primitives::textarea::{
         Down as TextareaDown, EnterAction as TextareaEnterAction, Paste as TextareaPaste,
         Up as TextareaUp,
@@ -27,6 +28,10 @@ use gpui::{
 };
 
 use super::guided_button::{GuidedButton, GuidedVariant};
+use super::interaction_cards::{
+    ChoiceDisplay, ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col,
+    choice_option_row, effective_selected_count, multi_select_hint, parse_choice_display,
+};
 use super::markdown::SelectableTextCache;
 use super::model::{
     ActivitySegment, ActivitySummary, AttachedImage, ChatItem, ChatState, CodexInteraction,
@@ -2510,7 +2515,9 @@ fn render_single_item(
                         cx.notify();
                     })
                     .with_on_link(on_link);
-                let body = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+                let body = MarkdownBuffer::parse(text)
+                    .with_font_size(editor_metrics.chat_font_size)
+                    .render(&mut buf_ctx, cx);
                 band = band.child(body);
                 band = band.children(super::media_view::render_media_shelf(
                     shell,
@@ -2574,7 +2581,9 @@ fn render_single_item(
                     cx.notify();
                 })
                 .with_on_link(on_link);
-            let md = MarkdownBuffer::parse(text).render(&mut buf_ctx, cx);
+            let md = MarkdownBuffer::parse(text)
+                .with_font_size(editor_metrics.chat_font_size)
+                .render(&mut buf_ctx, cx);
             let mut card = flat_trunk(&theme).child(header).child(md).children(
                 super::media_view::render_media_shelf(
                     shell,
@@ -3010,6 +3019,8 @@ fn render_question_prompt_card(
         return summary.into_any_element();
     }
 
+    let mono_font = cx.resolve_creo_mono_font().family;
+
     // Compute per-question resolved answers to decide if confirm button is enabled.
     let mut resolved_map = BTreeMap::new();
     let mut all_valid = !questions.is_empty();
@@ -3041,12 +3052,15 @@ fn render_question_prompt_card(
         if resolved.is_empty() {
             all_valid = false;
         }
+        let selected_count = effective_selected_count(&selected_labels, OTHER_LABEL, &other_text);
         resolved_map.insert(q.question.clone(), resolved);
 
-        let mut opts_row = bounded_block(div())
-            .flex()
-            .flex_wrap()
-            .gap(logical_px(tokens::SPACING_XS));
+        let indicator = if q.multi_select {
+            ChoiceIndicator::Checkbox
+        } else {
+            ChoiceIndicator::Radio
+        };
+        let mut opts_col = choice_list_col();
 
         for (o_idx, opt) in q.options.iter().enumerate() {
             let is_sel = selected_labels.iter().any(|l| l == &opt.label);
@@ -3054,16 +3068,16 @@ fn render_question_prompt_card(
             let q_key = q.question.clone();
             let lbl = opt.label.clone();
             let multi = q.multi_select;
-            let btn_label = if opt.description.is_empty() {
-                opt.label.clone()
-            } else {
-                format!("{} — {}", opt.label, opt.description)
-            };
-            opts_row = opts_row.child(
-                wrapping_choice_button(
+            let display = parse_choice_display(&opt.label, &opt.description);
+            opts_col = opts_col.child(
+                choice_option_row(
                     SharedString::from(format!("q-opt-{request_id}-{q_idx}-{o_idx}")),
-                    btn_label,
+                    indicator,
+                    Some(o_idx + 1),
+                    &display,
                     is_sel,
+                    false,
+                    &mono_font,
                     &theme,
                 )
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
@@ -3089,16 +3103,21 @@ fn render_question_prompt_card(
             );
         }
 
-        // "Other" option button
+        // "Other" option row + inline input directly underneath when selected
         {
             let req_owned = request_id.to_string();
             let q_key = q.question.clone();
             let multi = q.multi_select;
-            opts_row = opts_row.child(
-                wrapping_choice_button(
+            let other_display = parse_choice_display("Other — 自分で書く", "");
+            opts_col = opts_col.child(
+                choice_option_row(
                     SharedString::from(format!("q-other-{request_id}-{q_idx}")),
-                    "Other — 自分で書く",
+                    indicator,
+                    Some(q.options.len() + 1),
+                    &other_display,
                     other_selected,
+                    false,
+                    &mono_font,
                     &theme,
                 )
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {
@@ -3122,39 +3141,49 @@ fn render_question_prompt_card(
                     cx.notify();
                 })),
             );
+            if let Some(input_entity) = other_entity {
+                opts_col = opts_col.child(bounded_block(div()).child(input_entity));
+            }
         }
+
+        let header_row = wrap_row(div())
+            .gap(logical_px(tokens::SPACING_XS))
+            .child(
+                header_pill_slot(div()).child(
+                    CreoPill::new(SharedString::from(if q.header.is_empty() {
+                        "質問".to_string()
+                    } else {
+                        q.header.clone()
+                    }))
+                    .variant(CreoPillVariant::Brand)
+                    .size(CreoPillSize::S),
+                ),
+            )
+            .child(
+                wrap_text_slot(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(to_rgba(theme.text_primary))
+                    .child(SharedString::from(q.question.clone())),
+            );
 
         let mut q_el = bounded_block(div())
             .flex()
             .flex_col()
             .gap(logical_px(tokens::SPACING_XS))
-            .child(
-                wrap_row(div())
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        header_pill_slot(div()).child(
-                            CreoPill::new(SharedString::from(if q.header.is_empty() {
-                                "質問".to_string()
-                            } else {
-                                q.header.clone()
-                            }))
-                            .variant(CreoPillVariant::Brand)
-                            .size(CreoPillSize::S),
-                        ),
-                    )
-                    .child(
-                        wrap_text_slot(div())
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(to_rgba(theme.text_primary))
-                            .child(SharedString::from(q.question.clone())),
-                    ),
-            )
-            .child(opts_row);
+            .child(header_row);
 
-        if let Some(input_entity) = other_entity {
-            q_el = q_el.child(input_entity);
+        if q.multi_select {
+            q_el = q_el.child(
+                bounded_block(div())
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(multi_select_hint(selected_count))),
+            );
         }
+
+        q_el = q_el.child(opts_col);
+
         question_blocks.push(q_el);
     }
 
@@ -3172,10 +3201,7 @@ fn render_question_prompt_card(
     }
 
     card.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_S))
+        card_action_bar(&theme)
             .child(
                 CreoButton::new(
                     SharedString::from(format!("q-confirm-{request_id}")),
@@ -3277,29 +3303,24 @@ fn render_permission_card(
     let lane_deny = lane.to_string();
     let req_deny = request_id.to_string();
 
-    let mut actions = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(logical_px(tokens::SPACING_S))
-        .child(
-            CreoButton::new(
-                SharedString::from(format!("perm-allow-{request_id}")),
-                "許可",
-            )
-            .variant(CreoButtonVariant::Primary)
-            .size(CreoButtonSize::S)
-            .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                shell.respond_permission_prompt(
-                    lane_allow.clone(),
-                    session_key,
-                    req_allow.clone(),
-                    PromptDecision::Allow,
-                    false,
-                    cx,
-                );
-            })),
-        );
+    let mut actions = card_action_bar(&theme).child(
+        CreoButton::new(
+            SharedString::from(format!("perm-allow-{request_id}")),
+            "許可",
+        )
+        .variant(CreoButtonVariant::Primary)
+        .size(CreoButtonSize::S)
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell.respond_permission_prompt(
+                lane_allow.clone(),
+                session_key,
+                req_allow.clone(),
+                PromptDecision::Allow,
+                false,
+                cx,
+            );
+        })),
+    );
 
     if perm.can_allow_session {
         actions = actions.child(
@@ -3341,29 +3362,33 @@ fn render_permission_card(
         })),
     );
 
-    let mut card = flat_figure(&theme, theme.semantic_warning).child(
-        wrap_row(div())
-            .gap(logical_px(tokens::SPACING_XS))
-            .child(
-                fixed_slot(div()).child(
-                    CreoPill::new("Tool 承認")
-                        .variant(CreoPillVariant::Warning)
-                        .size(CreoPillSize::S),
+    let mut header = bounded_block(div())
+        .flex()
+        .flex_col()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            wrap_row(div())
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    fixed_slot(div()).child(
+                        CreoPill::new("Tool 承認")
+                            .variant(CreoPillVariant::Warning)
+                            .size(CreoPillSize::S),
+                    ),
+                )
+                .child(
+                    wrap_text_slot(div())
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(format!(
+                            "{title} の実行を許可しますか？"
+                        ))),
                 ),
-            )
-            .child(
-                wrap_text_slot(div())
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(to_rgba(theme.text_primary))
-                    .child(SharedString::from(format!(
-                        "{title} の実行を許可しますか？"
-                    ))),
-            ),
-    );
+        );
 
     if let Some(desc) = perm.description.as_deref().filter(|s| !s.is_empty()) {
-        card = card.child(
+        header = header.child(
             bounded_block(div())
                 .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                 .text_color(to_rgba(theme.text_secondary))
@@ -3371,7 +3396,12 @@ fn render_permission_card(
         );
     }
 
-    card.child(input_entity).child(actions).into_any_element()
+    flat_figure(&theme, theme.semantic_warning)
+        .gap(logical_px(tokens::SPACING_S))
+        .child(header)
+        .child(card_detail_surface(SurfacePadding::S).child(input_entity))
+        .child(actions)
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3443,21 +3473,25 @@ fn render_plan_approval_card(
             cx.notify();
         })
         .with_on_link(on_link);
-    let body = MarkdownBuffer::parse(&plan_text).render(&mut buf_ctx, cx);
+    let editor_metrics = crate::ui::editor_host::read_editor_metrics(&shell.editor_host, cx);
+    let body = MarkdownBuffer::parse(&plan_text)
+        .with_font_size(editor_metrics.chat_font_size)
+        .render(&mut buf_ctx, cx);
 
     flat_figure(&theme, theme.brand_primary)
         .gap(logical_px(tokens::SPACING_S))
         .child(
-            CreoPill::new("Plan 承認")
-                .variant(CreoPillVariant::Brand)
-                .size(CreoPillSize::S),
+            wrap_row(div()).gap(logical_px(tokens::SPACING_XS)).child(
+                fixed_slot(div()).child(
+                    CreoPill::new("Plan 承認")
+                        .variant(CreoPillVariant::Brand)
+                        .size(CreoPillSize::S),
+                ),
+            ),
         )
-        .child(body)
+        .child(card_detail_surface(SurfacePadding::M).child(body))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_S))
+            card_action_bar(&theme)
                 .child(
                     CreoButton::new(
                         SharedString::from(format!("plan-allow-{request_id}")),
@@ -3658,32 +3692,35 @@ fn render_codex_interaction_card(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = shell.creo_theme(cx);
+    let mono_font = cx.resolve_creo_mono_font().family;
     let sending = chat.codex_interactions.sending.contains(&req.request_id);
     let error = chat.codex_interactions.errors.get(&req.request_id).cloned();
     let drafts = chat.codex_interactions.draft_for(&req.request_id);
 
-    let mut card = flat_figure(&theme, theme.semantic_warning).child(
-        wrap_row(div())
-            .gap(logical_px(tokens::SPACING_XS))
-            .child(
-                header_pill_slot(div()).child(
-                    CreoPill::new(SharedString::from(if req.kind.is_empty() {
-                        "Codex".to_string()
-                    } else {
-                        req.kind.clone()
-                    }))
-                    .variant(CreoPillVariant::Warning)
-                    .size(CreoPillSize::S),
+    let mut card = flat_figure(&theme, theme.semantic_warning)
+        .gap(logical_px(tokens::SPACING_S))
+        .child(
+            wrap_row(div())
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(
+                    header_pill_slot(div()).child(
+                        CreoPill::new(SharedString::from(if req.kind.is_empty() {
+                            "Codex".to_string()
+                        } else {
+                            req.kind.clone()
+                        }))
+                        .variant(CreoPillVariant::Warning)
+                        .size(CreoPillSize::S),
+                    ),
+                )
+                .child(
+                    wrap_text_slot(div())
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(to_rgba(theme.text_primary))
+                        .child(SharedString::from(req.title.clone())),
                 ),
-            )
-            .child(
-                wrap_text_slot(div())
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(to_rgba(theme.text_primary))
-                    .child(SharedString::from(req.title.clone())),
-            ),
-    );
+        );
 
     if !req.details.is_empty() {
         let det_key = format!("codex-det:{lane}:{session_key}:{}", req.request_id);
@@ -3695,7 +3732,7 @@ fn render_codex_interaction_card(
             Some(to_hsla(theme.text_secondary)),
             cx,
         );
-        card = card.child(det_entity);
+        card = card.child(card_detail_surface(SurfacePadding::S).child(det_entity));
     }
 
     // MCP Elicitation form
@@ -3718,6 +3755,7 @@ fn render_codex_interaction_card(
             let open_url = url.clone();
             let req_id = req.request_id.clone();
             let completed = drafts.get("url-complete").map(String::as_str) == Some("true");
+            let done_display = parse_choice_display("外部ページで手続きを完了しました", "");
             card = card
                 .child(
                     wrapping_choice_button(
@@ -3731,18 +3769,20 @@ fn render_codex_interaction_card(
                     })),
                 )
                 .child(
-                    CreoButton::new(
+                    choice_option_row(
                         SharedString::from(format!("mcp-done-{}", req.request_id)),
-                        if completed {
-                            "☑ 外部ページで手続きを完了しました"
-                        } else {
-                            "☐ 外部ページで手続きを完了しました"
-                        },
+                        ChoiceIndicator::Checkbox,
+                        None,
+                        &done_display,
+                        completed,
+                        sending,
+                        &mono_font,
+                        &theme,
                     )
-                    .variant(CreoButtonVariant::Ghost)
-                    .size(CreoButtonSize::S)
-                    .selected(completed)
                     .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                        if sending {
+                            return;
+                        }
                         shell.set_codex_draft(
                             &req_id,
                             "url-complete",
@@ -3795,11 +3835,7 @@ fn render_codex_interaction_card(
         let req_c = req.request_id.clone();
 
         card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_S))
+            card_action_bar(&theme)
                 .child(
                     CreoButton::new(
                         SharedString::from(format!("mcp-submit-{}", req.request_id)),
@@ -3892,64 +3928,74 @@ fn render_codex_interaction_card(
             }
         }
 
-        for q in &req.questions {
-            if is_permissions {
+        if is_permissions {
+            let mut perm_rows = choice_list_col();
+            let mut has_perm_rows = false;
+            for q in &req.questions {
                 let req_id = req.request_id.clone();
                 let q_id = q.id.clone();
                 if q.id == "scope" {
                     let cur_scope = drafts.get("scope").map(String::as_str).unwrap_or("turn");
-                    let req_t = req_id.clone();
-                    let req_s = req_id.clone();
+                    let selected_idx = usize::from(cur_scope == "session");
+                    let weak = cx.weak_entity();
                     card = card.child(
-                        div()
+                        bounded_block(div())
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
+                            .gap(logical_px(tokens::SPACING_S))
                             .child(
-                                CreoButton::new(
-                                    SharedString::from(format!("cx-scope-turn-{}", req.request_id)),
-                                    "このターン",
-                                )
-                                .variant(CreoButtonVariant::Secondary)
-                                .size(CreoButtonSize::S)
-                                .selected(cur_scope == "turn")
-                                .on_click(cx.listener(
-                                    move |shell, _ev, _win, cx| {
-                                        shell.set_codex_draft(&req_t, "scope", "turn".into(), cx);
-                                    },
-                                )),
+                                fixed_slot(div())
+                                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                                    .text_color(to_rgba(theme.text_secondary))
+                                    .child("適用範囲"),
                             )
                             .child(
-                                CreoButton::new(
-                                    SharedString::from(format!("cx-scope-sess-{}", req.request_id)),
-                                    "このセッション",
+                                CreoSegmented::new(
+                                    SharedString::from(format!("cx-scope-{}", req.request_id)),
+                                    [
+                                        CreoSegmentOption::new("このターン"),
+                                        CreoSegmentOption::new("このセッション"),
+                                    ],
+                                    selected_idx,
                                 )
-                                .variant(CreoButtonVariant::Secondary)
-                                .size(CreoButtonSize::S)
-                                .selected(cur_scope == "session")
-                                .on_click(cx.listener(
-                                    move |shell, _ev, _win, cx| {
-                                        shell.set_codex_draft(
-                                            &req_s,
-                                            "scope",
-                                            "session".into(),
-                                            cx,
-                                        );
-                                    },
-                                )),
+                                .size(CreoSegmentedSize::S)
+                                .disabled(sending)
+                                .aria_label("適用範囲")
+                                .on_select(move |idx, _win, cx| {
+                                    let value = if *idx == 1 { "session" } else { "turn" };
+                                    let _ = weak.update(cx, |shell, cx| {
+                                        shell.set_codex_draft(&req_id, "scope", value.into(), cx);
+                                    });
+                                }),
                             ),
                     );
                 } else {
+                    has_perm_rows = true;
                     let checked = drafts.get(&q.id).map(String::as_str) == Some("allow");
-                    card = card.child(
-                        wrapping_choice_button(
+                    // Permission targets may be raw file paths containing " — " / " – ";
+                    // display them verbatim without parse_choice_display splitting or stripping.
+                    let perm_display = ChoiceDisplay {
+                        title: q.question.clone(),
+                        description: None,
+                        recommended: false,
+                    };
+                    perm_rows = perm_rows.child(
+                        choice_option_row(
                             SharedString::from(format!("cx-perm-{}-{}", req.request_id, q.id)),
-                            format!("{} {}", if checked { "☑" } else { "☐" }, q.question),
+                            ChoiceIndicator::Checkbox,
+                            None,
+                            &perm_display,
                             checked,
+                            sending,
+                            &mono_font,
                             &theme,
                         )
                         .on_click(cx.listener(
                             move |shell, _ev, _win, cx| {
+                                if sending {
+                                    return;
+                                }
                                 shell.set_codex_draft(
                                     &req_id,
                                     &q_id,
@@ -3960,40 +4006,51 @@ fn render_codex_interaction_card(
                         )),
                     );
                 }
-            } else {
+            }
+            if has_perm_rows {
+                card = card.child(perm_rows);
+            }
+        } else {
+            for q in &req.questions {
                 let cur = drafts.get(&q.id).cloned().unwrap_or_default();
                 let mut q_box = bounded_block(div())
                     .flex()
                     .flex_col()
-                    .gap(logical_px(4.0))
+                    .gap(logical_px(tokens::SPACING_XS))
                     .child(
                         bounded_block(div())
                             .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(to_rgba(theme.text_primary))
                             .child(SharedString::from(q.question.clone())),
                     );
                 if !q.options.is_empty() {
-                    let mut opts = bounded_block(div())
-                        .flex()
-                        .flex_wrap()
-                        .gap(logical_px(tokens::SPACING_XS));
+                    let mut opts = choice_list_col();
                     for (idx, opt) in q.options.iter().enumerate() {
                         let req_id = req.request_id.clone();
                         let q_id = q.id.clone();
                         let lbl = opt.label.clone();
                         let is_sel = cur == opt.label;
+                        let display = parse_choice_display(&opt.label, &opt.description);
                         opts = opts.child(
-                            wrapping_choice_button(
+                            choice_option_row(
                                 SharedString::from(format!(
                                     "cx-qopt-{}-{}-{idx}",
                                     req.request_id, q.id
                                 )),
-                                opt.label.clone(),
+                                ChoiceIndicator::Radio,
+                                Some(idx + 1),
+                                &display,
                                 is_sel,
+                                sending,
+                                &mono_font,
                                 &theme,
                             )
                             .on_click(cx.listener(
                                 move |shell, _ev, win, cx| {
+                                    if sending {
+                                        return;
+                                    }
                                     if let Some(ent) = shell
                                         .chat_ui
                                         .codex_field_inputs
@@ -4051,11 +4108,7 @@ fn render_codex_interaction_card(
         };
 
         card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_S))
+            card_action_bar(&theme)
                 .child(
                     CreoButton::new(
                         SharedString::from(format!("cx-accept-{}", req.request_id)),
