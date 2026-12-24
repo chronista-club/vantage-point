@@ -115,7 +115,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
         let mut replaying = false;
         let mut attaching: Option<AttachFuture> = None;
         let mut answered = replay.as_mut().and_then(|port| port.answered.take());
-        // 控えを配り直す engine（ACP）の未回答カード。ほかの engine は host が持つ。
+        // 控えを配り直す engine（ACP）の未回答カード。Claude は host が持つ。
         let mut cards = replay.is_some().then(OpenCards::default);
         loop {
             let received = tokio::select! {
@@ -152,15 +152,24 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     }
                     let open = cards.as_ref().map(OpenCards::events).unwrap_or_default();
                     if let Some(next) =
-                        deliver_replay(&topic_router, &lane, session, init, attached, open).await
+                        deliver_replay(&topic_router, &lane, session, init, attached, open.clone()).await
                     {
                         rx = next;
                         replaying = false;
                         // 控えの真値に合わせる — 終わった turn を「実行中」のまま残すと idle の engine が寝かされない。
                         if let Some(in_flight) = in_flight {
-                            turn_active.store(in_flight, std::sync::atomic::Ordering::Relaxed);
+                            // 配ったカードは新しい受け口から来ても捨てるので、回答待ちはここで反映する。
+                            turn_active.store(
+                                in_flight || !open.is_empty(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             if !in_flight {
                                 settle_progress(&topic_router, &lane, session, generation);
+                            }
+                            for card in &open {
+                                topic_router
+                                    .conversation_progress
+                                    .observe_engine(&lane, session, generation, card);
                             }
                         }
                     }
@@ -1222,6 +1231,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn card_left_unread_at_the_swap_is_delivered_and_an_answered_one_stays_closed() {
+        use crate::conversation::progress::ProgressPhase;
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let source = FakeSource::new(None);
+        let (requester, requests) = ReplayRequester::channel();
+        let (answered, answered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _pump = spawn_recovering_conversation_pump(
+            "vp/root".into(),
+            2,
+            source.tx.subscribe(),
+            router.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            turn_active.clone(),
+            None,
+            Some(ReplayPort {
+                source: source.clone(),
+                requests,
+                answered: Some(answered_rx),
+            }),
+        );
+        let question = ConversationEvent::Question {
+            request_id: "q1".into(),
+            questions: Vec::new(),
+        };
+        // 古い受け口に残ったまま捨てられる位置に置く。
+        *source.just_before_snapshot.lock().unwrap() = Some(question.clone());
+        source
+            .in_flight
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(requester.request());
+        assert_eq!(next_event(&mut topic).await, ConversationEvent::ReplayStart);
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { in_flight: false }
+        );
+        assert_eq!(next_event(&mut topic).await, question);
+
+        source.emit(chunk("a"));
+        assert_eq!(next_event(&mut topic).await, chunk("a"));
+        assert_eq!(
+            router
+                .conversation_progress
+                .view("vp/root", 2)
+                .map(|v| v.phase),
+            Some(ProgressPhase::Requesting),
+            "配ったカードは回答待ちとして数える"
+        );
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+
+        answered.send("q1".into()).unwrap();
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::PermissionCancelled {
+                request_id: "q1".into()
+            }
+        );
+        // 新しい受け口に残っていた写し。
+        source.emit(question);
+        source.emit(chunk("b"));
+        assert_eq!(next_event(&mut topic).await, chunk("b"));
+    }
+
+    #[tokio::test]
     async fn unanswered_acp_question_is_redelivered_until_it_is_answered() {
         let _state = crate::test_env::state_dir_async().await;
         let (agent, connector) = FakeAgent::new(Script::default());
@@ -1338,7 +1413,10 @@ mod tests {
         event: ConversationEvent,
     ) {
         let mut history = history.lock().unwrap();
-        history.push(event.clone());
+        // 本物の控えと同じく、カードは入れない。
+        if !matches!(event, ConversationEvent::Question { .. }) {
+            history.push(event.clone());
+        }
         let _ = tx.send(event);
     }
 
