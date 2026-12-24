@@ -1056,6 +1056,17 @@ pub enum ActivitySegment {
     Group { indices: Vec<usize> },
 }
 
+impl ActivitySegment {
+    /// この区切りの最後の item の位置。
+    #[must_use]
+    pub fn last_index(&self) -> usize {
+        match self {
+            Self::Single(idx) => *idx,
+            Self::Group { indices } => indices.last().copied().unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivitySummary {
     pub running: bool,
@@ -3955,6 +3966,73 @@ mod tests {
             matches!(segments[0], ActivitySegment::Group { ref indices } if indices.len() == 2)
         );
         assert!(matches!(segments[1], ActivitySegment::Single(2)));
+    }
+
+    /// agy: 完了した子に親が続きを頼むと、共有 chat が同じ call に `running` を出し直す。
+    /// 中断で止めた子でも、再び動き出したら Dock に戻る。
+    #[test]
+    fn resumed_agy_subagent_returns_to_the_dock() {
+        let mut state = ChatState::new();
+        let task = |status: &str, summary: Value| {
+            json!({"kind": "subagent_task", "parent_tool_use_id": "s1", "task_id": "s1", "status": status,
+                "description": "Reviewer", "subagent_type": "research", "backgrounded": true, "summary": summary})
+        };
+        state.fold_event(
+            &json!({"kind": "tool_call", "id": "s1", "name": "Run invoke_subagent",
+            "input": {"Role": "Reviewer", "TypeName": "research", "Prompt": "見て"}}),
+        );
+        state.fold_event(&task("running", Value::Null));
+        state.fold_event(
+            &json!({"kind": "tool_call_update", "tool_use_id": "s1", "content": "completed"}),
+        );
+        state.fold_event(&json!({"kind": "turn_completed"}));
+        assert_eq!(state.running_subagents().len(), 1, "親の turn を跨いで動く");
+        state.fold_event(&task("completed", json!("1 回目")));
+        assert!(state.running_subagents().is_empty());
+
+        state.fold_event(&task("running", Value::Null));
+        let running = state.running_subagents();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].title, "Reviewer");
+        state.close_open_subagents();
+        assert!(state.running_subagents().is_empty());
+        state.fold_event(&task("running", Value::Null));
+        assert_eq!(state.running_subagents().len(), 1);
+        state.fold_event(&task("completed", json!("2 回目")));
+        let all = state.subagent_overviews(SubagentListFilter::History);
+        assert_eq!(all.len(), 1, "同じ子は 1 件のまま");
+        assert_eq!(all[0].status, SubagentRunStatus::Completed);
+        assert_eq!(
+            all[0].task.as_ref().unwrap().summary.as_deref(),
+            Some("2 回目")
+        );
+    }
+
+    /// agy の `run_workflow`: tool の開始〜終了と一緒に動く 1 つの task。終わりが来なくても turn の終わりで消える。
+    #[test]
+    fn run_workflow_is_one_task_in_the_dock() {
+        let start = |state: &mut ChatState, id: &str| {
+            state.fold_event(
+                &json!({"kind": "tool_call", "id": id, "name": "Run run_workflow",
+                "input": {"Description": "監査", "Script": "phase('x')"}}),
+            );
+            state.fold_event(&json!({"kind": "subagent_task", "parent_tool_use_id": id, "task_id": id,
+                "status": "running", "description": "監査", "subagent_type": "workflow", "backgrounded": false}));
+        };
+        let mut state = ChatState::new();
+        start(&mut state, "w1");
+        let running = state.running_subagents();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].title, "監査");
+        state.fold_event(
+            &json!({"kind": "tool_call_update", "tool_use_id": "w1", "content": "completed"}),
+        );
+        assert!(state.running_subagents().is_empty());
+
+        start(&mut state, "w2");
+        assert_eq!(state.running_subagents().len(), 1);
+        state.fold_event(&json!({"kind": "turn_completed"}));
+        assert!(state.running_subagents().is_empty());
     }
 
     #[test]

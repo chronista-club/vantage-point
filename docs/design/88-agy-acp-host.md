@@ -754,3 +754,61 @@ moody-blues は 5 巡とも PASS、codex（Sticky Fingers）は 5 巡とも FAIL
 ⌘V でも付くか。(3) 20 MB を超えるファイルと zip で、理由が入力欄の上に出るか。(4) 応答の途中の「今すぐ送信」と
 「応答後に送信」で、添付が一緒に届くか。(5) 添付した後にファイルを消して送り、失敗の表示から本文と添付を戻せるか。
 (6) codex / claude の chat ではボタンが「画像」のままで、PDF を断るか。
+
+## 14. Status log — Artifact と Board・常駐ステップ・再開する subagent（2026-12-24）
+
+### 実測から決めたこと（agy 1.6.4 まで）
+
+- **Artifact の付帯情報は tool の引数に載る**。手元の transcript で、会話の置き場
+  （`~/.gemini/antigravity-cli/brain/<会話 id>/`）の `scratch/` 以外へ書いた 12 回（`write_file` 6、`edit_file` 6）は、
+  すべて引数に `ArtifactMetadata`（`Summary` / `RequestFeedback` / `UserFacing`）があった。同じ内容が
+  `<file>.metadata.json`（`summary` / `requestFeedback` / `userFacing` / `updatedAt`、false の欄は省かれる）にも書かれる
+- **閉じた子への `send_message` は同じ会話を動かす**。手元に 180 件。親の transcript に
+  `Message sent to "<子の会話 id>".` の結果の行が残り、子に親の指示の `SYSTEM_MESSAGE` が届いて次の作業が始まる
+- **`run_workflow` の子は、走っている間は見えない**。2 agent の workflow を 1 本だけ動かして採った。ACP に出るのは
+  `tool_call`（`name` = `run_workflow`、`title` = `Run run_workflow`、`rawInput` = `Description` / `Script` /
+  `WaitMsBeforeAsync`）と、`content` の無い `tool_call_update`（completed）の 2 つ。子の会話 id は、全部終わった後の
+  親の transcript の行に `- [agent:self] Probe alpha: done (<id>): "alpha"` という log として並ぶだけ
+- `update_steps` の状態は `pending` / `in_progress` / `done` / `skipped` / `failed` の 5 つ（transcript の 3155 回）
+
+### Artifact のカードと Board（`crates/vp-app/src/chat/agy_artifacts.rs`）
+
+- 終わった書き込みを timeline から集め、`userFacing` の `.md` / `.html` を、書いた所の直後にカードで出す。同じ path を
+  何度書いても、カードは最後の書き込みの所に 1 枚。集めるのは引数だけを見る計算で、file を読まない
+- `metadata.json` は UI スレッドの外で書き込みごとに 1 回読み、更新時刻と、引数に付帯情報が無い時の補完に使う
+- **「Board で開く」** は、その Chat の lane の Board へ `markdown` / `html` で出す。Board の markdown / html の item は
+  元の path を持てないので、title を `<相対 path> · <会話 id の頭 8 文字>` にして鍵を兼ねる。押すたびに `read_board` で
+  同じ title・種別の item を探し、あれば `board_update`、無ければ `show`。鍵が Board の中にあるので、app を
+  再起動しても増えない。会話 id を添えるのは、別の会話の同名 file（`plan.md`）を上書きしないため
+- **返事の導線**（`requestFeedback`）: カードに「確認待ち」を付け、「Board で開く」を主ボタンにする。自動では開かない
+  （Board で見ているものを奪わない）。「承認して進める」は承認の文を送る。入力欄に書きかけや添付があれば混ぜて送らず、
+  文を足すだけにする。「フィードバックを書く」は対象の path を入れてフォーカスする。その後にユーザーが何か発言したら
+  返事は済んだとみなし、導線を消す。書き直されたら、また出す
+- 読むのは `brain/<会話 id>/` の下だけ。`..` と、symlink で外へ抜ける path は断る。上限は 4 MiB
+
+### 常駐ステップ（`crates/vp-app/src/chat/plan_checklist.rs`）
+
+agy の `update_steps` と Claude の `TodoWrite` は、どちらも `ConversationEvent::Plan` で届く。語彙の違いは表示の側で畳む。
+
+- 見出しは `完了/全件`。失敗・見送りがあれば件数を添える。畳んでいる間は、今のステップを同じ行に出す
+- 見送りは取り消し線、失敗は赤。どちらも完了には数えないが、残りが無ければ計画は終わったものとして扱う
+  （以前は見送りが 1 つでもあると、ピルが稼働中のままだった）
+
+### 再開する subagent と workflow（共有 crate `agent-chat-acp`、`ec755e1`）
+
+- `SubagentFollower` は閉じた子を控え、親の `Message sent to` を読んだら同じ `parent_tool_use_id` の task を running に
+  戻して続きから読む。送った指示が子に届くまでは閉じない（1 回目の締めの 1 行を、2 回目の終わりと取り違えないため）。
+  届かないまま 60 秒止まっていれば閉じる
+- `run_workflow` は、tool の開始〜終了を `subagent_type` = `workflow` の task 1 つにする。log の行は人が読むための形なので
+  解釈しない
+- app 側の `SubagentDock` は変更なしで追従する（`chat/model.rs` のテストで固定）
+
+### 知っておくこと
+
+- `.html` の Artifact が読み込む外部の script（agy の雛形が使う gstatic の Tailwind）と、agy の色の変数は、Board の CSP と
+  テーマには無い。Board では見た目が崩れることがある
+- `WaitMsBeforeAsync`（上限 10 秒）を過ぎて background に回る workflow は測っていない。tool が先に終わるなら、Dock の
+  表示もそこで終わる
+- 前の接続で起動した子（load した会話の子）への `send_message` は追わない
+- ACP の `write_file` の `rawInput` に `ArtifactMetadata` が載ることは、transcript の `args` と `run_workflow` の
+  `rawInput` の形からの見立てで、wire では見ていない。載らなくても `metadata.json` の補完でカードは出る
