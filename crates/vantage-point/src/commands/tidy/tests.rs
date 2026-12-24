@@ -233,6 +233,8 @@ fn env_for<'a>(
         snapshot: None,
         resolve_origin: origin,
         ledger,
+        agy: None,
+        conversations_in_use: &|| Ok(BTreeSet::new()),
     }
 }
 
@@ -470,6 +472,8 @@ fn repo_without_lanes_skips_origin_lookup() {
         snapshot: None,
         resolve_origin: &origin,
         ledger: &mut ledger,
+        agy: None,
+        conversations_in_use: &|| Ok(BTreeSet::new()),
     };
     let report = run(
         &[Target {
@@ -514,6 +518,9 @@ fn text_does_not_repeat_plugin_findings_vp_already_shows() {
                 },
             },
         }],
+        agy_conversations: External::Skipped {
+            reason: "agy が見つかりません".into(),
+        },
         scratch: ScratchSection {
             root: "/s".into(),
             ttl_days: 7,
@@ -629,4 +636,42 @@ fn sweep_guard_also_checks_skipped_worktrees() {
         Some("wip/busy".to_string())
     );
     assert_eq!(sweep_hits_running_lane(root, &plan, &[]), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_conversations_are_compacted_only_by_apply_with_a_known_daemon() {
+    let origin = |_: &Path| -> String { panic!("対象の repo は無い") };
+    for (apply, liveness, touched) in [
+        (false, Liveness::Known(vec![]), false),
+        (true, Liveness::Unknown("daemon 不達".into()), false),
+        (true, Liveness::Known(vec![]), true),
+    ] {
+        let agy = agy::tests::FakeAgy::with_backups("true");
+        let scratch = tempfile::tempdir().unwrap();
+        let mut ledger = NullLedger;
+        let mut env = TidyEnv {
+            apply,
+            sweep_days: 30,
+            liveness: liveness.clone(),
+            repo_hygiene: None,
+            git_sweep: None,
+            scratch_root: scratch.path().to_path_buf(),
+            scratch_ttl: Duration::from_secs(7 * 86_400),
+            // 偽の一覧の日付（2026-12）より十分に後
+            now: SystemTime::UNIX_EPOCH + Duration::from_secs(1_830_000_000),
+            snapshot: None,
+            resolve_origin: &origin,
+            ledger: &mut ledger,
+            agy: Some(agy.dir.path().join("agy")),
+            conversations_in_use: &|| Ok(BTreeSet::new()),
+        };
+        let text = render_text(&run(&[], &mut env));
+        assert_eq!(!agy.changes().is_empty(), touched, "{apply} {liveness:?}");
+        assert!(text.contains("■ agy の会話: 5 件"), "{text}");
+        assert_eq!(
+            text.contains("圧縮: 保留（daemon 不達）"),
+            matches!(liveness, Liveness::Unknown(_))
+        );
+    }
 }
