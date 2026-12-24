@@ -265,6 +265,39 @@ private actor FakeHub {
         #expect(store.world?.id == "p")
     }
 
+    /// 画面がまだ仮の id を見せている間に、使っている本人の枠へ統合されていた。
+    @Test func signingOutByAStaleIDStillClosesThePreviousConnection() async throws {
+        let secrets = MemorySecretStore()
+        try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
+        let auth = CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) })
+        let stale = try #require(await auth.accounts.activeID)
+        for who in ["c", "a"] { try await auth.exchange(code: who, verifier: "v") }
+        await id.setUserInfo(false)
+        let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!, auth: auth,
+                                 discoverWorlds: { [hub] _, token in await hub.discover(token) })
+        await store.bootstrap()
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await id.setUserInfo(true)
+        await auth.resolveProfiles()
+        await store.signOutAccount(stale)
+        #expect(store.world == nil && store.activeAccountID == "c" && store.hubWorlds.map(\.name) == ["c-0"])
+    }
+
+    /// 仮の id が本人の id に替わるだけなら、つないだまま続ける。
+    @Test func promotionKeepsTheConnection() async throws {
+        let secrets = MemorySecretStore()
+        try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
+        await id.setUserInfo(false)
+        let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!,
+                                 auth: CreoAuth(config: .creoID, secrets: secrets, post: { [id] in try await id.post($0) }),
+                                 discoverWorlds: { [hub] _, token in await hub.discover(token) })
+        await store.bootstrap()
+        store.begin(store.hubWorlds[0], ScriptedSession())
+        await id.setUserInfo(true)
+        await store.reload()
+        #expect(store.activeAccountID == "a" && store.world != nil && store.hubWorlds.count == 1)
+    }
+
     /// 使っている枠が誰か分からない間に、別の枠をサインアウトすると、使っている枠も一緒に消える。
     @Test func losingTheActiveAccountClosesItsConnection() async throws {
         let secrets = MemorySecretStore()
@@ -300,7 +333,7 @@ private actor FakeHub {
     @Test func signingOutTheActiveAccountLooksForTheNextOnesWorlds() async throws {
         let store = try await signedIn()
         await store.bootstrap()
-        await store.signOut()
+        await store.signOutAccount("b")
         #expect(store.activeAccountID == "a" && store.hubWorlds.map(\.name) == ["a-0"])
     }
 

@@ -71,9 +71,10 @@ actor CreoAuth {
     // MARK: - アカウント
 
     var isSignedIn: Bool { active != nil }
-    var accounts: (saved: [CreoAccount], activeID: String?) {
+    /// `promoted` は、仮の id から `sub` への読み替え。
+    var accounts: (saved: [CreoAccount], activeID: String?, promoted: [String: String]) {
         try? load()
-        return (entries.map(\.account), active?.account.id)
+        return (entries.map(\.account), active?.account.id, promoted)
     }
 
     private var active: Entry? {

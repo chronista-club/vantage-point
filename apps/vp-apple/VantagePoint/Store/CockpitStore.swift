@@ -50,7 +50,7 @@ final class CockpitStore {
     @ObservationIgnored private var epoch = 0
     /// 最後に頼んだ Board の取得。遅れて戻った古い結果で上書きしない。
     @ObservationIgnored private var boardRequest = 0
-    /// 使う Creo ID が替わるたびに進める。前の人の結果を、後の人の画面に出さない。
+    /// 使う Creo ID が替わるたびに `syncAccounts` が進める。前の人の結果を、後の人の画面に出さない。
     private var account = 0
     /// 探している最中の `account`。
     private var discovering: Int?
@@ -131,23 +131,13 @@ final class CockpitStore {
         isSigningIn = true
         worldsError = nil
         signInTask = Task {
-            let before = activeAccountID
-            var failure: String?
-            do {
+            await changeAccount { [signInFlow] auth in
+                defer {
+                    isSigningIn = false
+                    signInTask = nil
+                }
                 try await signInFlow.run(config: .creoID, auth: auth, ephemeral: chooseAccount)
-                leaveAccount()
-            } catch is CancellationError {
-                // 本人が閉じただけなので、何も言わない。
-            } catch {
-                failure = error.localizedDescription
             }
-            await syncAccounts()
-            // 端末に保存できなかった時は、失敗と言いながらサインインは済んでいる。
-            if failure != nil, activeAccountID != before { leaveAccount() }
-            isSigningIn = false
-            signInTask = nil
-            await reload()
-            if let failure { worldsError = failure }
         }
     }
 
@@ -157,41 +147,41 @@ final class CockpitStore {
         await changeAccount { try await $0.switchAccount(id: id) }
     }
 
-    /// 使っていない Creo ID なら、今の接続と一覧はそのまま残す。
-    /// 使っている方が誰か分からないままだと、一緒に消えるので畳む。
     func signOutAccount(_ id: String) async {
-        let active = savedAccounts.first { $0.id == activeAccountID }
-        if id == active?.id || active?.sub == nil { return await changeAccount { try await $0.signOutAccount(id: id) } }
-        do { try await auth.signOutAccount(id: id) } catch { worldsError = error.localizedDescription }
-        await syncAccounts()
+        await changeAccount { try await $0.signOutAccount(id: id) }
     }
 
-    func signOut() async {
-        if let activeAccountID { await signOutAccount(activeAccountID) }
-    }
-
+    /// 誰に替わるかを先に決めつけず、済んだ後の状態を見て、替わっていたら探し直す。
     private func changeAccount(_ change: (CreoAuth) async throws -> Void) async {
-        leaveAccount()
-        let mine = account
+        let before = account
         var failure: String?
-        do { try await change(auth) } catch { failure = error.localizedDescription }
+        do { try await change(auth) } catch is CancellationError {
+            // 本人が認証画面を閉じただけなので、何も言わない。
+        } catch {
+            failure = error.localizedDescription
+        }
         await syncAccounts()
-        guard account == mine else { return }
-        await reload()
-        if let failure, account == mine { worldsError = failure }
+        if !isSignedIn { closeCreoConnection() }
+        if account != before { await reload() }
+        if let failure { worldsError = failure }
     }
 
-    /// 前の人の接続と一覧を畳む。端末に保存した World とペアリングは、人に付かないので残す。
-    private func leaveAccount() {
-        if world?.credential == .creoID, !isDemo { disconnect() }
-        account += 1
-        hubWorlds = []
-        worldsError = nil
-    }
-
+    /// 使う人が替わっていたら、前の人の接続と一覧を必ずここで畳む。
+    /// 失効して誰もいなくなった時の接続は、理由を見せたまま止まるので残す。
     private func syncAccounts() async {
         let now = await auth.accounts
+        let before = activeAccountID.map { now.promoted[$0] ?? $0 }
         (savedAccounts, activeAccountID) = (now.saved, now.activeID)
+        guard before != activeAccountID else { return }
+        account += 1
+        hubWorlds = []
+        if before != nil { worldsError = nil }
+        if isSignedIn { closeCreoConnection() }
+    }
+
+    /// ペアリングの接続は人に付かないので残す。
+    private func closeCreoConnection() {
+        if world?.credential == .creoID, !isDemo { disconnect() }
     }
 
     /// World を探し直し、誰か分からないままの Creo ID があれば確かめ直す。
@@ -216,10 +206,11 @@ final class CockpitStore {
         } catch {
             // 途中で替わった人の失敗は、今の人には関係ない。
             guard account == mine, !(error is CancellationError) else { return }
+            if error as? CreoAuth.Failure == .signInRequired {
+                await syncAccounts()
+                guard !isSignedIn else { return }
+            }
             worldsError = error.localizedDescription
-            guard error as? CreoAuth.Failure == .signInRequired else { return }
-            hubWorlds = []
-            await syncAccounts()
         }
     }
 
