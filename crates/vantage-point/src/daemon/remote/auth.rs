@@ -469,8 +469,17 @@ pub(super) mod tests {
     #[tokio::test]
     async fn owner_principal_expires_with_its_jwt() {
         let dir = tempfile::tempdir().unwrap();
-        let verifier = verifier(&TestIdp::new("k1"), dir.path());
+        let idp = TestIdp::new("k1");
+        let verifier = verifier(&idp, dir.path());
         let now = jsonwebtoken::get_current_timestamp();
+        let token = idp.sign("k1", &with(claims(OWNER), "exp", json!(now + 600)));
+        assert_eq!(
+            verifier.verify(token.as_bytes()).await,
+            Some(RemotePrincipal::Owner {
+                sub: OWNER.to_string(),
+                exp: now + 600
+            })
+        );
         for (exp, expected) in [(now + 600, true), (now - 30, true), (now - 120, false)] {
             let sub = OWNER.to_string();
             let principal = RemotePrincipal::Owner { sub, exp };

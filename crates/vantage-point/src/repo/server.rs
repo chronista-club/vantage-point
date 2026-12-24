@@ -1185,10 +1185,14 @@ mod tests {
     }
 
     async fn daemon_router() -> Router {
+        loopback_router(crate::daemon::server::build_test_daemon_state().await)
+    }
+
+    fn loopback_router(state: Arc<DaemonState>) -> Router {
         // peer を指定しない test は loopback からの接続として扱う（明示した ConnectInfo が優先される）。
-        build_daemon_router(crate::daemon::server::build_test_daemon_state().await).layer(
-            axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))),
-        )
+        build_daemon_router(state).layer(axum::extract::connect_info::MockConnectInfo(
+            SocketAddr::from(([127, 0, 0, 1], 50000)),
+        ))
     }
 
     async fn route_status(uri: &str, method: &str) -> axum::http::StatusCode {
@@ -1394,7 +1398,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_router_keeps_update_check_only() {
-        let without_update = build_daemon_router(std::sync::Arc::new(
+        let without_update = loopback_router(std::sync::Arc::new(
             crate::daemon::server::DaemonState::new(),
         ));
         let (status, body) = route_json(
