@@ -27,8 +27,6 @@ use crate::ui::VpShell;
 const BRAIN_DIR: [&str; 3] = [".gemini", "antigravity-cli", "brain"];
 /// `metadata.json` を読む上限（要約だけの小さな file）。
 const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
-/// 補完した `metadata.json` を覚えておく件数（超えたら捨てて取り直す）。
-const MAX_SIDECARS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtifactKind {
@@ -184,13 +182,12 @@ pub fn artifact_writes(items: &[ChatItem]) -> Vec<ArtifactWrite> {
     found
 }
 
-/// Board の item の title。別の会話の同名ファイル（`plan.md`）と混ざらないよう会話 id の頭を添える。
+/// Board の item の title。別の会話の同名ファイル（`plan.md`）と混ざらないよう会話 id を添える。
 /// 再投影の時に同じ item を見つける鍵でもある（Board の markdown / html の item は元の path を持てない）。
 #[must_use]
 pub fn board_title(path: &Path) -> Option<String> {
     let (conversation, name) = split_brain_path(path)?;
-    let short: String = conversation.chars().take(8).collect();
-    Some(format!("{name} · {short}"))
+    Some(format!("{name} · {conversation}"))
 }
 
 /// daemon へ送る 1 手。
@@ -241,11 +238,40 @@ pub fn plan_projection(
     }
 }
 
+/// 投影した item の id。更新ならその item、新しく出したなら `show` の応答の `id`。
+fn projected_item(updated: Option<String>, response: &Value) -> Option<String> {
+    updated.or_else(|| text_field(response.get("id")))
+}
+
+/// Board の cursor をその item へ動かす `board_set_cursor` の body。
+fn cursor_body(item_id: &str, lane: Option<&str>) -> Value {
+    json!({"scope": "lane", "lane": lane, "item_id": item_id})
+}
+
+/// 会話の置き場の下にあると確かめた実体の path（I/O）。symlink で外へ抜ける path は断る。
+fn resolve_in_brain(path: &Path) -> Result<PathBuf, String> {
+    let canonical = dunce::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if split_brain_path(&canonical).is_none() {
+        return Err(format!(
+            "agy の Artifact ではありません: {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// `<file>.metadata.json` を読む（I/O）。
+fn read_sidecar(path: &Path) -> Option<ArtifactMeta> {
+    let file = resolve_in_brain(&sidecar_path(path)).ok()?;
+    let bytes = read_capped(&file, MAX_SIDECAR_BYTES).ok()?;
+    ArtifactMeta::from_sidecar(std::str::from_utf8(&bytes).ok()?)
+}
+
 /// 入力欄の書きかけを残したまま、後ろに文を足す。既に同じ文で終わっていれば足さない（押し直し）。
 #[must_use]
 pub fn compose_with_draft(draft: &str, text: &str) -> String {
-    let draft = draft.trim();
-    if draft.is_empty() || draft == text.trim() {
+    let draft = draft.trim_end();
+    if draft.trim().is_empty() || draft.trim() == text.trim() {
         text.to_string()
     } else if draft.ends_with(text.trim()) {
         draft.to_string()
@@ -274,13 +300,12 @@ pub(crate) struct ArtifactUiState {
     projecting: HashSet<PathBuf>,
 }
 
-/// Board に載せる本文を読む（I/O）。symlink で会話の置き場の外へ抜ける path は断る。
+/// Board に載せる本文を読む（I/O）。
 fn read_artifact(path: &Path, kind: ArtifactKind) -> Result<String, String> {
-    let show = |e: std::io::Error| format!("{}: {e}", path.display());
-    let canonical = dunce::canonicalize(path).map_err(show)?;
-    if split_brain_path(&canonical).is_none() || ArtifactKind::of(&canonical) != Some(kind) {
+    let canonical = resolve_in_brain(path)?;
+    if ArtifactKind::of(&canonical) != Some(kind) {
         return Err(format!(
-            "agy の Artifact ではありません: {}",
+            "Artifact の種類が変わっています: {}",
             canonical.display()
         ));
     }
@@ -466,15 +491,12 @@ impl VpShell {
         if let Some(known) = sidecars.get(&key) {
             return known.clone();
         }
-        if sidecars.len() >= MAX_SIDECARS {
-            sidecars.clear();
-        }
         sidecars.insert(key.clone(), None);
-        let file = sidecar_path(&artifact.path);
-        let job = self.runtime.rt_handle.spawn_blocking(move || {
-            let bytes = read_capped(&file, MAX_SIDECAR_BYTES).ok()?;
-            ArtifactMeta::from_sidecar(std::str::from_utf8(&bytes).ok()?)
-        });
+        let path = artifact.path.clone();
+        let job = self
+            .runtime
+            .rt_handle
+            .spawn_blocking(move || read_sidecar(&path));
         cx.spawn(async move |this, cx| {
             let Ok(Some(meta)) = job.await else {
                 return;
@@ -525,8 +547,14 @@ impl VpShell {
             let query = json!({"scope": "lane", "lane": lane_arg});
             let board = daemon_repo_request(&conn, &repo, "read_board", query).await?;
             let step = plan_projection(&board, kind, &title, content, lane_arg.as_deref());
-            daemon_repo_request(&conn, &repo, step.method, step.body).await?;
-            Ok::<_, String>(step.item_id)
+            let done = daemon_repo_request(&conn, &repo, step.method, step.body).await?;
+            // 古い item を見ている間、Board は新着に流されない。押した Artifact へ cursor も動かす
+            let item_id = projected_item(step.item_id, &done);
+            if let Some(id) = &item_id {
+                let body = cursor_body(id, lane_arg.as_deref());
+                daemon_repo_request(&conn, &repo, "board_set_cursor", body).await?;
+            }
+            Ok::<_, String>(item_id)
         });
         let lane = lane.to_string();
         cx.spawn(async move |this, cx| {
@@ -536,7 +564,7 @@ impl VpShell {
                 match result {
                     Ok(item_id) => {
                         shell.board_ui.notice = None;
-                        // 新しい item には Board の cursor が移る。更新では移らないので自分で選ぶ
+                        // cursor の更新が画面に届くまでの間も、押した Artifact を見せる
                         let selected = &mut shell.board_ui.selected_item_by_lane;
                         match item_id {
                             Some(id) => selected.insert(lane.clone(), id),
@@ -745,10 +773,10 @@ mod tests {
     #[test]
     fn projection_updates_the_same_artifact_and_never_another() {
         let title = board_title(Path::new(&brain("plan.md"))).unwrap();
-        assert_eq!(title, "plan.md · 44022eb5");
+        assert_eq!(title, format!("plan.md · {CONV}"));
         let board = json!({"items": [
             {"id": "a", "title": "plan.md", "contentType": "markdown", "content": ""},
-            {"id": "b", "title": "plan.md · 99999999", "contentType": "markdown", "content": ""},
+            {"id": "b", "title": "plan.md · 44022eb5", "contentType": "markdown", "content": ""},
             {"id": "h", "title": title, "contentType": "html", "content": ""},
             {"id": "c", "title": title, "contentType": "markdown", "content": ""},
         ]});
@@ -780,10 +808,32 @@ mod tests {
         );
     }
 
+    /// Board は古い item を見ている間、新着に流されない。押した Artifact を必ず見せるため、
+    /// 新規でも更新でも cursor を動かす先の id を決める。
+    #[test]
+    fn projected_item_is_always_the_cursor_target() {
+        let shown = json!({"status": "ok", "id": "new"});
+        assert_eq!(projected_item(None, &shown).as_deref(), Some("new"));
+        let updated = json!({"status": "ok"});
+        assert_eq!(
+            projected_item(Some("c".into()), &updated).as_deref(),
+            Some("c")
+        );
+        assert_eq!(projected_item(None, &updated), None);
+        assert_eq!(
+            cursor_body("new", Some("feat")),
+            json!({"scope": "lane", "lane": "feat", "item_id": "new"})
+        );
+    }
+
     #[test]
     fn draft_is_kept_when_text_is_added() {
         assert_eq!(compose_with_draft("  \n", "承認"), "承認");
-        assert_eq!(compose_with_draft("書きかけ\n", "承認"), "書きかけ\n\n承認");
+        assert_eq!(
+            compose_with_draft("  書きかけ\n", "承認"),
+            "  書きかけ\n\n承認",
+            "行頭の字下げは残す"
+        );
         // 押し直しても重ねない
         assert_eq!(compose_with_draft("承認", "承認"), "承認");
         assert_eq!(
@@ -813,6 +863,17 @@ mod tests {
             read_artifact(&link, ArtifactKind::Markdown).is_err(),
             "置き場の外へ抜ける symlink は読まない"
         );
-        assert_eq!(sidecar_path(&plan), dir.join("plan.md.metadata.json"));
+
+        let sidecar = dir.join("plan.md.metadata.json");
+        std::fs::write(&sidecar, r#"{"summary": "内", "userFacing": true}"#).unwrap();
+        assert_eq!(
+            read_sidecar(&plan).and_then(|m| m.summary).as_deref(),
+            Some("内")
+        );
+        let outside = home.path().join("outside.json");
+        std::fs::write(&outside, r#"{"summary": "外", "userFacing": true}"#).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+        std::os::unix::fs::symlink(&outside, &sidecar).unwrap();
+        assert_eq!(read_sidecar(&plan), None, "付帯情報も同じ");
     }
 }

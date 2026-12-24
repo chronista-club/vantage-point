@@ -9,6 +9,7 @@
 > **2026-12-24 更新**: 題の採用・使用量の途中経過・tier を足した（§11、agy 1.6.4 の実測）
 > **2026-12-24 更新**: 会話の分岐・身元の追記・追加の作業 root・会話ごとの MCP を足した（§12、agy 1.6.4 の実測）
 > **2026-12-24 更新**: PDF・音声・動画の添付を足した（§13、agy 1.6.4 の実測）
+> **2026-12-24 更新**: Artifact のカードと Board・常駐ステップの整理・再開する subagent を足した（§14、agy 1.6.4 の実測）
 > **関連 memory**: `mem_1Ch7Ka5RWFt8kdRtvyqprD`（指示書）/ `mem_1Ch7JP6WKoFk7BprEUzqrM`（事前調査）
 
 ## 0. 一言で
@@ -777,14 +778,17 @@ moody-blues は 5 巡とも PASS、codex（Sticky Fingers）は 5 巡とも FAIL
   何度書いても、カードは最後の書き込みの所に 1 枚。集めるのは引数だけを見る計算で、file を読まない
 - `metadata.json` は UI スレッドの外で書き込みごとに 1 回読み、更新時刻と、引数に付帯情報が無い時の補完に使う
 - **「Board で開く」** は、その Chat の lane の Board へ `markdown` / `html` で出す。Board の markdown / html の item は
-  元の path を持てないので、title を `<相対 path> · <会話 id の頭 8 文字>` にして鍵を兼ねる。押すたびに `read_board` で
+  元の path を持てないので、title を `<相対 path> · <会話 id>` にして鍵を兼ねる。押すたびに `read_board` で
   同じ title・種別の item を探し、あれば `board_update`、無ければ `show`。鍵が Board の中にあるので、app を
   再起動しても増えない。会話 id を添えるのは、別の会話の同名 file（`plan.md`）を上書きしないため
+- 出した後は `board_set_cursor` で cursor もその item へ動かす。Board は古い item を見ている間、新着に流されないので
+  （`board_cursor_follow_and_freshness`）、`show` だけでは押した Artifact が表示されない
 - **返事の導線**（`requestFeedback`）: カードに「確認待ち」を付け、「Board で開く」を主ボタンにする。自動では開かない
   （Board で見ているものを奪わない）。「承認して進める」は承認の文を送る。入力欄に書きかけや添付があれば混ぜて送らず、
   文を足すだけにする。「フィードバックを書く」は対象の path を入れてフォーカスする。その後にユーザーが何か発言したら
   返事は済んだとみなし、導線を消す。書き直されたら、また出す
-- 読むのは `brain/<会話 id>/` の下だけ。`..` と、symlink で外へ抜ける path は断る。上限は 4 MiB
+- 読むのは `.gemini/antigravity-cli/brain/<会話 id>/` の下だけ。`..` と、symlink で外へ抜ける path は、本文も
+  `metadata.json` も断る。上限は本文 4 MiB、`metadata.json` 64 KiB
 
 ### 常駐ステップ（`crates/vp-app/src/chat/plan_checklist.rs`）
 
