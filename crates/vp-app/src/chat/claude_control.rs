@@ -79,6 +79,7 @@ impl VpShell {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string())),
             };
+            let result = result.map_err(|e| crate::ui::board_pane::dispatch_reason(&e).to_string());
             let _ = this.update(cx, |shell, cx| {
                 done(shell, result, cx);
                 cx.notify();
@@ -112,7 +113,7 @@ impl VpShell {
             return;
         }
         let state = self.chat_ui.at_mentions.entry(key.clone()).or_default();
-        let Some(query) = state.sync(token) else {
+        let Some(query) = state.sync(input.read(cx).text(), token) else {
             return;
         };
         let start = state.token_start().unwrap_or_default();
@@ -149,12 +150,13 @@ impl VpShell {
     }
 
     pub(crate) fn at_mention_dismiss(&mut self, lane: &str, session: u32) -> bool {
-        self.open_at_mention(lane, session)
-            .map(AtMentionState::dismiss)
-            .is_some()
+        self.chat_ui
+            .at_mentions
+            .get_mut(&(lane.to_string(), session))
+            .is_some_and(AtMentionState::dismiss)
     }
 
-    /// 候補を確定して `@` の語を置き換える（`index` 省略時は選択行）。確定したら `true`。
+    /// 候補を確定して `@` の語を置き換える（`index` 省略時は選択行）。キーを消費したら `true`。
     pub(crate) fn at_mention_accept(
         &mut self,
         lane: &str,
@@ -166,6 +168,10 @@ impl VpShell {
         let Some(state) = self.open_at_mention(lane, session) else {
             return false;
         };
+        // 打鍵に候補が追いつくまでは、古い行を確定させず、書きかけの送信もさせない。
+        if !state.is_current() {
+            return true;
+        }
         let start = state.token_start();
         let Some(path) = state
             .visible()
@@ -183,13 +189,17 @@ impl VpShell {
         else {
             return false;
         };
-        input.update(cx, |ta, cx| {
+        let closes = input.update(cx, |ta, cx| {
             let text = ta.text();
-            let next = completion_text(text, &token, &path);
+            let (next, closes) = completion_text(text, &token, &path);
             let range =
                 byte_to_utf16(text, token.range.start)..byte_to_utf16(text, token.range.end);
             ta.replace_text_in_range(Some(range), &next, window, cx);
+            closes
         });
+        if closes {
+            self.at_mention_dismiss(lane, session);
+        }
         let focus_handle = input.focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -247,13 +257,15 @@ impl VpShell {
             json!({}),
             QUERY_TIMEOUT,
             cx,
-            move |shell, result, _cx| {
+            move |shell, result, cx| {
                 let servers = result.and_then(|v| {
                     serde_json::from_value::<Vec<McpServer>>(v["servers"].clone())
                         .map_err(|e| e.to_string())
                 });
-                if let Some(state) = shell.chat_ui.mcp_panes.get_mut(&key) {
-                    state.finish_load(servers);
+                if let Some(state) = shell.chat_ui.mcp_panes.get_mut(&key)
+                    && state.finish_load(servers)
+                {
+                    shell.fetch_mcp_status(key, cx);
                 }
             },
         );

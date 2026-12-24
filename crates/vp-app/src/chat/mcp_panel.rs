@@ -84,18 +84,22 @@ pub struct McpPaneState {
     /// `None` はまだ取得していない。
     servers: Option<Vec<McpServer>>,
     loading: bool,
+    /// 取得中に操作が終わった。届く一覧は操作前の状態かもしれないので、もう 1 回取る。
+    reload: bool,
     /// 操作中の server。終わるまで次の操作を受けない。
     busy: Option<String>,
     error: Option<String>,
 }
 
 impl McpPaneState {
-    /// 一覧の取得を始めてよければ `true`。
+    /// 一覧の取得を始めてよければ `true`。取得中なら、終わった後にもう 1 回取らせる。
     pub fn begin_load(&mut self) -> bool {
+        self.reload = self.loading;
         !std::mem::replace(&mut self.loading, true)
     }
 
-    pub fn finish_load(&mut self, result: Result<Vec<McpServer>, String>) {
+    /// もう 1 回取るべきなら `true`。
+    pub fn finish_load(&mut self, result: Result<Vec<McpServer>, String>) -> bool {
         self.loading = false;
         match result {
             Ok(mut servers) => {
@@ -108,6 +112,7 @@ impl McpPaneState {
                 self.error = Some(e);
             }
         }
+        std::mem::take(&mut self.reload)
     }
 
     /// 操作を始めてよければ `true`。
@@ -281,13 +286,16 @@ mod tests {
         assert_eq!(st.summary(), "—");
         assert!(st.begin_load());
         assert!(!st.begin_load(), "二重に取りに行かない");
-        st.finish_load(Ok(vec![
+        assert!(st.finish_load(Ok(Vec::new())), "終わったら取り直す");
+        assert!(st.begin_load());
+        let again = st.finish_load(Ok(vec![
             server("off", "disabled"),
             server("ok", "connected"),
             server("login", "needs-auth"),
             server("b", "failed"),
             server("a", "failed"),
         ]));
+        assert!(!again);
         let names: Vec<&str> = st
             .servers
             .as_ref()
