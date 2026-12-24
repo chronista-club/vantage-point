@@ -22,7 +22,6 @@ struct ChatSession: Sendable, Equatable, Identifiable {
     var chatCapable: Bool
     var title: String?
     var phase: String?
-    var now: String?
     var id: Int { key }
     var isChat: Bool { isGUI && chatCapable }
 
@@ -34,7 +33,6 @@ struct ChatSession: Sendable, Equatable, Identifiable {
         chatCapable = json["chat_capable"]?.bool ?? false
         title = json["title"]?.string
         phase = json["progress"]?["phase"]?.string
-        now = json["progress"]?["now"]?.string
     }
 }
 
@@ -45,8 +43,6 @@ struct LaneInfo: Sendable, Equatable, Identifiable {
     var repo: String
     var repoPath: String
     var agent: String
-    var branch: String?
-    var state: String
     var flowState: String?
     var sessions: [ChatSession]
     var focused: Int?
@@ -62,8 +58,6 @@ struct LaneInfo: Sendable, Equatable, Identifiable {
         self.repo = repo
         self.repoPath = repoPath
         agent = json["agent"]?.string ?? ""
-        branch = json["branch"]?.string
-        state = json["state"]?.string ?? ""
         flowState = json["flow_state"]?.string
         sessions = (json["sessions"]?["sessions"]?.array ?? []).compactMap(ChatSession.init(json:))
         focused = json["sessions"]?["focused"]?.int
@@ -123,7 +117,6 @@ struct BoardItem: Sendable, Equatable, Identifiable {
     var kind: Kind
     var content: String
     var title: String?
-    var createdAt: String
 
     var displayTitle: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? "無題" }
 
@@ -140,8 +133,7 @@ struct BoardItem: Sendable, Equatable, Identifiable {
             case "browser", "url": .browser
             default: .other
             }
-            return BoardItem(id: id, kind: kind, content: content, title: item["title"]?.string,
-                             createdAt: item["createdAt"]?.string ?? "")
+            return BoardItem(id: id, kind: kind, content: content, title: item["title"]?.string)
         }
     }
 }

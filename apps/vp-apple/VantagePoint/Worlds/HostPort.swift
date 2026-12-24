@@ -14,7 +14,7 @@ struct HostPort: Sendable, Hashable, Codable, CustomStringConvertible {
     }
 
     /// `host` / `host:port` / `[v6]:port` / 括弧なしの v6。
-    init?(_ text: String) {
+    init?(_ text: String, defaultPort: UInt16 = HostPort.defaultPort) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var host = text
         var portText: Substring?
@@ -33,7 +33,7 @@ struct HostPort: Sendable, Hashable, Codable, CustomStringConvertible {
                 (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c) || c == 45 || c == 46 || c == 95
             }) else { return nil }
         }
-        var port = Self.defaultPort
+        var port = defaultPort
         if let portText {
             guard let value = UInt16(portText), value > 0 else { return nil }
             port = value

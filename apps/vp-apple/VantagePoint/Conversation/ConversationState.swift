@@ -9,7 +9,6 @@ struct ConversationState: Sendable, Equatable {
     private(set) var isStreaming = false
     private(set) var isReplaying = false
     private(set) var nowLine: String?
-    private(set) var model: String?
     private(set) var submission: Submission?
     private(set) var contextTokens: Int?
     private(set) var contextWindow: Int?
@@ -83,8 +82,6 @@ struct ConversationState: Sendable, Equatable {
             plan = (event["entries"]?.array ?? []).compactMap { entry in
                 entry["content"]?.string.map { PlanEntry(content: $0, status: entry["status"]?.string ?? "pending") }
             }
-        case "session_init":
-            model = event["model"]?.string ?? model
         case "now_line":
             nowLine = event["text"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         case "turn_completed":
@@ -108,13 +105,13 @@ struct ConversationState: Sendable, Equatable {
         case "question":
             guard let id = event["request_id"]?.string else { return }
             isStreaming = false
-            append(.prompt(PromptCard(requestID: id, questions: Question.list(event["questions"]))))
+            receive(PromptCard(requestID: id, questions: Question.list(event["questions"])))
         case "permission_request":
             guard let id = event["request_id"]?.string else { return }
             isStreaming = false
-            append(.prompt(PromptCard(requestID: id, permission: PermissionPrompt(
+            receive(PromptCard(requestID: id, permission: PermissionPrompt(
                 toolName: event["tool_name"]?.string ?? "tool", displayName: event["display_name"]?.string,
-                description: event["description"]?.string, input: event["input"] ?? .null))))
+                description: event["description"]?.string, input: event["input"] ?? .null)))
         case "permission_cancelled":
             if let id = event["request_id"]?.string { expirePrompts(id) }
         case "codex_interactions", "codex_requests":
@@ -133,6 +130,11 @@ struct ConversationState: Sendable, Equatable {
         default:
             break
         }
+    }
+
+    /// 回答できるカード。
+    var openPrompts: [PromptCard] {
+        items.compactMap { if case .prompt(let card) = $0.kind, card.phase == .open { card } else { nil } }
     }
 
     // MARK: - 送信
@@ -219,6 +221,17 @@ struct ConversationState: Sendable, Equatable {
     }
 
     // MARK: - 内部
+
+    /// 同じ要求が届き直しても、カードは 1 枚のまま。回答の途中なら触らない。
+    private mutating func receive(_ card: PromptCard) {
+        carried.removeAll { $0.requestID == card.requestID && $0.phase == .open }
+        for i in items.indices {
+            guard case .prompt(let old) = items[i].kind, old.requestID == card.requestID else { continue }
+            if old.phase == .open || old.phase == .expired { items[i].kind = .prompt(card) }
+            return
+        }
+        append(.prompt(card))
+    }
 
     private mutating func beginHistory() {
         for item in items {

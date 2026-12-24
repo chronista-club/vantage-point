@@ -33,7 +33,14 @@ private actor ScriptedSession: WorldSession {
     func interrupt(_ target: ConversationTarget) {}
     func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int { try await wait(); return 9 }
     func startRepo(name: String) {}
-    func board(repoPath: String, laneName: String) -> [BoardItem] { [] }
+    private var boards: [CheckedContinuation<[BoardItem], Never>] = []
+    private var holdsBoards = false
+    func holdBoards() { holdsBoards = true }
+    var heldBoards: Int { boards.count }
+    func releaseBoard(_ title: String) { boards.removeFirst().resume(returning: [BoardItem(id: title, kind: .text, content: "", title: title)]) }
+    func board(repoPath: String, laneName: String) async -> [BoardItem] {
+        holdsBoards ? await withCheckedContinuation { boards.append($0) } : []
+    }
 }
 
 @MainActor
@@ -86,6 +93,32 @@ private actor ScriptedSession: WorldSession {
         #expect(other.draft == "離れる")
     }
 
+    @Test func lateBoardFromTheOldConnectionIsDropped() async throws {
+        let (store, first) = try await opened()
+        await first.holdBoards()
+        let late = Task { await store.refreshBoard() }
+        try await until { await first.heldBoards == 1 }
+        let second = ScriptedSession()
+        await second.holdBoards()
+        store.begin(world, second)
+        let fresh = Task { await store.refreshBoard() }
+        try await until { await second.heldBoards >= 1 }
+        while await second.heldBoards > 0 { await second.releaseBoard("新") }
+        await fresh.value
+        await first.releaseBoard("古")
+        await late.value
+        #expect(store.boardItems.map(\.title) != ["古"])
+    }
+
+    @Test func requestAskedBeforeOpeningIsPointedOut() async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        session.sink.yield(.conversation(target, ["kind": "replay_end", "in_flight": false]))
+        try await until { store.isWaitingWithoutCard }
+        session.sink.yield(.conversation(target, json(#"{"kind":"question","request_id":"q","questions":[]}"#)))
+        try await until { !store.isWaitingWithoutCard }
+    }
+
     @Test func draftsDoNotLeakIntoAnotherWorld() async throws {
         let (store, _) = try await opened()
         store.draft = "w の言葉"
@@ -122,9 +155,9 @@ private actor ScriptedSession: WorldSession {
         send(#"{"kind":"question","request_id":"q","questions":[]}"#)
         send(#"{"kind":"replay_start"}"#)
         send(#"{"kind":"replay_end","in_flight":false}"#)
-        try await until { store.openPrompts.count == 1 }
+        try await until { store.conversation?.openPrompts.count == 1 }
         session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "working"), ScriptedSession.lane("b")]))
-        try await until { store.openPrompts.isEmpty }
+        try await until { store.conversation?.openPrompts.isEmpty == true }
     }
 }
 

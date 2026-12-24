@@ -32,7 +32,6 @@ enum DemoScript {
             }
             return LaneInfo(json: [
                 "address": ["key": .string(key), "name": .string(name), "repo": .string(repo)], "agent": .string(agent),
-                "state": "running", "branch": .string(name == "lead" ? "nightly" : "wip/\(name)"),
                 "sessions": ["focused": 1, "root": 1, "sessions": .array([.object(first)] + extra)],
             ], repoPath: repoPath)!
         }
@@ -129,7 +128,7 @@ enum DemoScript {
     }
 
     static let board: [BoardItem] = [
-        BoardItem(id: "demo-html", kind: .html, content: blueprint, title: "操作画面の設計図", createdAt: "2026-12-24T09:00:00Z"),
+        BoardItem(id: "demo-html", kind: .html, content: blueprint, title: "操作画面の設計図"),
         BoardItem(id: "demo-md", kind: .markdown, content: """
         # 今日の決定
         片手で **30 秒以内** に 1 つ進められることを基準にする。
@@ -144,8 +143,8 @@ enum DemoScript {
         | 机 | Mac |
 
         > 迷ったら、小さく作って触ってみる。
-        """, title: "決定メモ", createdAt: "2026-12-24T08:30:00Z"),
-        BoardItem(id: "demo-image", kind: .image, content: sampleImage, title: "色の見本", createdAt: "2026-12-24T08:00:00Z"),
+        """, title: "決定メモ"),
+        BoardItem(id: "demo-image", kind: .image, content: sampleImage, title: "色の見本"),
     ]
 
     private static func user(_ text: String) -> JSONValue { ["kind": "user_message", "text": .string(text)] }

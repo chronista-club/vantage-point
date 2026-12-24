@@ -22,7 +22,6 @@ enum JSONValue: Sendable, Equatable {
     var string: String? { if case .string(let v) = self { v } else { nil } }
     var bool: Bool? { if case .bool(let v) = self { v } else { nil } }
     var array: [JSONValue]? { if case .array(let v) = self { v } else { nil } }
-    var object: [String: JSONValue]? { if case .object(let v) = self { v } else { nil } }
     var int: Int? {
         switch self {
         case .int(let v): Int(exactly: v)

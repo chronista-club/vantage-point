@@ -23,7 +23,7 @@ enum WorldDiscovery {
         var newest: [String: Candidate] = [:]
         for node in reply["nodes"]?.array ?? [] {
             guard node["audience"] != nil, let handle = node["handle"]?.string, !handle.isEmpty else { continue }
-            let endpoints = (node["endpoints"]?.array ?? []).compactMap(\.string).compactMap(HostPort.init)
+            let endpoints = (node["endpoints"]?.array ?? []).compactMap(\.string).compactMap { HostPort($0) }
             guard !endpoints.isEmpty else { continue }
             let nodeID = node["node_id"]?.string.flatMap { $0.isEmpty ? nil : $0 }
             let candidate = Candidate(
@@ -56,7 +56,7 @@ struct PairLink: Sendable, Equatable, Identifiable {
             guard values[item.name] == nil else { throw .duplicated(item.name) }
             values[item.name] = item.value ?? ""
         }
-        guard let endpoint = values["host"].flatMap(HostPort.init) else { throw .invalid("host") }
+        guard let endpoint = values["host"].flatMap({ HostPort($0) }) else { throw .invalid("host") }
         guard let fingerprint = values["cert_sha256"].flatMap(CertFingerprint.init) else { throw .invalid("cert_sha256") }
         guard let token = values["token"], token.hasPrefix("pair:"), token.count > 5 else { throw .invalid("token") }
         self.endpoint = endpoint

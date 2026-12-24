@@ -47,6 +47,10 @@ final class CockpitStore {
     @ObservationIgnored private var signInTask: Task<Void, Never>?
     /// 接続を替えるたびに進める。前の World から遅れて戻った結果を捨てる。
     @ObservationIgnored private var epoch = 0
+    /// 最後に頼んだ Board の取得。遅れて戻った古い結果で上書きしない。
+    @ObservationIgnored private var boardRequest = 0
+    /// サインインとサインアウトのたびに進める。
+    @ObservationIgnored private var account = 0
     /// lane ごとに最後に開いた session。
     @ObservationIgnored private var lastSession: [String: Int] = [:]
     /// 作ったばかりで、まだ lane の一覧に出ていない session。
@@ -74,8 +78,11 @@ final class CockpitStore {
     var focusLanes: [LaneInfo?] { slots.keys.map { key in key.flatMap { k in lanes.first { $0.key == k } } } }
     var hubAddress: String { defaults.string(forKey: Self.hubAddressKey) ?? HubDirectory.defaultAddress.description }
 
-    var openPrompts: [PromptCard] {
-        (conversation?.items ?? []).compactMap { if case .prompt(let card) = $0.kind, card.phase == .open { card } else { nil } }
+    /// lane は返事を待っているのに、手元にカードが無い。daemon は、開く前に出た要求を送り直さない。
+    var isWaitingWithoutCard: Bool {
+        guard let conversation, !conversation.isReplaying, conversation.openPrompts.isEmpty, conversation.codexInteractions.isEmpty,
+              let session = selectedLane?.sessions.first(where: { $0.key == target?.session }) else { return false }
+        return session.phase == "requesting" && !conversation.items.contains { if case .prompt(let card) = $0.kind { card.phase == .sending } else { false } }
     }
 
     var draft: String {
@@ -115,6 +122,7 @@ final class CockpitStore {
             do {
                 try await signInFlow.run(config: .creoID, auth: auth)
                 isSignedIn = true
+                account += 1
             } catch is CancellationError {
                 // 本人が閉じただけなので、何も言わない。
             } catch {
@@ -130,16 +138,18 @@ final class CockpitStore {
         if world?.credential == .creoID, !isDemo { disconnect() }
         do { try await auth.signOut() } catch { worldsError = error.localizedDescription }
         isSignedIn = false
+        account += 1
         hubWorlds = []
     }
 
     func discover() async {
-        guard !isDiscovering, let hub = HostPort(hubAddress) else { return }
+        guard !isDiscovering, let hub = HostPort(hubAddress, defaultPort: HubDirectory.defaultAddress.port) else { return }
+        let mine = account
         isDiscovering = true
         defer { isDiscovering = false }
         do {
             let found = try await HubDirectory.discover(hub: hub, accessToken: auth.accessToken())
-            guard await auth.isSignedIn else { return }
+            guard account == mine else { return }
             hubWorlds = found
             worldsError = nil
         } catch is CancellationError {
@@ -159,7 +169,7 @@ final class CockpitStore {
         if text.isEmpty {
             defaults.removeObject(forKey: Self.hubAddressKey)
         } else {
-            guard let address = HostPort(text) else { return false }
+            guard let address = HostPort(text, defaultPort: HubDirectory.defaultAddress.port) else { return false }
             defaults.set(address.description, forKey: Self.hubAddressKey)
         }
         return true
@@ -257,6 +267,7 @@ final class CockpitStore {
         pump?.cancel()
         pump = nil
         freshRepos = []
+        boardRequest += 1
         if let old = session { Task { await old.stop() } }
         session = nil
     }
@@ -458,8 +469,9 @@ final class CockpitStore {
 
     func refreshBoard() async {
         guard let session, let lane = selectedLane else { return }
-        let mine = epoch
-        guard let items = try? await session.board(repoPath: lane.repoPath, laneName: lane.name), epoch == mine else { return }
+        boardRequest += 1
+        let mine = boardRequest
+        guard let items = try? await session.board(repoPath: lane.repoPath, laneName: lane.name), boardRequest == mine else { return }
         boards[lane.key] = items
     }
 

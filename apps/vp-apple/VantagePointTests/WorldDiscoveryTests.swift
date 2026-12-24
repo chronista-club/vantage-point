@@ -29,6 +29,10 @@ import Testing
     @Test(arguments: ["", ":1", "a:0", "a:70000", "[::1", "a b:1", "http://x:1", "a/b", "user@h:1", "[::1]x"])
     func rejectsBadHostPort(text: String) { #expect(HostPort(text) == nil) }
 
+    @Test func hubDefaultsToItsOwnPort() {
+        #expect(HostPort("hub.example", defaultPort: 443)?.port == 443 && HostPort("hub.example:8443", defaultPort: 443)?.port == 8443)
+    }
+
     @Test func loopback() {
         #expect(HostPort("127.0.0.1:1")?.isLoopback == true && HostPort("[::1]:1")?.isLoopback == true)
         #expect(HostPort("127.evil.example:1")?.isLoopback == false && HostPort("192.168.0.1:1")?.isLoopback == false)

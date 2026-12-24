@@ -15,6 +15,10 @@ struct ChatTimeline: View {
                     if !conversation.plan.isEmpty { PlanCard(entries: conversation.plan) }
                     ForEach(conversation.items) { item in ChatItemView(item: item) }
                     ForEach(conversation.codexInteractions) { CodexCard(request: $0).id($0.id) }
+                    if store.isWaitingWithoutCard {
+                        Label("この lane は返事を待っています。ここを開く前に出た質問は届かないため、Mac で回答してください。", systemImage: "hand.raised")
+                            .creoText(.bodyHelper).foregroundStyle(theme.semanticWarningText)
+                    }
                     if conversation.isStreaming {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)

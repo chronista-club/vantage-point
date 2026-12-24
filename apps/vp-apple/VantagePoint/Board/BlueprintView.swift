@@ -63,7 +63,10 @@ enum BlueprintSandbox {
         // script を動かすと、CSP でも content rule でも止まらない WebRTC や、人が押したように見せる `a.click()` で外へ出られる。
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         config.userContentController.add(rules)
-        return WKWebView(frame: .zero, configuration: config)
+        let view = WKWebView(frame: .zero, configuration: config)
+        // リンクの長押しで外のページを先読みさせない。
+        view.allowsLinkPreview = false
+        return view
     }
 }
 
