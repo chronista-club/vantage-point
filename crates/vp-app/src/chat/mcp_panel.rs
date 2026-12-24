@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::ui::VpShell;
 
 const LIST_MAX_H_PX: f32 = 260.0;
+const MAX_ERROR_CHARS: usize = 300;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct McpServer {
@@ -20,8 +21,6 @@ pub struct McpServer {
     pub status: String,
     #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
-    pub scope: Option<String>,
     #[serde(default)]
     pub tools: usize,
 }
@@ -131,7 +130,10 @@ impl McpPaneState {
     pub fn finish_action(&mut self, result: Result<(), String>) {
         let server = self.busy.take().unwrap_or_default();
         if let Err(e) = result {
-            self.action_error = Some(format!("{server}: {e}"));
+            self.action_error = Some(format!(
+                "{server}: {}",
+                e.chars().take(MAX_ERROR_CHARS).collect::<String>()
+            ));
         }
     }
 

@@ -18,26 +18,10 @@ pub struct AtToken {
     pub query: String,
 }
 
-/// caret の後ろにある、開いている `@"` の閉じ引用符の直後の位置。同じ行で、直前が空白でなく、直後が
-/// 空白か行末の `"` だけを閉じとみなす（後ろの文の `"b"` を巻き込まない）。
-fn closing_quote_end(text: &str, open: usize, caret: usize) -> Option<usize> {
-    let line_end = text[caret..].find('\n').map_or(text.len(), |i| caret + i);
-    let at = caret + text[caret..line_end].find('"')?;
-    let closes = text[open..at]
-        .chars()
-        .next_back()
-        .is_some_and(|c| !c.is_whitespace())
-        && text[at + 1..]
-            .chars()
-            .next()
-            .is_none_or(char::is_whitespace);
-    closes.then_some(at + 1)
-}
-
 /// caret 直前の `@` の語を取り出す。`@` は文頭か空白の直後だけ（メールアドレスでは開かない）。
-/// 空白を含む path は CLI と同じく `@"…"` と書く。閉じ引用符があればそこまでを置き換える。
+/// 空白を含む path は CLI と同じく `@"…"` と書く。
 ///
-/// それ以外は caret の後ろを置き換えない。path の残りか、`@` を差し込んだ先の本文かは文字列から決められず、
+/// caret の後ろは置き換えない。path の残りか、`@` を差し込んだ先の本文かは文字列から決められず、
 /// 間違えると利用者の文が消える。
 #[must_use]
 pub fn at_token(text: &str, caret: usize) -> Option<AtToken> {
@@ -55,7 +39,7 @@ pub fn at_token(text: &str, caret: usize) -> Option<AtToken> {
         && !before[start + 2..].contains('"')
     {
         return Some(AtToken {
-            range: start..closing_quote_end(text, start + 2, caret).unwrap_or(caret),
+            range: start..caret,
             query: before[start + 2..].to_string(),
         });
     }
@@ -280,17 +264,11 @@ mod tests {
         assert_eq!(token("@\"|"), some("@\"", ""));
         assert_eq!(token("@\"a b.md\"|"), None, "閉じたら終わり");
         assert_eq!(token("@\"a b.md\" @c|"), some("@c", "c"));
-        assert_eq!(token("@\"a b|.md\" 続き"), some("@\"a b.md\"", "a b"));
-        assert_eq!(
-            token("@\"my| file.md\" 続き"),
-            some("@\"my file.md\"", "my"),
-            "閉じた引用符の中へ戻ったら全体を置き換える"
-        );
         assert_eq!(token("@\"open\n次の行|"), None, "行をまたがない");
         assert_eq!(
-            token("@\"a| と \"b\""),
-            some("@\"a", "a"),
-            "後ろの文を巻き込まない"
+            accept("\"fix @\"my dir/|the bug\" を直して", "my dir/a.md"),
+            "\"fix @\"my dir/a.md\" the bug\" を直して",
+            "外側の引用符を閉じ引用符と取り違えて本文を消さない"
         );
     }
 
@@ -318,7 +296,6 @@ mod tests {
         );
         assert_eq!(accept("@sr|", "src/"), "@src/");
         assert_eq!(accept("@src/|", "src/"), "@src/ ", "もう一度選ぶと確定");
-        assert_eq!(accept("@\"my| file.md\"", "other.md"), "@other.md ");
         assert_eq!(accept("@my|", "my dir/"), "@\"my dir/");
         assert_eq!(accept("@\"my dir/|", "my dir/"), "@\"my dir/\" ");
     }

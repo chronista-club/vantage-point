@@ -12,8 +12,6 @@ pub struct McpServerStatus {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
     #[serde(default)]
     pub tools: usize,
 }
@@ -29,7 +27,6 @@ pub(crate) fn mcp_servers(response: &Value) -> Option<Vec<McpServerStatus>> {
                     name: text("name")?.to_string(),
                     status: text("status")?.to_string(),
                     error: text("error").map(|e| e.chars().take(MAX_ERROR_CHARS).collect()),
-                    scope: text("scope").map(str::to_string),
                     tools: s["tools"].as_array().map_or(0, Vec::len),
                 })
             })
