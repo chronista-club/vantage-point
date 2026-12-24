@@ -51,12 +51,12 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - **VP → engine は reconcile**（`ClaudeConfigHandle::spawn_title_sync`）。変更した値を渡すのではなく、送る直前に registry を読み、engine が最後に名乗った名前と違うときだけ `rename_session` を送る。呼ぶのは、registry の名前を書いた後（`session_set_title` / 自動命名 / handoff の種まき）と、`ClaudeHost` の起動時（休眠中の変更を渡す）。host ごとに直列化し、結果を待たずに裏で行うので、休眠中・終了済み・拒否でも `session_set_title` 等の registry 更新は成功する。timeout は置かない（先に諦めると、遅れて届く echo を人の改名と取り違える）。応答待ちは process の終了でも解ける。
 - **engine → VP** は registry に `Manual` として書き、`projection_notify` で lane 投影を配信する（自動命名の完了と同じ通知口）。engine の別名は人が `/rename` で付けたものなので、既存の Manual 名も上書きする。
 - **収束の規則**（`TitleSync`、純粋関数）:
-  - 送信中に届いた frame では何も書かない。名前の文字列だけでは自分の echo と人の改名を区別できないため、応答で送信が閉じた時に、最後に見えた名前だけで決める。送った名前なら何もしない。違う名前（echo の後の改名、または拒否されて engine に残った名前）なら registry に書く。
+  - 送信中に届いた frame では何も書かない。名前の文字列だけでは自分の echo と人の改名を区別できないため、応答で送信が閉じた時に、最後に見えた名前だけで決める。送った名前なら何もしない。違う名前（echo の後の改名、または拒否された送信の間に届いた別名）なら registry に書く。
   - 同じ名前は書き直さない。`Auto` を `Manual` に変えると自動命名が止まる。
   - engine が前回名乗った名前と同じ frame は変更ではない。
   - `initialize` の応答より前の frame は、覚えるだけで registry に書かない。書くと、休眠中に VP で変えた名前や解除した名前が古い名前に戻る。
   - engine から受けた名前をきっかけに `rename_session` を送ることはない。
-- **揃わないもの**: VP での解除は engine に伝わらない（CLI に名前を消す口が無い）。TUI で `/rename` した名前は、その会話を GUI で起こしても VP に取り込まない。engine 側で付いた 80 文字超の名前は、VP では先頭 80 文字になる（engine へは送り返さない）。
+- **揃わないもの**: CLI が拒否した名前は VP にだけ残る。VP での改名は engine の都合で取り消さず、自動でも再送しない（次の改名か host の起動時に改めて送る）。VP での解除は engine に伝わらない（CLI に名前を消す口が無い）。TUI で `/rename` した名前は、その会話を GUI で起こしても VP に取り込まない。engine 側で付いた 80 文字超の名前は、VP では先頭 80 文字になる（engine へは送り返さない）。
 
 ## やってはいけない
 

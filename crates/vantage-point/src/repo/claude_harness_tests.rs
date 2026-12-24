@@ -29,6 +29,7 @@ while IFS= read -r line; do
     *'"subtype":"rename_session"'*)
       t=$(printf '%s\n' "$line" | sed -n 's/.*"title":"\([^"]*\)".*/\1/p')
       if [ -f '@DIR@/interleave' ]; then frame "$(cat '@DIR@/interleave')"; rm '@DIR@/interleave'; fi
+      [ -f '@DIR@/die-on-rename' ] && exit 0
       if [ -f '@DIR@/reject' ]; then
         printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"rejected"}}\n' "$rid"
         continue
@@ -347,7 +348,39 @@ async fn finished_engine_does_not_fail_registry_update() {
     assert_eq!(rig.entry().title.as_deref(), Some("休眠中"));
 }
 
-/// 拒否されても呼び出しは成功し、registry は engine に残った名前へ 1 回だけ揃う。
+/// engine が受け取らなくても VP での改名は取り消さず、再送も連鎖させない。
+#[tokio::test]
+async fn rename_without_acceptance_keeps_vp_name_and_does_not_retry() {
+    for failure in ["reject", "die-on-rename"] {
+        let rig = Rig::new("refused").await;
+        rig.start().await;
+        let before = rig.notified();
+        std::fs::write(rig.dir.join(failure), "").unwrap();
+        rig.call(
+            "session_set_title",
+            json!({"session": 1, "title": "一つ目"}),
+        )
+        .await;
+        rig.until("rename 1 回", |r| r.renames().len() == 1).await;
+        rig.settle().await;
+        assert_eq!(rig.renames(), ["一つ目"], "{failure}");
+        assert_eq!(rig.entry().title.as_deref(), Some("一つ目"), "{failure}");
+        assert_eq!(rig.notified(), before, "{failure}");
+
+        // 前の送信が閉じていて、次の改名を塞がない。
+        rig.call(
+            "session_set_title",
+            json!({"session": 1, "title": "二つ目"}),
+        )
+        .await;
+        assert_eq!(rig.entry().title.as_deref(), Some("二つ目"), "{failure}");
+        if failure == "reject" {
+            rig.until("次の rename", |r| r.renames().len() == 2).await;
+        }
+    }
+}
+
+/// 拒否された送信の間に engine 側で付いた名前には、registry が 1 回だけ揃う。
 #[tokio::test]
 async fn rejected_rename_settles_on_name_left_in_engine() {
     let rig = Rig::new("reject").await;
