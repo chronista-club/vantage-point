@@ -115,11 +115,17 @@ struct ConversationState: Sendable, Equatable {
         case "permission_cancelled":
             if let id = event["request_id"]?.string { expirePrompts(id) }
         case "codex_interactions", "codex_requests":
-            let sending = Set(codexInteractions.filter { $0.phase == .sending }.map(\.requestID))
+            let old = Dictionary(codexInteractions.map { ($0.requestID, $0) }, uniquingKeysWith: { $1 })
             codexInteractions = (event["requests"]?.array ?? []).compactMap(CodexInteraction.init(json:)).map {
                 var r = $0
+                r.error = old[r.requestID]?.error
+                switch old[r.requestID]?.phase {
                 // 受け付けられなくなった非同期質問は、送信中のまま残さない。
-                if sending.contains(r.requestID), !(r.kind == "async_question" && !r.canAccept) { r.phase = .sending }
+                case .sending where !(r.kind == "async_question" && !r.canAccept): r.phase = .sending
+                // 確かめている間に届いた一覧にまだあるなら、回答は届いていない。
+                case .checking: r.error = Self.notDelivered
+                default: break
+                }
                 return r
             }
         case "codex_interaction_result", "codex_response":
@@ -192,6 +198,21 @@ struct ConversationState: Sendable, Equatable {
         }
     }
 
+    private static let notDelivered = "回答は届いていませんでした。もう一度お試しください。"
+
+    /// 送ったが、届いたか分からない。
+    mutating func suspectResponse(_ requestID: String) {
+        if let i = codexInteractions.firstIndex(where: { $0.requestID == requestID }) {
+            if codexInteractions[i].phase == .sending { codexInteractions[i].phase = .checking }
+            return
+        }
+        _ = updatePrompt(requestID) { card in
+            guard card.phase == .sending else { return false }
+            card.phase = .checking
+            return true
+        }
+    }
+
     /// 送信中だった時だけ開き直す（その間に取り消された要求は復活させない）。
     mutating func failResponse(_ requestID: String, error: String) {
         if let i = codexInteractions.firstIndex(where: { $0.requestID == requestID }) {
@@ -209,14 +230,25 @@ struct ConversationState: Sendable, Equatable {
         }
     }
 
-    /// 持ち越したカードのうち、もう回答を待っていないもの（ほかの端末で答えたなど）を閉じる。
-    mutating func settleCarriedPrompts(stillRequesting: Bool) {
-        guard !stillRequesting else { return }
+    /// daemon の最新の状態と突き合わせる。返事を待っていないなら、届いたか分からない回答は届いており、
+    /// 再生をまたいで持ち越したカードはほかで答えられている。
+    mutating func settlePrompts(stillRequesting: Bool) {
         for i in items.indices {
-            if case .prompt(var card) = items[i].kind, card.isCarried, card.phase == .open {
-                card.phase = .expired
-                items[i].kind = .prompt(card)
+            guard case .prompt(var card) = items[i].kind else { continue }
+            switch (card.phase, stillRequesting) {
+            case (.checking, true):
+                card.phase = .open
+                card.summary = nil
+                card.error = Self.notDelivered
+            case (.checking, false): card.phase = .answered
+            case (.open, false) where card.isCarried: card.phase = .expired
+            default: continue
             }
+            items[i].kind = .prompt(card)
+        }
+        for i in codexInteractions.indices where codexInteractions[i].phase == .checking && stillRequesting {
+            codexInteractions[i].phase = .open
+            codexInteractions[i].error = Self.notDelivered
         }
     }
 
@@ -235,7 +267,7 @@ struct ConversationState: Sendable, Equatable {
 
     private mutating func beginHistory() {
         for item in items {
-            if case .prompt(let card) = item.kind, card.phase == .open || card.phase == .sending { carried.append(card) }
+            if case .prompt(let card) = item.kind, card.phase.isPending { carried.append(card) }
         }
         items = []
         plan = []
@@ -313,7 +345,7 @@ struct ConversationState: Sendable, Equatable {
     private mutating func expirePrompts(_ requestID: String?) {
         carried.removeAll { requestID == nil || $0.requestID == requestID }
         for i in items.indices {
-            guard case .prompt(var card) = items[i].kind, card.phase == .open || card.phase == .sending,
+            guard case .prompt(var card) = items[i].kind, card.phase.isPending,
                   requestID == nil || card.requestID == requestID else { continue }
             card.phase = .expired
             items[i].kind = .prompt(card)

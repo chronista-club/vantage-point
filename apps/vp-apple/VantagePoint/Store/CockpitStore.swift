@@ -53,8 +53,6 @@ final class CockpitStore {
     @ObservationIgnored private var account = 0
     /// lane ごとに最後に開いた session。
     @ObservationIgnored private var lastSession: [String: Int] = [:]
-    /// 作ったばかりで、まだ lane の一覧に出ていない session。
-    @ObservationIgnored private var justCreated: ConversationTarget?
     /// 今の接続で lane の状態が届いた repo。
     @ObservationIgnored private var freshRepos: Set<String> = []
 
@@ -82,7 +80,7 @@ final class CockpitStore {
     var isWaitingWithoutCard: Bool {
         guard let conversation, !conversation.isReplaying, conversation.openPrompts.isEmpty, conversation.codexInteractions.isEmpty,
               let session = selectedLane?.sessions.first(where: { $0.key == target?.session }) else { return false }
-        return session.phase == "requesting" && !conversation.items.contains { if case .prompt(let card) = $0.kind { card.phase == .sending } else { false } }
+        return session.phase == "requesting" && !conversation.items.contains { if case .prompt(let card) = $0.kind { card.phase.isPending } else { false } }
     }
 
     var draft: String {
@@ -166,7 +164,7 @@ final class CockpitStore {
     /// 空なら既定へ戻す。形が不正なら false。
     func setHubAddress(_ text: String) -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty {
+        if text.isEmpty || text == HubDirectory.defaultAddress.description {
             defaults.removeObject(forKey: Self.hubAddressKey)
         } else {
             guard let address = HostPort(text, defaultPort: HubDirectory.defaultAddress.port) else { return false }
@@ -178,7 +176,10 @@ final class CockpitStore {
     // MARK: - World の追加
 
     func open(url: URL) {
-        do { pendingPair = try PairLink(url: url) } catch { worldsError = "ペアリング URL を読めませんでした。Mac でもう一度作ってください。" }
+        do { pendingPair = try PairLink(url: url) } catch {
+            worldsError = "ペアリング URL を読めませんでした。Mac でもう一度作ってください。"
+            if world != nil { banner = worldsError }
+        }
     }
 
     /// リンクは誰でも作れるので、本人が確かめた後にだけ保存する。
@@ -259,7 +260,7 @@ final class CockpitStore {
         world = nil
         link = .connecting
         (repos, lanes, chatAgents, slots) = ([], [], [], FocusSlots())
-        (selectedLaneKey, target, justCreated, banner) = (nil, nil, nil, nil)
+        (selectedLaneKey, target, banner) = (nil, nil, nil)
         (conversations, boards, lastSession) = ([:], [:], [:])
     }
 
@@ -308,33 +309,32 @@ final class CockpitStore {
         case .link(let state):
             link = state
             freshRepos = []
+            // 接続の途中で失効した時に、一覧へ戻るとサインインのボタンが出るようにする。
+            if case .stopped = state { Task { isSignedIn = await auth.isSignedIn } }
         case .repos(let list): repos = list
         case .chatAgents(let list): chatAgents = list
-        case .allLanes(let list):
-            lanes = list
-            slots.fill(candidates: list.map(\.key), replacingMissing: true)
-            persistSlots()
-            settleSelection()
         case .lanes(let path, let list):
             lanes = lanes.filter { $0.repoPath != path } + list
             lanes.sort { ($0.repo, $0.name == "lead" ? 0 : 1) < ($1.repo, $1.name == "lead" ? 0 : 1) }
             freshRepos.insert(path)
-            for target in conversations.keys where target.repoPath == path { settleCarriedPrompts(target) }
+            slots.fill(candidates: list.map(\.key))
+            persistSlots()
+            for target in conversations.keys where target.repoPath == path { settlePrompts(target) }
             settleSelection()
         case .conversation(let target, let event):
             conversations[target, default: ConversationState()].apply(event)
-            if event["kind"]?.string == "replay_end" { settleCarriedPrompts(target) }
+            if event["kind"]?.string == "replay_end" { settlePrompts(target) }
             if event["kind"]?.string == "turn_completed", target == self.target { Task { await refreshBoard() } }
         case .notChat(let target):
             if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
         }
     }
 
-    /// 切れている間にほかで答えられた要求を閉じる。古い状態で決めないよう、今の接続で届いた lane だけを見る。
-    private func settleCarriedPrompts(_ target: ConversationTarget) {
+    /// 回答待ちのカードを daemon の状態と突き合わせる。今の接続で届いた lane だけを根拠にする。
+    private func settlePrompts(_ target: ConversationTarget) {
         guard freshRepos.contains(target.repoPath),
               let session = lanes.first(where: { $0.key == target.laneKey })?.sessions.first(where: { $0.key == target.session }) else { return }
-        conversations[target]?.settleCarriedPrompts(stillRequesting: session.phase == "requesting")
+        conversations[target]?.settlePrompts(stillRequesting: session.phase == "requesting")
     }
 
     // MARK: - Lane と session
@@ -358,7 +358,6 @@ final class CockpitStore {
             // 待つ間にほかの会話へ移っていたら、引き戻さない。
             guard store.epoch == mine, store.selectedLaneKey == laneBefore, store.target == targetBefore else { return }
             let target = ConversationTarget(repoPath: lane.repoPath, laneKey: lane.key, session: key)
-            store.justCreated = target
             store.selectedLaneKey = lane.key
             store.openTarget(target)
             await store.refreshBoard()
@@ -370,6 +369,11 @@ final class CockpitStore {
     func pinSelected(at index: Int) {
         guard let selectedLaneKey else { return }
         slots.pin(selectedLaneKey, at: index)
+        persistSlots()
+    }
+
+    func clearSlot(_ index: Int) {
+        slots.clear(index)
         persistSlots()
     }
 
@@ -400,20 +404,14 @@ final class CockpitStore {
     }
     @ObservationIgnored private var openQueue: Task<Void, Never>?
 
-    /// 一覧が変わった後も、開いている会話が実在するものを指すようにする。
+    /// まだ何も開いていない時だけ、こちらで選ぶ。開いた後は、一覧から見えなくなっても勝手に移さない
+    /// （書いている途中の文が、別の会話へ送られてしまう）。
     private func settleSelection() {
-        if let justCreated, let lane = lanes.first(where: { $0.key == justCreated.laneKey }),
-           lane.chatSessions.contains(where: { $0.key == justCreated.session }) { self.justCreated = nil }
-        guard let lane = selectedLane else {
-            if let first = focusLanes.compactMap(\.self).first ?? lanes.first { select(lane: first) }
-            else if selectedLaneKey != nil {
-                selectedLaneKey = nil
-                openTarget(nil)
-            }
-            return
+        if let lane = selectedLane {
+            if target == nil, !lane.chatSessions.isEmpty { select(lane: lane) }
+        } else if selectedLaneKey == nil, let first = focusLanes.compactMap(\.self).first ?? lanes.first {
+            select(lane: first)
         }
-        if let target, target == justCreated || lane.chatSessions.contains(where: { $0.key == target.session }) { return }
-        if target != nil || !lane.chatSessions.isEmpty { select(lane: lane) }
     }
 
     private func slotsKey(_ world: World) -> String { "focus-slots.\(world.id)" }
@@ -460,6 +458,11 @@ final class CockpitStore {
                 conversations[target]?.finishResponse(requestID)
                 unsent[worldID]?.answers[target]?[requestID] = nil
                 if let warning { banner = "承認は届きましたが、計画モードから戻せませんでした（\(warning)）" }
+            } catch SessionError.unconfirmed {
+                guard epoch == mine else { return }
+                conversations[target]?.suspectResponse(requestID)
+                // 接続が生きていれば手元の lane の状態は最新。切れていれば、繋ぎ直した後に届く状態で決まる。
+                if await session.resume(), epoch == mine { settlePrompts(target) }
             } catch {
                 guard epoch == mine else { return }
                 conversations[target]?.failResponse(requestID, error: error.localizedDescription)

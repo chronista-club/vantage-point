@@ -14,13 +14,12 @@ import Testing
         for await update in session.updates {
             switch update {
             case .chatAgents(let list): agents = list
-            case .allLanes(let all):
-                #expect(all.allSatisfy { !$0.repoPath.isEmpty })
-                let found = try #require(all.first { $0.key == laneKey })
+            case .lanes(_, let list):
+                sawSnapshot = true
+                guard lane == nil, let found = list.first(where: { $0.key == laneKey }) else { break }
                 lane = found
                 let chat = try #require(found.preferredChatSession)
                 await session.open(ConversationTarget(repoPath: found.repoPath, laneKey: found.key, session: chat.key))
-            case .lanes: sawSnapshot = true
             case .conversation(_, let event):
                 state.apply(event)
                 kinds[event["kind"]?.string ?? "?", default: 0] += 1

@@ -14,8 +14,7 @@ enum LinkState: Sendable, Equatable {
 enum WorldUpdate: Sendable {
     case link(LinkState)
     case repos([RepoInfo])
-    /// 全 repo の一覧。接続のたびに 1 回届く。
-    case allLanes([LaneInfo])
+    /// repo の lane 一覧。daemon や repo の起動中は途中までしか入っていないので、「無い」ことを根拠に何かを決めない。
     case lanes(repoPath: String, [LaneInfo])
     case chatAgents([String])
     case conversation(ConversationTarget, JSONValue)
@@ -29,8 +28,8 @@ protocol WorldSession: Sendable {
     var updates: AsyncStream<WorldUpdate> { get }
     func start() async
     func stop() async
-    /// 前面に戻った時。生きていなければすぐ繋ぎ直す。
-    func resume() async
+    /// 接続が生きているかを確かめる。生きていなければすぐ繋ぎ直し、false を返す。
+    @discardableResult func resume() async -> Bool
     func open(_ target: ConversationTarget?) async
     func submit(_ target: ConversationTarget, prompt: String, clientID: String) async throws
     /// `thenMode` は回答が届いた後に切り替える permission mode。戻り値は、その切り替えだけが失敗した理由。

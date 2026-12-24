@@ -54,6 +54,8 @@ actor CreoAuth {
 
     func exchange(code: String, verifier: String) async throws {
         generation += 1
+        refreshing?.cancel()
+        refreshing = nil
         let mine = generation
         let (data, status) = try await send([
             "grant_type": "authorization_code", "client_id": config.clientID, "code": code,

@@ -1,7 +1,8 @@
 import Foundation
 import UnisonClient
 
-/// Mac の daemon との接続。1 接続の購読を 1 つの TaskGroup に束ね、どれかが終わったら全部畳んで繋ぎ直す。
+/// Mac の daemon との接続。切断か、生存確認の失敗で、その接続の購読を全部畳んで繋ぎ直す。
+/// 接続が生きたまま 1 つの購読だけが終わった時は、その購読だけを張り直す。
 actor LiveWorldSession: WorldSession {
     /// 繋ぎ直しても結果が変わらない失敗。
     private enum Halt: Error { case stop(String), askTrust(CertFingerprint, HostPort) }
@@ -18,6 +19,8 @@ actor LiveWorldSession: WorldSession {
     private var reauthentication: Task<Void, any Error>?
     private var target: ConversationTarget?
     private var conversation: Task<Void, Never>?
+    /// 今の gui channel で event を受け取ったか。
+    private var heard = false
     /// 購読が済んだ gui channel。submit などもここへ送る（vp-app と同じ）。
     private var gui: (target: ConversationTarget, channel: StreamChannel<GuiChannel>)?
 
@@ -44,12 +47,12 @@ actor LiveWorldSession: WorldSession {
         sink.finish()
     }
 
-    func resume() async {
+    func resume() async -> Bool {
         backoffSleep?.cancel()
-        guard let connection else { return }
-        if (try? await rpc(connection, channel: "daemon-control", "ping", [:], timeout: .seconds(3))) == nil {
-            await connection.disconnect()
-        }
+        guard let connection else { return false }
+        if (try? await rpc(connection, channel: "daemon-control", "ping", [:], timeout: .seconds(3))) != nil { return true }
+        await connection.disconnect()
+        return false
     }
 
     private func supervise() async {
@@ -213,9 +216,6 @@ actor LiveWorldSession: WorldSession {
                 if let reply = try? await rpc(conn, channel: "daemon-control", "repos/list", [:]) {
                     let repos = RepoInfo.list(reply)
                     if repos != known { sink.yield(.repos(repos)) }
-                    if known == nil, let all = try? await rpc(conn, channel: "daemon-control", "lanes/list", [:]) {
-                        sink.yield(.allLanes(Self.lanes(all["lanes"] ?? .null, repos: repos)))
-                    }
                     known = repos
                     for repo in repos where repo.isRunning && following.insert(repo.path).inserted {
                         group.addTask {
@@ -230,17 +230,6 @@ actor LiveWorldSession: WorldSession {
                 }
             }
             group.cancelAll()
-        }
-    }
-
-    /// lanes/list は repo の path を持たないので、一覧の名前か path の末尾で結びつける。
-    static func lanes(_ json: JSONValue, repos: [RepoInfo]) -> [LaneInfo] {
-        LaneInfo.list(json, repoPath: "").compactMap { lane in
-            guard let repo = repos.first(where: { $0.name == lane.repo })
-                ?? repos.first(where: { $0.path.split(separator: "/").last.map(String.init) == lane.repo }) else { return nil }
-            var lane = lane
-            lane.repoPath = repo.path
-            return lane
         }
     }
 
@@ -289,13 +278,21 @@ actor LiveWorldSession: WorldSession {
         guard let ch = try? await subscribe(conn, GuiChannel(), ConversationWire.subscribe(target)) else { return }
         guard !Task.isCancelled else { return await ch.close() }
         gui = (target, ch)
+        heard = false
         // SDK の受信箱は 256 件で溢れるので、履歴を頼む前に読み始める。
         let demand = Task {
-            let reply = try? await ch.call("conversation_demand_start", ConversationWire.demandStart(target))
-            if reply?["status"]?.string == "not_chat" { sink.yield(.notChat(target)) }
+            do {
+                let reply = try await ch.call("conversation_demand_start", ConversationWire.demandStart(target))
+                if reply["status"]?.string == "not_chat" { sink.yield(.notChat(target)) }
+            } catch where !heard {
+                // repo の起動中などで断られた。何も届いていないので、channel ごと張り直して頼み直す。
+                _ = try? await Task.sleep(for: .seconds(2))
+                await ch.close()
+            } catch {}
         }
         for await event in ch.events {
             guard let inner = event["event"] else { continue }
+            heard = true
             var from = target
             from.session = event["session"]?.int ?? 1
             sink.yield(.conversation(from, inner))

@@ -73,12 +73,13 @@ struct PromptCardView: View {
         CardFrame(icon: card.permission == nil ? "questionmark.bubble" : "hand.raised", title: title, isActive: card.phase == .open) {
             switch card.phase {
             case .expired: Text("この確認は終わっています。").creoText(.bodyHelper).foregroundStyle(theme.textTertiary)
-            case .answered, .sending:
+            case .answered, .sending, .checking:
                 ForEach(card.questions) { Text($0.question).creoText(.bodyHelper) }
                 HStack {
-                    if card.phase == .sending { ProgressView().controlSize(.small) }
+                    if card.phase != .answered { ProgressView().controlSize(.small) }
                     Text(card.summary ?? "").creoText(.bodyEmphasis)
                 }
+                if card.phase == .checking { Text("届いたか確かめています…").creoText(.bodyCaption).foregroundStyle(theme.textTertiary) }
             case .open:
                 if let permission = card.permission { permissionBody(permission) } else { questionBody }
                 if let error = card.error { Text(error).creoText(.bodyCaption).foregroundStyle(theme.semanticError) }
@@ -196,10 +197,10 @@ struct CodexCard: View {
                 WideButton(title: request.questions.isEmpty || request.isPermissions ? "拒否" : "答えない", isPrimary: false) {
                     store.respond(request.requestID, .deny, summary: "")
                 }
-                WideButton(title: request.phase == .sending ? "送信中…" : request.questions.isEmpty || request.isPermissions ? "許可" : "回答する") {
+                WideButton(title: request.phase == .sending ? "送信中…" : request.phase == .checking ? "確認中…" : request.questions.isEmpty || request.isPermissions ? "許可" : "回答する") {
                     store.respond(request.requestID, request.questions.isEmpty ? .allow : .answer(answers), summary: "")
                 }.disabled(!isReady)
-            }.disabled(request.phase == .sending)
+            }.disabled(request.phase != .open)
         }
     }
 }

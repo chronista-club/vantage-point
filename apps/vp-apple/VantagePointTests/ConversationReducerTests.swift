@@ -165,15 +165,15 @@ private func state(_ events: [String]) -> ConversationState {
     @Test func unansweredCardSurvivesAReplayUntilTheLaneSaysOtherwise() {
         var s = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"履歴"}"#, #"{"kind":"replay_end","in_flight":false}"#])
         #expect(s.items.count == 2 && s.prompt("q1")?.phase == .open)
-        s.settleCarriedPrompts(stillRequesting: true)
+        s.settlePrompts(stillRequesting: true)
         #expect(s.prompt("q1")?.phase == .open)
-        s.settleCarriedPrompts(stillRequesting: false)
+        s.settlePrompts(stillRequesting: false)
         #expect(s.prompt("q1")?.phase == .expired)
     }
 
     @Test func freshCardIsNotClosedByAnOlderLaneState() {
         var s = state([Self.ask])
-        s.settleCarriedPrompts(stillRequesting: false)
+        s.settlePrompts(stillRequesting: false)
         #expect(s.prompt("q1")?.phase == .open)
     }
 
@@ -191,5 +191,30 @@ private func state(_ events: [String]) -> ConversationState {
         s.finishResponse("q1")
         s.apply(json(#"{"kind":"replay_end","in_flight":false}"#))
         #expect(began && s.prompt("q1")?.phase == .answered)
+    }
+
+    @Test func unconfirmedAnswerCannotBePressedAgainUntilTheDaemonStateDecides() {
+        for (requesting, expected) in [(true, PromptCard.Phase.open), (false, .answered)] {
+            var s = state([Self.ask])
+            let first = s.beginResponse("q1", summary: "赤")
+            s.suspectResponse("q1")
+            let again = s.beginResponse("q1", summary: "青")
+            #expect(first && !again && s.prompt("q1")?.phase == .checking)
+            s.apply(json(#"{"kind":"replay_start"}"#))
+            s.apply(json(#"{"kind":"replay_end","in_flight":false}"#))
+            #expect(s.prompt("q1")?.phase == .checking)
+            s.settlePrompts(stillRequesting: requesting)
+            #expect(s.prompt("q1")?.phase == expected)
+        }
+    }
+
+    @Test func codexSnapshotDecidesAnUnconfirmedAnswer() {
+        let snapshot = #"{"kind":"codex_interactions","requests":[{"request_id":"codex:1","kind":"approval","title":"","details":"","questions":[],"blocking":true,"can_accept":true}]}"#
+        var s = state([snapshot])
+        let first = s.beginResponse("codex:1", summary: "")
+        s.suspectResponse("codex:1")
+        let again = s.beginResponse("codex:1", summary: "")
+        s.apply(json(snapshot))
+        #expect(first && !again && s.codexInteractions.first?.phase == .open && s.codexInteractions.first?.error != nil)
     }
 }

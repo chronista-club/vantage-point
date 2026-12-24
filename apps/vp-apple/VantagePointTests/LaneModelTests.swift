@@ -35,12 +35,13 @@ import Testing
 
     @Test func focusSlotsKeepPinsAndFillGapsInOrder() {
         var slots = FocusSlots(keys: ["b", nil, "gone"])
-        slots.fill(candidates: ["a", "b", "c", "d"], replacingMissing: true)
-        #expect(slots.keys == ["b", "a", "c", "d", nil, nil, nil, nil])
+        slots.fill(candidates: ["a", "b", "c", "d"])
+        #expect(slots.keys == ["b", "a", "gone", "c", "d", nil, nil, nil], "見当たらない lane の枠も残す")
+        slots.clear(2)
         slots.pin("d", at: 0)
-        #expect(slots.keys.prefix(4) == ["d", "a", "c", nil])
-        slots.fill(candidates: ["x"], replacingMissing: false)
-        #expect(slots.keys.prefix(4) == ["d", "a", "c", "x"])
+        #expect(slots.keys.prefix(5) == ["d", "a", nil, "c", nil])
+        slots.fill(candidates: ["x"])
+        #expect(slots.keys.prefix(5) == ["d", "a", "x", "c", nil])
     }
 
     @Test func focusSlotsMoveSwaps() {

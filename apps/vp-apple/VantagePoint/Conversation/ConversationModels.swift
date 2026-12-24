@@ -49,7 +49,13 @@ struct PermissionPrompt: Sendable, Equatable {
 }
 
 struct PromptCard: Sendable, Equatable {
-    enum Phase: Sendable, Equatable { case open, sending, answered, expired }
+    enum Phase: Sendable, Equatable {
+        case open, sending
+        /// 送ったが、届いたか分からない。daemon の状態で確かめるまで、押させない。
+        case checking
+        case answered, expired
+        var isPending: Bool { self == .open || self == .sending || self == .checking }
+    }
     var requestID: String
     var questions: [Question] = []
     var permission: PermissionPrompt?

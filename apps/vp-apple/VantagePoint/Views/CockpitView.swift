@@ -11,7 +11,10 @@ struct CockpitView: View {
         VStack(spacing: 0) {
             header
             FocusRail(showsRepos: $showsRepos)
-            if let lane = store.selectedLane { LaneTitleBar(lane: lane) }
+            if let lane = store.selectedLane { LaneTitleBar(lane: lane) } else if let key = store.selectedLaneKey {
+                Text("\(key) は、いま見つかりません").creoText(.bodyHelper).foregroundStyle(theme.textTertiary)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, CreoUITokens.spacingM)
+            }
             Divider().overlay(theme.surfaceBorderSubtle)
             LinkNotice()
             if let target = store.target {
@@ -124,7 +127,7 @@ private struct FocusRail: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(store.focusLanes.enumerated()), id: \.offset) { index, lane in
-                        if let lane { chip(index, lane) }
+                        if let lane { chip(index, lane) } else if store.slots.keys[index] != nil { missingChip(index) }
                     }
                 }
                 .padding(.leading, CreoUITokens.spacingS)
@@ -138,6 +141,22 @@ private struct FocusRail: View {
             .padding(.trailing, CreoUITokens.spacingS)
         }
         .padding(.vertical, 6)
+    }
+
+    /// 置いた lane が見当たらない枠。repo が止まっているか、まだ起動していない。
+    private func missingChip(_ index: Int) -> some View {
+        Menu { slotActions(index) } label: {
+            Text("#\(index + 1) —").font(.caption.monospacedDigit()).padding(.horizontal, 12).frame(minHeight: 44)
+                .foregroundStyle(theme.textDisabled).overlay(Capsule().stroke(theme.surfaceBorderSubtle))
+        }
+        .accessibilityLabel("\(index + 1) 番の lane は、いま見つかりません")
+    }
+
+    @ViewBuilder private func slotActions(_ index: Int) -> some View {
+        Button("いまの lane をここに置く", systemImage: "pin") { store.pinSelected(at: index) }
+        if index > 0 { Button("左へ", systemImage: "arrow.left") { store.moveSlot(from: index, to: index - 1) } }
+        if index < FocusSlots.count - 1 { Button("右へ", systemImage: "arrow.right") { store.moveSlot(from: index, to: index + 1) } }
+        Button("この枠を空ける", systemImage: "xmark") { store.clearSlot(index) }
     }
 
     private func chip(_ index: Int, _ lane: LaneInfo) -> some View {
@@ -156,11 +175,7 @@ private struct FocusRail: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(index + 1) 番、\(lane.repo) \(lane.name)\(lane.needsYou ? "、あなたの返事待ち" : "")")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .contextMenu {
-            Button("いまの lane をここに置く", systemImage: "pin") { store.pinSelected(at: index) }
-            if index > 0 { Button("左へ", systemImage: "arrow.left") { store.moveSlot(from: index, to: index - 1) } }
-            if index < FocusSlots.count - 1 { Button("右へ", systemImage: "arrow.right") { store.moveSlot(from: index, to: index + 1) } }
-        }
+        .contextMenu { slotActions(index) }
     }
 }
 

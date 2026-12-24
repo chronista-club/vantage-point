@@ -101,13 +101,14 @@ struct FocusSlots: Sendable, Equatable {
         keys.swapAt(from, to)
     }
 
-    /// 空きを候補順に埋める。`replacingMissing` は一覧が揃っている時だけ真にする（接続途中の不在で pin を捨てない）。
-    mutating func fill(candidates: [String], replacingMissing: Bool) {
-        if replacingMissing {
-            for i in keys.indices { if let key = keys[i], !candidates.contains(key) { keys[i] = nil } }
-        }
+    /// 空きだけを候補順に埋める。見当たらない lane の枠も空けない（repo が止まっている・起動中なだけかもしれない）。
+    mutating func fill(candidates: [String]) {
         var rest = candidates.filter { !keys.contains($0) }[...]
         for i in keys.indices where keys[i] == nil { keys[i] = rest.popFirst() }
+    }
+
+    mutating func clear(_ index: Int) {
+        if keys.indices.contains(index) { keys[index] = nil }
     }
 }
 

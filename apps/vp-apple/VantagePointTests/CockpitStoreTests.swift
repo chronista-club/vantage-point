@@ -13,14 +13,16 @@ private actor ScriptedSession: WorldSession {
     func start() {
         sink.yield(.link(.online))
         sink.yield(.repos([RepoInfo(name: "r", path: "/r", status: "running")]))
-        sink.yield(.allLanes(["a", "b"].map(Self.lane)))
+        sink.yield(.lanes(repoPath: "/r", ["a", "b"].map(Self.lane)))
     }
     static func lane(_ name: String) -> LaneInfo { lane(name, phase: "requesting") }
     static func lane(_ name: String, phase: String) -> LaneInfo {
         LaneInfo(json: json(#"{"address":{"key":"r/lane/\#(name)","name":"\#(name)","repo":"r"},"sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true,"progress":{"phase":"\#(phase)"}}]}}"#), repoPath: "/r")!
     }
     func stop() { release(SessionError.notConnected) }
-    func resume() {}
+    var isAlive = true
+    func die() { isAlive = false }
+    func resume() -> Bool { isAlive }
     func open(_ target: ConversationTarget?) { opened.append(target) }
     private func wait() async throws { try await withCheckedThrowingContinuation { gate = $0 } }
     var isWaiting: Bool { gate != nil }
@@ -117,6 +119,44 @@ private actor ScriptedSession: WorldSession {
         try await until { store.isWaitingWithoutCard }
         session.sink.yield(.conversation(target, json(#"{"kind":"question","request_id":"q","questions":[]}"#)))
         try await until { !store.isWaitingWithoutCard }
+    }
+
+    /// daemon の起動中は、一覧が途中までしか埋まっていない。
+    @Test func missingLaneNeitherMovesTheUserNorDropsThePin() async throws {
+        let (store, first) = try await opened()
+        store.pinSelected(at: 5)
+        let target = store.target, slots = store.slots
+        store.draft = "書いている途中"
+        for partial in [[], [ScriptedSession.lane("b")]] {
+            first.sink.yield(.lanes(repoPath: "/r", partial))
+            try await until { store.lanes.count == partial.count }
+            #expect(store.target == target && store.draft == "書いている途中")
+            #expect(store.slots.keys[5] == slots.keys[5])
+        }
+        first.sink.yield(.lanes(repoPath: "/r", ["a", "b"].map(ScriptedSession.lane)))
+        try await until { store.selectedLane != nil }
+        #expect(store.target == target && store.focusLanes[5]?.key == target?.laneKey)
+    }
+
+    @Test(arguments: [true, false]) func unconfirmedAnswerWaitsForFreshState(alive: Bool) async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        session.sink.yield(.conversation(target, json(#"{"kind":"question","request_id":"q","questions":[]}"#)))
+        try await until { store.conversation?.openPrompts.count == 1 }
+        if !alive { await session.die() }
+        store.respond("q", .allow, summary: "はい")
+        try await until { await session.isWaiting }
+        await session.release(SessionError.unconfirmed("切断"))
+        if alive {
+            // lane はまだ返事を待っている = 届いていない。
+            try await until { store.conversation?.prompt("q")?.phase == .open }
+        } else {
+            try await until { store.conversation?.prompt("q")?.phase == .checking }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(store.conversation?.prompt("q")?.phase == .checking)
+            session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "working")]))
+            try await until { store.conversation?.prompt("q")?.phase == .answered }
+        }
     }
 
     @Test func draftsDoNotLeakIntoAnotherWorld() async throws {

@@ -23,7 +23,7 @@ actor DemoWorldSession: WorldSession {
         sink.yield(.link(.online))
         sink.yield(.repos(DemoScript.repos))
         sink.yield(.chatAgents(["claude", "codex", "bokka"]))
-        sink.yield(.allLanes(lanes.map(\.info)))
+        for repo in DemoScript.repos { sink.yield(.lanes(repoPath: repo.path, lanes.map(\.info).filter { $0.repoPath == repo.path })) }
     }
 
     func stop() {
@@ -31,7 +31,7 @@ actor DemoWorldSession: WorldSession {
         sink.finish()
     }
 
-    func resume() {}
+    func resume() -> Bool { true }
 
     func open(_ target: ConversationTarget?) {
         self.target = target
