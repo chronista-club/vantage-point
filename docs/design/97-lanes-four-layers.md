@@ -19,17 +19,20 @@ GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。�
 
 | 層 | 場所 | 中身 |
 |---|---|---|
-| ① 稼働リスト | 中央の 1 本の縦スクロール（見出し・外枠なし） | 起動中（楽観的な起動中を含む）の全 Repo。Lead 行の真下に sub-lane をツリーで直結する |
+| ① 稼働リスト | 中央の 1 本の縦スクロール（見出し・外枠なし） | 起動中（楽観的な起動中を含む）の全 Repo。sub-lane は Repo の行の真下にツリーで直結する |
 | ② `Paused (N)` | 下端の引き出し（既定は閉、0 件なら出さない） | 停止中の全 Repo（Atlas の所属に関係なく） |
 
 World の Repo は専用の Peek が持つので、どちらにも出さない。`partition_repos_and_lanes`（`lanes_panel.rs`）が
 この 2 つに分ける。lane はどれも一覧に 1 回だけ出る（ピンや Atlas の所属で重複も引き剥がしもしない）。
 
-## 並び — 順 1（状況最優先 × `#1–#8` 優先）
+## 並び — `#1–#8` 固定 → 状況 → 熱量
 
 Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `order_live_repos`）。
 
-1. **帯**（`LiveBand`）:
+1. **ピンを持つ Repo**: 番号の昇順（`1 → 8`）で先頭に固定する。`Need you` になっても熱量が変わっても動かない
+   （mako 裁定 2026-12-24「#1–#8は固定だな。」）。番号は Lead か sub-lane が持つ最小で、実在する lane のピンだけ見る
+2. **未ピンの Repo**: その下に、帯（`LiveBand`）→ 熱量の降順 → `ordered_repos` の順（daemon の並び。
+   `vp repos reorder` がそのまま効く）
 
    | 帯 | 条件（Repo のどれか 1 lane でも） |
    |---|---|
@@ -39,8 +42,6 @@ Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `o
 
    「process が生きている」は pid があるか state が `running`。engine を持たない軽量 worktree は daemon が
    `spawning`・pid なしで載せるので数えない
-2. **帯の中**: `#1–#8` のピン番号の昇順（Lead か sub-lane が持つ最小。実在する lane のピンだけ見る）→
-   未ピンは熱量の降順 → `ordered_repos` の順（daemon の並び。`vp repos reorder` がそのまま効く）
 
 Repo の中は Lead → sub-lane（名前順）。
 
@@ -67,7 +68,7 @@ Repo の中は Lead → sub-lane（名前順）。
 - **滑らせないコマ**: reduced motion、選択が変わったコマ、塊の行の構成が変わったコマ（`BlockShape`:
   見えている行数・`+ Sub` フォームと、選択中の lane の詳細の行構成 `DetailShape`）。測った高さが古く、跳ぶため
 - **視界外だけ寄せる**: 選択が別の lane へ移ったら、次のコマで**選択中の行そのもの**の位置（`selected_row_probe`）を測り、
-  見出しが見えていなければ寄せる（`reveal_scroll_offset`）。sub-lane の多い Repo の下の方の行でも届く。
+  その行の 1 行目が見えていなければ寄せる（`reveal_scroll_offset`）。sub-lane の多い Repo の下の方の行でも届く。
   最初の描画では寄せない。測れないまま 8 コマ続いたら諦める
 
 ## 行 — 選択中の 1 lane だけ詳しく
@@ -81,13 +82,16 @@ Repo の中は Lead → sub-lane（名前順）。
 | 右 | Atlas アイコン（Lead）→ 状態語 | Atlas アイコン（Lead） |
 | 詳細 | 出さない | now / 状態語 / Board 未読、`Compass`・agent · model・⑂ branch、`Tier`・`~dirty`・`↑↓`・`merged`、session チップ（2 つ以上の時）、操作、稼働中 Subagent の枝、Wire / Local URLs |
 
+- 上の表の Lead は、Repo の行を兼ねる 1 行（sub-lane が無いか畳んでいる時）。sub-lane が見えている間は、
+  Repo の見出し行と Lead の子行に分かれる（下の「sub-lane のツリー」）
 - 名前は Lead が Repo の表示名、sub-lane が session 名（無ければ sub-lane 名）
-- 選択中が sub-lane なら、その親の Lead 行は控えめなまま。Devices 表示中はどの行も選択中にしない
+- 選択中が sub-lane でも、Lead は控えめな子行として子枝の先頭に残る。Devices 表示中はどの行も選択中にしない
 - 操作はピンの割当 / 解除・Wire・Local URLs・再起動。Lead はさらに `+ Sub` と `⏸`、sub-lane は `⋯`（削除の 2 段確認）
 - 選んでも 1 行目の位置と高さは変わらない
-- `#N` は、Lead のどれかがピンを持つ時だけ全 Lead 行に列を空けて dot と幹の X を揃える（`LiveTreeLayout`）。
+- `#N` は、Lead のどれかがピンを持つ時だけ全 Repo の行に列を空けて dot と幹の X を揃える（`LiveTreeLayout`）。
   sub-lane の `#N` はその行の先頭に出す
-- **右クリック**: ピン済みの行の 1 行目で、ピンを外す（session 名の編集中は無効）。割当は選択中の行のピンボタンで
+- **右クリック**: ピン済みの行の 1 行目で、ピンを外す。その行で session 名を編集している間は、入力欄の右クリックで
+  外れないように無効（入力欄の無い見出し行では常に効く）。割当は選択中の行のピンボタンで
   行う（`⌘1–8` と Titlebar のピンはそのまま）
 
 ### 状態語（`quiet_signal`）
@@ -107,9 +111,25 @@ Repo の中は Lead → sub-lane（名前順）。
 
 ### sub-lane のツリー
 
-sub-lane がある Repo は、選択していなくても Lead 行の真下に 1px の枝（`├` / `╰`）で並べる。Lead 行のシェブロン
-（展開中はホバー時だけ、畳んでいる間は隠れた本数を添えて常に出す）で畳める。sub-lane が選択中か
-`needs_you` の間は、畳んでいても必ず開き、畳めないのでシェブロンも出さない（`subs_view` の `ForcedOpen`）。
+sub-lane がある Repo は、選択していなくても 1px の枝（`├` / `╰`）で開いて見せる。開いている間は、親行を
+Repo の見出しに譲り、Lead を子枝の先頭に並べる（`is_split_tree`。mako 裁定 2026-12-24「Q2は２で」。
+sub-lane を選んだ時に Lead が消えたように見えたため）。
+
+```text
+#1 ● [icon] Vantage Point ⌄          [Atlas]   ← Repo の見出し行
+   ├─ ◉ 🧭 lead                                ← Lead（選択中ならここに詳細を開く）
+   ├─ ● chat-fork                       run
+   ╰─ ● lanes-pin-lead-fix               W1
+```
+
+- **見出し行**: `#N`（Lead のピン。右クリックで外す）・dot・Repo アイコン・Repo 名・シェブロン・Atlas アイコン。
+  クリックで Lead へ移る。選択の面・リング・詳細・状態語は持たない。dot は Repo の lane のうち最も急ぐ状態
+  （応答待ち → 稼働中 → Repo の状態、`repo_header_presence`）
+- **Lead の子行**: `Compass` と session 名（無ければ `lead`）。`#N` は見出し行にあるので繰り返さない。
+  選択中の詳細・session 名の編集・Subagent の子枝は sub-lane の行と同じ形で、操作は Lead のもの（`+ Sub` / `⏸`）
+- **畳む**: 見出し行のシェブロン（ホバー時だけ見える）で畳むと、Lead の 1 行に戻る。畳んでいる間のシェブロンは、
+  隠れた本数を添えて常に出す。sub-lane が選択中か `needs_you` の間は、畳んでいても必ず開き、畳めないので
+  シェブロンも出さない（`subs_view` の `ForcedOpen`）
 
 Lead の lane がまだ届いていない Repo は「起動中…」の仮の行を出し、`+ Sub` / `⏸` はホバー時に出す。
 
@@ -263,11 +283,11 @@ script の形は `function render(ctx) return { … } end` か `return function(
 |---|---|
 | `state` | `"idle"` / `"working"` / `"needs_you"` / `"paused"` |
 | `sub_count` | その Repo の sub-lane の数 |
-| `active` | 選択中 / フォーカス中か（Workspace ヘッダは常に `true`、Lanes は選択中の lane の行、⌘K は選択中の候補） |
+| `active` | 選択中 / フォーカス中か（Workspace ヘッダは常に `true`、Lanes は Lead が選択中か、⌘K は選択中の候補） |
 | `theme` | `"dark"` / `"light"` |
 | `rhythm` | `{ active, phase }`。`vp-rhythm` が動いている時（稼働中・応答待ちで reduced motion でない）だけ `active = true` と拍の位置 `0.0..1.0`。それ以外・`paused`・⌘K は `active = false, phase = 0.0` |
 
-状態の出どころ: Lanes の Lead 行と Workspace ヘッダはその行 / 表示中の lane（応答待ち → 稼働中 → 待機）、
+状態の出どころ: Lanes の Repo の行（Lead の 1 行 / 見出し行）と Workspace ヘッダは Lead / 表示中の lane（応答待ち → 稼働中 → 待機）、
 `Paused` の行は `paused`、⌘K は候補の状態（停止中の
 Repo は `paused`）。
 
@@ -366,7 +386,7 @@ timer / RAF、Titlebar ピル・`LaneSwitchHud` への表示。Titlebar のピ�
 
 | 面 | 位置 | 一辺 |
 |---|---|---|
-| 稼働リストの Lead 行 / `Paused` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
+| 稼働リストの Repo の行（Lead の 1 行 / 見出し行） / `Paused` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
 | `⌘K` Switcher | root = 図の前 13.5、停止中 = `▶ [icon] Repo 名` 13.5 / sub-lane = 地の前 11 | 固定（13.5 / 11） |
 | `Workspace` ヘッダ | 地クラスタ `Compass → icon → Repo 名` | 11.5 |
 
@@ -394,8 +414,8 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 - GUI の解決は `resolve_lane_custom_session_title`（`crates/vp-app/src/ui/workspace.rs`）。対象は UI で
   今見ている session（セッションチップの切替に連動）で、registry の `title` → Claude Console の明示
   `/rename`（transcript の `customTitle`）の順。ACP などの自動生成タイトルは拾わない
-- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる。sub-lane はセッション名が図、
-  地が Repo の表示名（Lanes では親の Lead 行が Repo を示すので、地は出さない）。Lanes の選択中の行、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
+- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる（Lanes で子枝に並ぶ Lead は、sub-lane と同じくセッション名が図）。sub-lane はセッション名が図、
+  地が Repo の表示名（Lanes では上の見出し行が Repo を示すので、地は出さない）。Lanes の選択中の行、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
 - 変更の入口は 3 つで、どれも daemon の `session_set_title` に流れる（session 省略時は focused）:
   Lanes の選択中の行 / Workspace ヘッダのタイトルのダブルクリック編集（Enter で確定・Escape で破棄、IME 変換中は無視）、
   chat の `/rename <名前>`（engine へは送らない。引数なし・`--clear` で解除）、`vp lane rename`
@@ -406,14 +426,16 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 ### root（Lead）lane の印 — 地側の `Compass`
 
 root（Lead）lane を示す印は `CreoIconName::Compass`（mako 裁定「地側かな」、Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`）。
-どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。Lanes で出すのは選択中の行の詳細だけ。
+どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。Lanes で出すのは、子枝の Lead の
+1 行目（選択によらず）と、選択中の Lead の詳細。
 描画は共通の `render_lead_compass`（`lanes_panel.rs`）。root の判定は `is_sub_lane` の否定（旧 root 名も root）で、
 live lane が無いピン先・切替先はアドレス末尾の lane 名で決める（`lane_target_is_root`）。
 
 | 面 | 置き場所 | サイズ |
 |---|---|---|
 | `⌘K` Switcher の root 候補 | 図の横の地ラベルの先頭（停止中の Repo には出さない） | 10.5px |
-| Lanes の選択中の Lead 行 | 詳細の地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では状態行の先頭 | 10.5px |
+| Lanes の子枝の Lead（sub-lane が見えている時） | 1 行目の dot と session 名の間 | 10.5px |
+| Lanes の選択中の Lead | 詳細の地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では状態行の先頭 | 10.5px |
 | Workspace ヘッダ | ①（地）Repo 名と同じ地クラスタの先頭 | 11px |
 | titlebar の中央ピル・切替 HUD | 地ラベル（Repo 表示名）の先頭。`TitlebarLanePillModel` / `LaneSwitchHudPayload` の `is_root_lane` で決める | 10.5px |
 
@@ -546,3 +568,5 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（行の�
   枠・Selected カード・Atlas のインライン `Actions` ドロワー・子の状態ドットのカプセル・カード上縁の彗星を撤去。
   sub-lane を親の Lead 行に直結し、詳細は選択中の 1 lane だけに。Atlas は兄弟 Repo へ飛ぶポップオーバーになった。
   GPUI 実機での見た目は未確認
+- 2026-12-24: `#1–#8` を帯より優先して先頭に固定し、sub-lane が見えている Repo は見出し行 + Lead の子行に分けた
+  （mem_1CiLSGWs3H64X3p1DbBTeM）。GPUI 実機での見た目は未確認

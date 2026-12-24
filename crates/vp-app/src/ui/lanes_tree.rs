@@ -371,11 +371,11 @@ pub(crate) struct SizedTreeGuide {
     pub(crate) guide: TreeGuide,
 }
 
-/// 稼働リストの横の幾何（calculation の結果）。Lead がピンを持つ Repo が 1 つでもあれば、全 Lead 行の
+/// 稼働リストの横の幾何（calculation の結果）。Lead がピンを持つ Repo が 1 つでもあれば、全 Repo の行の
 /// 行頭に `#N` の列を空けて `PresenceDot` と幹の X を揃える。1 つも無ければ列ごと詰める。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LiveTreeLayout {
-    /// Lead 行の `#N` 列の幅。
+    /// Repo の行（Lead の 1 行 / 見出し行）の `#N` 列の幅。
     pub(crate) lead_pin_w: f32,
 }
 
@@ -391,7 +391,7 @@ impl LiveTreeLayout {
         }
     }
 
-    /// sub-lane を吊るす幹の X = Lead 行の `PresenceDot` の中心。
+    /// sub-lane を吊るす幹の X = Repo の行の `PresenceDot` の中心。
     #[must_use]
     pub(crate) fn trunk_x(self) -> f32 {
         LANE_ROW_PAD_LEFT_PX + self.lead_pin_w + LEAD_DOT_DIAMETER_PX * 0.5
@@ -403,7 +403,7 @@ impl LiveTreeLayout {
         self.trunk_x() + TREE_BRANCH_LEN_PX
     }
 
-    /// Lead 行のタイトル側の文字頭 X（選択中の詳細行もここに揃える）。
+    /// Repo の行のタイトル側の文字頭 X（選択中の詳細行もここに揃える）。
     #[must_use]
     pub(crate) fn lead_text_x(self) -> f32 {
         LANE_ROW_PAD_LEFT_PX + self.lead_pin_w + LEAD_DOT_DIAMETER_PX + DOT_TITLE_GAP_PX
@@ -426,7 +426,7 @@ impl LiveTreeLayout {
         self.level_one(TreeGuide::continuation(continues, self.trunk_x()))
     }
 
-    /// Lead 自身の Subagent の枝（幹は sub-lane と共有）。
+    /// Repo の行を兼ねる Lead の Subagent の枝（子枝の Lead は [`sub_subagent_connector`] を使う）。
     #[must_use]
     pub(crate) fn lead_subagent_connector(self, continues: bool) -> SizedTreeGuide {
         self.level_one(TreeGuide::connector_to(
@@ -458,7 +458,7 @@ pub(crate) fn sub_text_x(pinned: bool) -> f32 {
     LANE_ROW_PAD_LEFT_PX + pin_w + SUB_DOT_DIAMETER_PX + DOT_TITLE_GAP_PX
 }
 
-/// sub-lane の Subagent の枝（sub-lane 行の左端から始まる 2 段目のガター）。
+/// 子枝の lane（Lead / sub-lane）の Subagent の枝（その行の左端から始まる 2 段目のガター）。
 #[must_use]
 pub(crate) fn sub_subagent_connector(pinned: bool, continues: bool) -> SizedTreeGuide {
     let trunk_x = sub_dot_center_x(pinned);
@@ -537,7 +537,7 @@ mod tests {
             }
         );
         assert_eq!(layout.continuation(false).guide, TreeGuide::Spacer);
-        // 後に sub-lane が続く Lead の Subagent は幹を途切れさせない
+        // 後に Subagent が続く間は幹を途切れさせない
         assert!(matches!(
             layout.lead_subagent_connector(true).guide,
             TreeGuide::Tee { .. }

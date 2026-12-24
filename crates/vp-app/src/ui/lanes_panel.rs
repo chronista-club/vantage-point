@@ -1,6 +1,7 @@
 //! Lanes サイドバー（design 97）。今動いている lane の状況確認と、素早い移動のための 2 層:
-//! - ① 稼働リスト: 起動中の全 Repo を 1 本の縦スクロールに並べる。Lead 行の真下に sub-lane をツリーで
-//!   直結し、並びは `Need you` → `稼働中` → `Idle`、帯の中は `#1–#8` → 熱量 → 登録順
+//! - ① 稼働リスト: 起動中の全 Repo を 1 本の縦スクロールに並べる。sub-lane が見えている Repo は
+//!   見出し行の下に Lead → sub-lane をツリーで並べる。並びは `#1–#8` を番号順に固定し、未ピンは
+//!   `Need you` → `稼働中` → `Idle` → 熱量 → 登録順
 //! - ② `Paused` 引き出し（既定は閉）: 停止中の全 Repo
 //!
 //! 詳細を開くのは選択中の 1 lane だけ。ほかは枠なしの 1 行で、右端に状態語だけを出す。
@@ -422,7 +423,7 @@ impl LanesSpatialState {
     }
 }
 
-/// 稼働リストの 1 Repo ぶん（= 並び替えの単位）。Lead 行と、その真下にぶら下がる sub-lane 行。
+/// 稼働リストの 1 Repo ぶん（= 並び替えの単位）。Lead と、同じ塊に並べる sub-lane。
 #[derive(Debug, Clone)]
 pub(crate) struct LiveRepoGroup {
     pub(crate) repo: RepoPaneState,
@@ -589,7 +590,7 @@ pub(crate) fn live_band_of(
     LiveBand::resolve(needs_you, working)
 }
 
-/// 稼働リストの Repo を並べ替える（calculation）。帯 → `#1–#8` → 熱量 → 登録順（[`order_live_repos`]）。
+/// 稼働リストの Repo を並べ替える（calculation）。`#1–#8` → 帯 → 熱量 → 登録順（[`order_live_repos`]）。
 pub(crate) fn order_live_groups(
     groups: Vec<LiveRepoGroup>,
     inputs: &LiveOrderInputs<'_>,
@@ -651,7 +652,7 @@ impl SubsView {
 }
 
 /// sub-lane の行を出すか、畳めるか（calculation）。既定は展開。sub-lane が選択中か `needs_you` の間と、
-/// シェブロンを置く Lead 行が無い間は、手で畳んでいても必ず開く。
+/// Lead が無い（シェブロンを置く行が無い）間は、手で畳んでいても必ず開く。
 #[must_use]
 pub(crate) fn subs_view(
     group: &LiveRepoGroup,
@@ -752,6 +753,32 @@ pub(crate) struct BlockShape {
     add_sub: Option<bool>,
 }
 
+/// Repo の見出し行を立て、Lead を子枝の先頭へ下ろすか（calculation）。sub-lane が見えている間だけ。
+/// `false` なら Lead の 1 行（未着なら仮の行）が Repo の行を兼ねる。
+#[must_use]
+pub(crate) fn is_split_tree(group: &LiveRepoGroup, subs_visible: bool) -> bool {
+    group.lead.is_some() && !group.subs.is_empty() && subs_visible
+}
+
+/// 見出し行の dot の状態（calculation）。Repo の lane のうち最も急ぐもの（応答待ち → 稼働中）、
+/// どれも無ければ Repo の状態。
+#[must_use]
+pub(crate) fn repo_header_presence(group: &LiveRepoGroup, state: &SidebarState) -> PresenceState {
+    if group.is_resuming {
+        return PresenceState::Reconnecting;
+    }
+    let any = |target: PresenceState| {
+        group.lanes().any(|l| {
+            let awaiting = state.awaiting_input.get(&l.address.key()).copied();
+            lane_presence(l, awaiting.unwrap_or(false)) == target
+        })
+    };
+    [PresenceState::Grace, PresenceState::Reconnecting]
+        .into_iter()
+        .find(|p| any(*p))
+        .unwrap_or_else(|| repo_presence(group.repo.state.as_deref()))
+}
+
 /// Repo の塊の高さの署名（calculation）。`active` は選択中の lane（ほかの Repo の lane なら無視する）。
 #[must_use]
 pub(crate) fn block_shape(
@@ -761,7 +788,9 @@ pub(crate) fn block_shape(
     add_sub: Option<bool>,
 ) -> BlockShape {
     BlockShape {
-        rows: 1 + if expanded { group.subs.len() } else { 0 },
+        rows: 1
+            + usize::from(is_split_tree(group, expanded))
+            + if expanded { group.subs.len() } else { 0 },
         active: active
             .filter(|(addr, _)| group.has_lane(Some(addr)))
             .map(|(addr, detail)| (addr.to_string(), detail.clone())),
@@ -4009,6 +4038,14 @@ fn render_pin_number(number: usize, theme: &creo_ui_gpui::CreoTheme) -> AnyEleme
         .into_any_element()
 }
 
+/// ピンの無い Repo の行頭に空ける、`#N` の列。
+fn render_pin_spacer(list: &LiveListCtx<'_>) -> AnyElement {
+    div()
+        .w(logical_px(list.layout.lead_pin_w))
+        .flex_shrink_0()
+        .into_any_element()
+}
+
 /// 行の右端の状態語（枠なしの文字だけ）。
 fn render_quiet_signal(signal: QuietSignal, theme: &creo_ui_gpui::CreoTheme) -> AnyElement {
     let color = match signal.tone {
@@ -4193,14 +4230,15 @@ fn is_repo_stalled(state: &SidebarState, repo_path: &str) -> bool {
 /// lane 行の、Repo の中での位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaneRowRole {
+    /// Repo の行を兼ねる Lead（sub-lane が無いか、畳んでいる）。
     Lead,
+    /// 見出し行の下の、子枝の先頭に置く Lead（[`is_split_tree`]）。後に必ず sub-lane が続く。
+    LeadChild,
     /// sub-lane。`is_last` なら幹をここで折って終える。
-    Sub {
-        is_last: bool,
-    },
+    Sub { is_last: bool },
 }
 
-/// Lead 行の、名前の右に置く開閉シェブロン。畳んでいる間は常に見せ、隠れている本数を添える。
+/// Repo の行の、名前の右に置く開閉シェブロン。畳んでいる間は常に見せ、隠れている本数を添える。
 fn render_subs_toggle(
     group: &LiveRepoGroup,
     expanded: bool,
@@ -4274,13 +4312,12 @@ fn lane_row_aria_label(repo: &str, lane: &str, pin: Option<usize>) -> String {
     }
 }
 
-/// lane 1 本の行。選択中でなければ控えめな 1 行だけ、選択中なら同じ 1 行目の下に詳細を開く。
-/// sub-lane の枝・Subagent の子枝まで含めて 1 つの要素として返す。
-fn render_lane_row(
+/// sub-lane が見えている Repo の見出し行。詳細は開かず、選択の面もまとわない（選択中の表示は子の行が持つ）。
+/// クリックで Lead へ移る。
+fn render_repo_header_row(
     shell: &VpShell,
     group: &LiveRepoGroup,
-    lane: &LaneInfo,
-    role: LaneRowRole,
+    lead: &LaneInfo,
     subs: SubsView,
     list: &LiveListCtx<'_>,
     cx: &mut Context<VpShell>,
@@ -4288,8 +4325,139 @@ fn render_lane_row(
     let theme = cx.creo_theme();
     let repo = &group.repo;
     let repo_path = repo.path.clone();
+    let addr = lead.address.key();
+    let state = &shell.ui.sidebar_state;
+    let unread = &shell.ui.wire_unread_counts;
+    let lead_active = list.active_address == Some(addr.as_str());
+    let needs_you = group.lanes().any(|l| is_lane_needs_you(state, unread, l));
+    let working = group.lanes().any(|l| {
+        is_lane_working(l) || !running_subagents_of_lane(l, &shell.ui.chat_models).is_empty()
+    });
+    let neon = lane_neon(false, needs_you, 0);
+    let title_color = to_rgba(theme.text_secondary).alpha(neon.title_alpha());
+    let badge = shell.repo_badge(&repo_path);
+    let name = badge.display_name(&repo.name);
+    let pin = pin_number_of_target(list.pins, &repo_path, &addr);
+    let hover_group = SharedString::from(format!("lane-row-group-{repo_path}"));
+    let hover_bg = to_rgba(theme.surface_bg_emphasis).alpha(ROW_HOVER_BG_ALPHA);
+    let aria_label = lane_row_aria_label(&name, &lead.address.name, pin);
+
+    let mut main = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(DOT_TITLE_GAP_PX))
+        .child(render_lane_presence_dot(
+            SharedString::from(format!("lane-repo-dot-{repo_path}")),
+            repo_header_presence(group, state),
+            LEAD_DOT_DIAMETER_PX,
+            neon,
+            &theme,
+        ))
+        .children(repo_icon_element(
+            &badge,
+            compact_figure_repo_icon_px(list.metrics.repo_icon_size),
+            title_color,
+            &lane_repo_icon_ctx(
+                shell,
+                &theme,
+                &repo_path,
+                lead,
+                is_lane_needs_you(state, unread, lead),
+                lead_active,
+                list.tuning,
+            ),
+        ))
+        .child(row_title(name, title_color));
+    if subs.is_toggleable() {
+        main = main.child(render_subs_toggle(group, true, hover_group.clone(), cx));
+    }
+    let click_repo = repo_path.clone();
+    let click_addr = addr.clone();
+    let mut row = div()
+        .id(SharedString::from(format!("lane-repo-{repo_path}")))
+        .role(Role::Button)
+        .aria_label(SharedString::from(aria_label))
+        .group(hover_group.clone())
+        .relative()
+        .w_full()
+        .min_w_0()
+        .h(logical_px(LANE_ROW_HEIGHT_PX))
+        .pl(logical_px(LANE_ROW_PAD_LEFT_PX))
+        .rounded(logical_px(tokens::RADIUS_S))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+            shell
+                .lanes_panel
+                .spatial
+                .borrow_mut()
+                .cancel_pending_focus();
+            shell.select_lane(click_repo.clone(), click_addr.clone(), cx);
+        }))
+        .child(match pin {
+            Some(n) => render_pin_number(n, &theme),
+            None => render_pin_spacer(list),
+        })
+        .child(main)
+        .child(render_repo_atlas_button(
+            shell,
+            repo,
+            lead_active,
+            hover_group,
+            list,
+            cx,
+        ))
+        .child(render_tree_stub_overlay(
+            0.0,
+            list.layout.trunk_x(),
+            (LANE_ROW_HEIGHT_PX + LEAD_DOT_DIAMETER_PX) * 0.5 + 1.0,
+            TreeGuideStyle::for_branch(
+                &theme,
+                list.tuning,
+                BranchFlags {
+                    is_active: false,
+                    is_working: working,
+                    is_needs_you: needs_you,
+                },
+                CHILD_STUB_DELAY_BEATS,
+            ),
+        ));
+    if pin.is_some() {
+        let target = PinLaneTarget {
+            path: repo_path,
+            address: addr,
+        };
+        row = row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |shell, _ev, _win, cx| {
+                cx.stop_propagation();
+                shell.clear_midi_pin_target(&target, cx);
+            }),
+        );
+    }
+    row.into_any_element()
+}
+
+/// lane 1 本の行。選択中でなければ控えめな 1 行だけ、選択中なら同じ 1 行目の下に詳細を開く。
+/// sub-lane の枝・Subagent の子枝まで含めて 1 つの要素として返す。
+fn render_lane_row(
+    shell: &VpShell,
+    group: &LiveRepoGroup,
+    lane: &LaneInfo,
+    role: LaneRowRole,
+    list: &LiveListCtx<'_>,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let theme = cx.creo_theme();
+    let repo = &group.repo;
+    let repo_path = repo.path.clone();
     let addr = lane.address.key();
-    let is_lead = role == LaneRowRole::Lead;
+    // Repo の行を兼ねるか（Repo 名・アイコン・Atlas ボタン・`#N` の列を持つ）
+    let is_repo_row = role == LaneRowRole::Lead;
     let is_active = list.active_address == Some(addr.as_str());
     let state = &shell.ui.sidebar_state;
     let awaiting = state.awaiting_input.get(&addr).copied().unwrap_or(false);
@@ -4308,7 +4476,9 @@ fn render_lane_row(
     } else {
         to_rgba(theme.text_secondary).alpha(neon.title_alpha())
     };
-    let pin = pin_number_of_target(list.pins, &repo_path, &addr);
+    // 子枝の Lead の `#N` は見出し行が出す
+    let pin = pin_number_of_target(list.pins, &repo_path, &addr)
+        .filter(|_| role != LaneRowRole::LeadChild);
     let custom_title = super::workspace::resolve_lane_custom_session_title(
         lane,
         &shell.ui_focused_session,
@@ -4318,7 +4488,6 @@ fn render_lane_row(
         .clone()
         .unwrap_or_else(|| lane.address.name.clone());
     let hover_group = SharedString::from(format!("lane-row-group-{addr}"));
-    let has_children_below = is_lead && subs.is_visible() && !group.subs.is_empty();
 
     // ── 1 行目（選択の有無で位置も高さも変わらない） ──
     let mut line = div()
@@ -4330,7 +4499,7 @@ fn render_lane_row(
         .items_center();
     line = match pin {
         Some(n) => line.child(render_pin_number(n, &theme)),
-        None if is_lead => line.child(div().w(logical_px(list.layout.lead_pin_w)).flex_shrink_0()),
+        None if is_repo_row => line.child(render_pin_spacer(list)),
         None => line,
     };
     let mut main = div()
@@ -4346,7 +4515,7 @@ fn render_lane_row(
             } else {
                 lane_presence(lane, awaiting)
             },
-            if is_lead {
+            if is_repo_row {
                 LEAD_DOT_DIAMETER_PX
             } else {
                 SUB_DOT_DIAMETER_PX
@@ -4355,8 +4524,8 @@ fn render_lane_row(
             &theme,
         ));
     let editable =
-        is_active.then(|| render_editable_title(shell, &addr, lane_label.clone(), is_lead, cx));
-    if is_lead {
+        is_active.then(|| render_editable_title(shell, &addr, lane_label.clone(), is_repo_row, cx));
+    if is_repo_row {
         let badge = shell.repo_badge(&repo_path);
         main = main
             .children(repo_icon_element(
@@ -4375,22 +4544,21 @@ fn render_lane_row(
             ))
             .child(row_title(badge.display_name(&repo.name), title_color))
             .children(editable);
-        if !group.subs.is_empty() && subs.is_toggleable() {
-            main = main.child(render_subs_toggle(
-                group,
-                subs.is_visible(),
-                hover_group.clone(),
-                cx,
-            ));
+        // sub-lane が見えている間は見出し行がこの行に代わるので、ここに来るのは畳んでいる時だけ
+        if !group.subs.is_empty() {
+            main = main.child(render_subs_toggle(group, false, hover_group.clone(), cx));
         }
     } else {
+        if role == LaneRowRole::LeadChild {
+            main = main.child(render_lead_compass(10.5, 1.0, &theme));
+        }
         main = match editable {
             Some(el) => main.child(el),
             None => main.child(row_title(lane_label.clone(), title_color)),
         };
     }
     line = line.child(main);
-    if is_lead {
+    if is_repo_row {
         line = line.child(render_repo_atlas_button(
             shell,
             repo,
@@ -4459,39 +4627,42 @@ fn render_lane_row(
         row.hover(move |s| s.bg(hover_bg))
     };
 
-    // ── dot の真下から子（sub-lane / Subagent）へ下ろす幹 ──
+    // ── dot の真下から Subagent へ下ろす幹（sub-lane への幹は見出し行が下ろす） ──
     let show_subagents = is_active && !subagents.is_empty();
-    if has_children_below || show_subagents {
-        let (dot_x, dot_diameter) = if is_lead {
+    if show_subagents {
+        let (dot_x, dot_diameter) = if is_repo_row {
             (list.layout.trunk_x(), LEAD_DOT_DIAMETER_PX)
         } else {
             (sub_dot_center_x(pin.is_some()), SUB_DOT_DIAMETER_PX)
-        };
-        let flags = if !show_subagents {
-            BranchFlags {
-                is_active: false,
-                is_working: working,
-                is_needs_you: needs_you,
-            }
-        } else {
-            subagent_stub_flags(needs_you)
         };
         row = row.child(render_tree_stub_overlay(
             0.0,
             dot_x,
             (LANE_ROW_HEIGHT_PX + dot_diameter) * 0.5 + 1.0 + dot_ring_stub_drop(neon),
-            TreeGuideStyle::for_branch(&theme, list.tuning, flags, CHILD_STUB_DELAY_BEATS),
+            TreeGuideStyle::for_branch(
+                &theme,
+                list.tuning,
+                subagent_stub_flags(needs_you),
+                CHILD_STUB_DELAY_BEATS,
+            ),
         ));
     }
     if is_active {
-        let text_x = if is_lead {
+        let text_x = if is_repo_row {
             list.layout.lead_text_x()
         } else {
             sub_text_x(pin.is_some())
         };
         row = row
             .child(render_lane_detail(
-                shell, group, lane, status, is_lead, text_x, list, cx,
+                shell,
+                group,
+                lane,
+                status,
+                !matches!(role, LaneRowRole::Sub { .. }),
+                text_x,
+                list,
+                cx,
             ))
             .child(selected_row_probe(shell, &repo_path, &addr));
     }
@@ -4507,9 +4678,14 @@ fn render_lane_row(
             },
         )
     };
-    let gutter = match role {
+    // 幹に吊るす行なら、最後の子か
+    let last_child = match role {
         LaneRowRole::Lead => None,
-        LaneRowRole::Sub { is_last } => Some(branch(
+        LaneRowRole::LeadChild => Some(false),
+        LaneRowRole::Sub { is_last } => Some(is_last),
+    };
+    let gutter = last_child.map(|is_last| {
+        branch(
             list.layout.sub_connector(is_last),
             BranchFlags {
                 is_active,
@@ -4517,8 +4693,8 @@ fn render_lane_row(
                 is_needs_you: needs_you,
             },
             ROW_BRANCH_DELAY_BEATS,
-        )),
-    };
+        )
+    });
     let mut block = div()
         .w_full()
         .min_w_0()
@@ -4535,14 +4711,13 @@ fn render_lane_row(
             ..BranchFlags::default()
         };
         let delay = subagent_branch_delay_beats(idx);
-        let gutters = match role {
-            LaneRowRole::Lead => vec![branch(
-                list.layout
-                    .lead_subagent_connector(idx < last_idx || has_children_below),
+        let gutters = match last_child {
+            None => vec![branch(
+                list.layout.lead_subagent_connector(idx < last_idx),
                 flags,
                 delay,
             )],
-            LaneRowRole::Sub { is_last } => vec![
+            Some(is_last) => vec![
                 render_sized_tree_gutter(
                     list.layout.continuation(!is_last),
                     TreeGuideStyles::uniform(base_style),
@@ -4606,12 +4781,12 @@ fn selected_row_probe(shell: &VpShell, repo_path: &str, addr: &str) -> AnyElemen
     .into_any_element()
 }
 
-/// 選択中の行の session 名（ダブルクリックで編集）。Lead では Repo 名の隣に地トーンで添える。
+/// 選択中の行の session 名（ダブルクリックで編集）。Repo の行を兼ねる Lead では、Repo 名の隣に地トーンで添える。
 fn render_editable_title(
     shell: &VpShell,
     addr: &str,
     label: String,
-    is_lead: bool,
+    beside_repo_name: bool,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     use super::session_title_edit::{TitleEditSurface, is_title_edit_click};
@@ -4622,13 +4797,13 @@ fn render_editable_title(
     let edit_addr = addr.to_string();
     let title = row_title(
         label,
-        to_rgba(if is_lead {
+        to_rgba(if beside_repo_name {
             theme.text_tertiary
         } else {
             theme.text_primary
         }),
     );
-    let title = if is_lead {
+    let title = if beside_repo_name {
         title.text_size(logical_px(10.5))
     } else {
         title
@@ -4947,7 +5122,8 @@ fn render_lane_actions(
     actions
 }
 
-/// 稼働リストの 1 Repo: Lead 行と、その真下にツリーで直結した sub-lane 行。
+/// 稼働リストの 1 Repo。sub-lane が見えていれば見出し行の下に Lead → sub-lane を枝で並べ、
+/// そうでなければ Lead の 1 行だけ。
 fn render_live_repo_block(
     shell: &VpShell,
     group: &LiveRepoGroup,
@@ -4962,15 +5138,27 @@ fn render_live_repo_block(
         &shell.ui.sidebar_state,
         &shell.ui.wire_unread_counts,
     );
-    let mut block = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .child(match group.lead.as_ref() {
-            Some(lead) => render_lane_row(shell, group, lead, LaneRowRole::Lead, subs, list, cx),
-            None => render_pending_lead_row(shell, group, list, cx),
-        });
+    let mut block =
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(match group.lead.as_ref() {
+                Some(lead) if is_split_tree(group, subs.is_visible()) => vec![
+                    render_repo_header_row(shell, group, lead, subs, list, cx),
+                    render_lane_row(shell, group, lead, LaneRowRole::LeadChild, list, cx),
+                ],
+                Some(lead) => vec![render_lane_row(
+                    shell,
+                    group,
+                    lead,
+                    LaneRowRole::Lead,
+                    list,
+                    cx,
+                )],
+                None => vec![render_pending_lead_row(shell, group, list, cx)],
+            });
     if shell.lanes_panel.add_sub_repo.as_deref() == Some(path.as_str()) {
         let theme = cx.creo_theme();
         let continues = subs.is_visible() && !group.subs.is_empty();
@@ -5001,7 +5189,6 @@ fn render_live_repo_block(
                 LaneRowRole::Sub {
                     is_last: idx == last,
                 },
-                subs,
                 list,
                 cx,
             ));
@@ -6946,7 +7133,7 @@ mod tests {
     }
 
     #[test]
-    fn live_order_is_needs_you_then_working_then_idle_with_pins_first_inside_a_band() {
+    fn live_order_is_fixed_pins_then_needs_you_then_working_then_idle() {
         let mut state = SidebarState::default();
         for name in [
             "idle-pin", "idle-hot", "idle-a", "idle-b", "busy", "busy-pin", "ready", "asking",
@@ -6972,10 +7159,11 @@ mod tests {
         assert_eq!(
             ordered(&state, &unread, &pins, &[("idle-hot", 5.0), ("ready", 1.0)]),
             [
-                "sub-asks", "asking", // Need you（#3 → 未ピン）
-                "busy-pin", "ready", "busy", // 稼働中（#5 → 熱量）
-                "idle-pin", "idle-hot", "idle-a",
-                "idle-b", // Idle（#1 → 熱量 → 登録順）
+                "idle-pin", "sub-asks",
+                "busy-pin", // #1 → #3 → #5（帯に左右されない）
+                "asking",   // Need you
+                "ready", "busy", // 稼働中（熱量）
+                "idle-hot", "idle-a", "idle-b", // Idle（熱量 → 登録順）
             ]
         );
     }
@@ -7160,6 +7348,56 @@ mod tests {
             block_shape(&g, true, Some(("a/lane/x", &two_chips)), None),
             on_x
         );
+    }
+
+    #[test]
+    fn lead_moves_under_the_repo_header_only_while_sub_lanes_are_visible() {
+        let mut state = SidebarState::default();
+        add_repo(&mut state, "a", &["lead", "x", "y"]);
+        add_repo(&mut state, "solo", &["lead"]);
+        add_repo(&mut state, "orphan", &["x"]);
+        let live = partition_repos_and_lanes(&state, &LanesSpatialState::new()).live;
+        let [a, solo, orphan] = &live[..] else {
+            panic!("3 repos")
+        };
+        let rows = |g, visible| block_shape(g, visible, None, None).rows;
+        // 見出し + Lead の子行 + sub-lane 2 本
+        assert!(is_split_tree(a, true));
+        assert_eq!(rows(a, true), 4);
+        // 畳めば Lead の 1 行だけ
+        assert!(!is_split_tree(a, false));
+        assert_eq!(rows(a, false), 1);
+        // sub-lane が無い Repo は常に 1 行
+        assert!(!is_split_tree(solo, true));
+        assert_eq!(rows(solo, true), 1);
+        // Lead が届いていない Repo は仮の行 + sub-lane
+        assert!(!is_split_tree(orphan, true));
+        assert_eq!(rows(orphan, true), 2);
+    }
+
+    #[test]
+    fn repo_header_dot_shows_the_most_urgent_lane() {
+        let mut state = SidebarState::default();
+        add_repo(&mut state, "a", &["lead", "x"]);
+        let presence = |state: &SidebarState, resuming| {
+            let mut group = partition_repos_and_lanes(state, &LanesSpatialState::new())
+                .live
+                .remove(0);
+            group.is_resuming = resuming;
+            repo_header_presence(&group, state)
+        };
+        assert_eq!(presence(&state, false), PresenceState::Online);
+        assert_eq!(presence(&state, true), PresenceState::Reconnecting);
+        lane_mut(&mut state, "a", "lead").sessions = serde_json::from_value(serde_json::json!({
+            "root": 1, "focused": 1, "sessions": [
+                {"key": 1, "agent": "claude", "mode": "gui", "progress": {"phase": "working", "error": false}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(presence(&state, false), PresenceState::Reconnecting);
+        // 応答待ちは、どの lane でも稼働中より先
+        state.awaiting_input.insert("a/lane/x".into(), true);
+        assert_eq!(presence(&state, false), PresenceState::Grace);
     }
 
     #[test]
