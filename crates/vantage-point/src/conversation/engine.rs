@@ -290,6 +290,18 @@ impl ChatHost {
         }
     }
 
+    /// replay の後に配り直す、走っている shell。
+    pub fn running_shell_events(&self) -> Vec<ConversationEvent> {
+        match self {
+            ChatHost::Claude(h) => h.shells().events(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn has_background_shell(&self) -> bool {
+        matches!(self, ChatHost::Claude(h) if h.shells().any_in_background())
+    }
+
     pub fn acp_config(&self) -> Option<super::acp_config::AcpConfigView> {
         match self {
             ChatHost::Grok(h)

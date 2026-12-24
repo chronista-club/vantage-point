@@ -1136,6 +1136,19 @@ impl LanePool {
             .unwrap_or_default()
     }
 
+    /// 走っている shell（始まった順）。engine が居なければ空。
+    pub(crate) fn chat_running_shells(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+    ) -> Vec<crate::conversation::ConversationEvent> {
+        self.chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .map(|slot| slot.host.running_shell_events())
+            .unwrap_or_default()
+    }
+
     /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
     pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
         if let Some(link) = self
@@ -1804,6 +1817,10 @@ impl LanePool {
             .filter(|(_, slot)| {
                 // 活動時刻だけで判定すると無音の長い tool 実行中の engine を殺すので turn を先に見る。
                 if slot.turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                // 背景の shell は turn の外で無音のまま走る。engine を落とすと結果を受け取る相手が居なくなる。
+                if slot.host.has_background_shell() {
                     return false;
                 }
                 // 活動未観測（0）はまだ暇と決めない（u64 の 0 を「大昔」に化けさせない）。

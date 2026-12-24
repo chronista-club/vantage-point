@@ -124,6 +124,10 @@ pub(crate) fn current_with_tool(chat: &ChatState) -> (Option<Activity>, Option<&
     if !chat.is_streaming {
         return (None, None);
     }
+    // 本文を出さない思考は、token の概算だけが届く。
+    if chat.claude_live.is_thinking() {
+        return (Some(Activity::Thinking), None);
+    }
     // 子の開始行と完了済みの並列ツールを飛ばす。前の思考断片は再表示しない。
     if matches!(
         chat.current_turn_items().next(),

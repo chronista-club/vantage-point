@@ -18,6 +18,7 @@ use crate::repo::unison_server::dispatch_repo_method;
 /// `/rename X` という発話には title frame だけを返す。
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$*" in *--input-format*) ;; *) exit 1 ;; esac
+printf '%s' "$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" > '@DIR@/bg-ceiling'
 frame() { printf '{"type":"system","subtype":"session_title_changed","title":"%s","session_id":"s"}\n' "$1"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '@DIR@/stdin.log'
@@ -50,6 +51,12 @@ while IFS= read -r line; do
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
     *'"subtype":"file_suggestions"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"suggestions":[{"path":"src/"},{"path":"docs/a b.md"}],"cwd":"/x"}}}\n' "$rid" ;;
+    *'"subtype":"get_task_output","task_id":"gone"'*)
+      printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"get_task_output: no shell or Monitor task with that task_id in this session"}}\n' "$rid" ;;
+    *'"subtype":"get_task_output"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"output":"cut\\nline 9\\n\\u001b[31mred\\u001b[0m\\n","total_bytes":1248907,"truncated":true,"task_id":"b1"}}}\n' "$rid" ;;
+    *'"subtype":"stop_task"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid" ;;
     *'"subtype":"mcp_status"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"mcpServers":[{"name":"db","status":"failed","error":"ENOENT","config":{"env":{"TOKEN":"s3cret"}},"scope":"user"}]}}}\n' "$rid" ;;
     *'"serverName":"nope"'*)
@@ -144,7 +151,8 @@ impl Rig {
                 ChatEngineSlot {
                     host: ChatHost::Claude(host),
                     pump,
-                    last_event_at: Default::default(),
+                    // 0 は「活動未観測」で、寝かせる対象にならない。
+                    last_event_at: Arc::new(1.into()),
                     turn_active: Default::default(),
                 },
             );
@@ -839,6 +847,117 @@ async fn file_suggestions_and_mcp_reach_the_live_host() {
     assert!(err.contains("Server not found"), "CLI の理由を返す: {err}");
 }
 
+fn shell_started(id: &str, backgrounded: bool) -> Value {
+    json!({"type": "system", "subtype": "task_started", "task_id": id, "tool_use_id": format!("toolu_{id}"),
+        "description": format!("job {id}"), "is_backgrounded": backgrounded, "task_type": "local_bash"})
+}
+
+fn shell_ended(id: &str, status: &str) -> Value {
+    json!({"type": "system", "subtype": "task_notification", "task_id": id,
+        "tool_use_id": format!("toolu_{id}"), "status": status, "summary": "done", "duration_ms": 5})
+}
+
+/// 走っている shell は transcript に無いので、開き直した client に今の形で配り直す。
+#[tokio::test]
+async fn running_shells_are_redelivered_after_replay_and_finished_ones_are_not() {
+    let rig = Rig::new("shells").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(
+        &rig,
+        &[
+            shell_started("b1", false),
+            json!({"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"is_backgrounded": true}}),
+            shell_started("b2", true),
+            shell_ended("b2", "completed"),
+        ],
+    )
+    .await;
+    while feed.next("shell_task").await["event"]["status"] != "completed" {}
+    for conversation in [None, Some("no-such-transcript")] {
+        session_registry::set_conversation("shells", "lead", "claude", 1, conversation).unwrap();
+        rig.call("conversation_demand_start", json!({"session": 1}))
+            .await;
+        feed.next("replay_end").await;
+        let mut shells = Vec::new();
+        while let Ok((_, message)) = feed.0.try_recv() {
+            let event = serde_json::to_value(message).unwrap()["event"].clone();
+            if event["kind"] == "shell_task" {
+                shells.push(event);
+            }
+        }
+        assert_eq!(
+            shells,
+            [
+                json!({"kind": "shell_task", "task_id": "b1", "tool_use_id": "toolu_b1",
+                "status": "running", "description": "job b1", "backgrounded": true})
+            ],
+            "conversation={conversation:?}"
+        );
+    }
+}
+
+/// 無音の背景 Bash が走る engine を寝かせると、その Bash の結果が失われる。
+#[tokio::test]
+async fn background_shell_keeps_the_idle_engine_awake() {
+    for (frames, dropped) in [
+        (vec![shell_started("b1", true)], vec![]),
+        (
+            vec![shell_started("b1", true), shell_ended("b1", "failed")],
+            vec![1],
+        ),
+    ] {
+        let rig = Rig::new("bg-awake").await;
+        let lines: String = frames.iter().map(|f| format!("{f}\n")).collect();
+        std::fs::write(rig.dir.join("turn.jsonl"), lines).unwrap();
+        // RPC で送ると slot が turn 中になり、shell の有無を見分けられない。
+        let host = rig.spawn_host();
+        let mut events = host.subscribe();
+        host.submit("turn").await.unwrap();
+        for _ in &frames {
+            while !matches!(
+                events.recv().await.unwrap(),
+                crate::conversation::ConversationEvent::ShellTask { .. }
+            ) {}
+        }
+        rig.attach(host, tokio::spawn(async {})).await;
+        let mut pool = rig.state.lane_pool.write().await;
+        assert_eq!(pool.drop_idle_chat_engines(&rig.addr, u64::MAX), dropped);
+    }
+}
+
+#[tokio::test]
+async fn shell_output_and_stop_reach_the_live_host() {
+    let rig = Rig::new("shell-ops").await;
+    rig.start().await;
+    let task = |id: &str| json!({"session": 1, "task_id": id});
+    let output = rig.call("conversation_task_output", task("b1")).await;
+    assert_eq!(
+        output,
+        json!({"output": "line 9\nred\n", "total_bytes": 1248907, "truncated": true}),
+        "切れた先頭行と端末の制御列は落とす"
+    );
+    let err = rig
+        .try_call("conversation_task_output", task("gone"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("no shell"), "CLI の理由を返す: {err}");
+    rig.call("conversation_task_stop", task("b1")).await;
+    assert_eq!(
+        rig.requests("stop_task"),
+        [json!({"subtype": "stop_task", "task_id": "b1"})]
+    );
+    for payload in [json!({"session": 1}), task("")] {
+        assert!(
+            rig.try_call("conversation_task_stop", payload)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(rig.requests("stop_task").len(), 1);
+    let ceiling = std::fs::read_to_string(rig.dir.join("bg-ceiling")).unwrap();
+    assert_eq!(ceiling, crate::conversation::host::BG_WAIT_CEILING_MS);
+}
+
 #[tokio::test]
 async fn queries_validate_and_never_wake_a_sleeping_engine() {
     let rig = Rig::new("asleep").await;
@@ -851,6 +970,14 @@ async fn queries_validate_and_never_wake_a_sleeping_engine() {
         ("conversation_file_suggestions", json!({"session": 1})),
         ("conversation_file_suggestions", json!({"query": "x"})),
         ("conversation_mcp_reconnect", json!({"session": 1})),
+        (
+            "conversation_task_output",
+            json!({"session": 1, "task_id": "b1"}),
+        ),
+        (
+            "conversation_task_stop",
+            json!({"session": 1, "task_id": "b1"}),
+        ),
         (
             "conversation_mcp_toggle",
             json!({"session": 1, "server": "db"}),
@@ -1030,4 +1157,81 @@ async fn real_cli_answers_the_control_requests_we_depend_on() {
     assert_eq!(status().await, "failed");
     handle.mcp_toggle("vp-broken", false).await.unwrap();
     assert_eq!(status().await, "disabled");
+}
+
+/// 実 CLI との契約（背景 Bash）。安い model で turn を 1 回起こす。
+#[tokio::test]
+#[ignore = "requires claude CLI and login"]
+async fn real_cli_background_bash_is_tracked_read_and_stopped() {
+    use crate::conversation::ConversationEvent as E;
+    use crate::conversation::claude_settings::ClaudeSettings;
+    let _state = crate::test_env::state_dir_async().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = ClaudeHost::spawn(ClaudeHostConfig {
+        cwd: dir.path().to_string_lossy().into_owned(),
+        repo: "real-cli-shell".into(),
+        lane: "lead".into(),
+        lane_label: "lead".into(),
+        session_key: 1,
+        resume_session_id: None,
+        settings: ClaudeSettings {
+            model: Some("haiku".into()),
+            ..Default::default()
+        },
+        claude_cli_path: None,
+    })
+    .unwrap();
+    let mut events = host.subscribe();
+    let mut next = async |want: &dyn Fn(&E) -> bool| {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if want(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("event が届かない")
+    };
+    host.submit(
+        "Use Bash with run_in_background=true to run exactly: echo vp-probe; sleep 60 — then reply OK without waiting.",
+    )
+    .await
+    .unwrap();
+    next(&|e| matches!(e, E::EngineStatus { status: Some(s) } if s == "requesting")).await;
+    let started = next(&|e| {
+        matches!(
+            e,
+            E::ShellTask {
+                backgrounded: Some(true),
+                ..
+            }
+        )
+    })
+    .await;
+    let E::ShellTask { task_id, .. } = started else {
+        unreachable!()
+    };
+    next(&|e| {
+        matches!(
+            e,
+            E::TurnOutcome {
+                duration_ms: Some(_),
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(host.shells().any_in_background());
+    let handle = host.config_handle();
+    let output = handle.task_output(&task_id).await.unwrap();
+    assert!(output.output.contains("vp-probe"), "{output:?}");
+    handle.stop_task(&task_id).await.unwrap();
+    next(
+        &|e| matches!(e, E::ShellTask { status, duration_ms: Some(_), .. } if status == "stopped"),
+    )
+    .await;
+    assert!(!host.shells().any_in_background());
+    assert!(handle.task_output("nope").await.is_err());
 }

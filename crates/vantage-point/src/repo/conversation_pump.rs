@@ -528,6 +528,8 @@ impl ReplayTap {
 }
 
 /// `SessionInit` は eager resume で live 再発火するので記録しない（二重化）。replay マーカーも記録すると二重 clear になる。
+/// 今だけの表示（`NowLine` / `EngineStatus` / `ThinkingTokens` / `TurnOutcome` / `ShellTask` など）も記録しない。
+/// 再生すると、終わったことを今のこととして見せる。
 fn tap_event(base: &Path, tap: &ReplayLogTap, pending: &mut String, event: &ConversationEvent) {
     match event {
         ConversationEvent::MessageChunk { text } => pending.push_str(text),
@@ -949,6 +951,15 @@ mod tests {
                 message: "transient".to_string(),
             },
         );
+        for volatile in [
+            serde_json::json!({"kind": "engine_status", "status": "requesting"}),
+            serde_json::json!({"kind": "thinking_tokens", "estimated_tokens": 9}),
+            serde_json::json!({"kind": "turn_outcome", "duration_ms": 5}),
+            serde_json::json!({"kind": "shell_task", "task_id": "b1", "status": "running"}),
+        ] {
+            let event = serde_json::from_value(volatile).unwrap();
+            tap_event(tmp.path(), &tap, &mut pending, &event);
+        }
         assert!(
             replay_log::load_in(tmp.path(), "vp", "root").is_empty(),
             "記録対象が来るまで何も書かれない"

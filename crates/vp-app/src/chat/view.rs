@@ -655,6 +655,7 @@ pub struct ChatUiState {
     pub engine_commands: HashMap<ChatPaneKey, Vec<SlashCommandCandidate>>,
     pub at_mentions: HashMap<ChatPaneKey, super::at_mention::AtMentionState>,
     pub mcp_panes: HashMap<ChatPaneKey, super::mcp_panel::McpPaneState>,
+    pub shell_docks: HashMap<ChatPaneKey, super::claude_tasks::ShellDockState>,
     /// live の候補が無い engine 向けの Skills スキャン結果（ペインごと）。
     pub slash_fallback: HashMap<ChatPaneKey, SlashFallbackCache>,
     /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
@@ -708,6 +709,7 @@ impl Default for ChatUiState {
             engine_commands: HashMap::new(),
             at_mentions: HashMap::new(),
             mcp_panes: HashMap::new(),
+            shell_docks: HashMap::new(),
             slash_fallback: HashMap::new(),
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
@@ -950,6 +952,7 @@ impl ChatUiState {
         self.engine_commands.retain(|(l, s), _| keep(l, *s));
         self.at_mentions.retain(|(l, s), _| keep(l, *s));
         self.mcp_panes.retain(|(l, s), _| keep(l, *s));
+        self.shell_docks.retain(|(l, s), _| keep(l, *s));
         self.slash_fallback.retain(|(l, s), _| keep(l, *s));
         self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
     }
@@ -1151,6 +1154,7 @@ pub(crate) fn render_chat_view(
 
     // 5. Subagent 連動チップ（Rsidebar の Subagents タブを見ていない時だけ）
     let subagent_dock = render_subagent_dock(shell, &chat, cx);
+    let shell_dock = super::claude_tasks::render_shell_dock(shell, lane, session_key, &chat, cx);
 
     // 6. Codex Interactions (unmatched requests) & CodexQueue
     shell
@@ -1208,6 +1212,9 @@ pub(crate) fn render_chat_view(
     }
     if let Some(sd) = subagent_dock {
         root = root.child(sd);
+    }
+    if let Some(sh) = shell_dock {
+        root = root.child(sh);
     }
     if let Some(cd) = codex_dock {
         root = root.child(cd);
@@ -1636,6 +1643,16 @@ fn render_status_header(
                     .variant(CreoPillVariant::Neutral)
                     .size(CreoPillSize::S),
             ),
+        );
+    }
+    if let Some(line) = chat.claude_live.status_line() {
+        left_pills = left_pills.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(format_one_liner(&line, status_max))),
         );
     }
     if let Some(now) =

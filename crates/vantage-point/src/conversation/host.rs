@@ -15,6 +15,7 @@ use super::claude_settings::{
     ClaudeCatalog, ClaudeSettings, commands_changed, normalized_effort,
     normalized_non_default_model, normalized_output_style,
 };
+use super::claude_shells::{RunningShells, ShellOutput};
 use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
@@ -77,6 +78,14 @@ fn fold_in_flight(f: &mut InFlight, out: &super::claude_translate::Ingested) {
 }
 
 pub const RESUME_INTERRUPTED_TURN_ENV: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
+
+/// stdin が閉じた後、`claude -p` が残った背景の仕事を待つ上限（ミリ秒）。
+///
+/// VP は stdin を開いたまま使うので、稼働中の会話には効かない。効くのは daemon が落ちて process が残った
+/// 時だけ。`0`（無制限）にすると、その process がいつまでも居残り得る。
+/// CLI の既定と同じ長さだが、明示した時だけ、予約された起床を待つ間にも上限が掛かる（公式 docs）。
+const BG_WAIT_CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+pub(crate) const BG_WAIT_CEILING_MS: &str = "600000";
 
 #[derive(Debug, Clone)]
 pub struct ClaudeHostConfig {
@@ -171,6 +180,8 @@ pub struct ClaudeHost {
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
     context: ContextLink,
     query_gate: Arc<tokio::sync::Mutex<()>>,
+    // transcript に無いので、GUI 再接続用に保持する。
+    shells: RunningShells,
 }
 
 /// Context の最新値と、取り直しの合図。
@@ -412,6 +423,22 @@ impl ClaudeConfigHandle {
             "subtype": "mcp_toggle", "serverName": server, "enabled": enabled,
         });
         self.query_within(request, MCP_CONNECT_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// 走っている、または終わった shell の出力の末尾。
+    pub async fn task_output(&self, task_id: &str) -> Result<ShellOutput, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "get_task_output", "task_id": task_id }))
+            .await?;
+        ShellOutput::from_response(&response)
+            .ok_or_else(|| "get_task_output の応答に出力がありません".to_string())
+    }
+
+    /// 止まったことは `ShellTask` の event で届く。CLI は存在しない id も成功で受ける。
+    pub async fn stop_task(&self, task_id: &str) -> Result<(), String> {
+        self.query(serde_json::json!({ "subtype": "stop_task", "task_id": task_id }))
             .await
             .map(|_| ())
     }
@@ -676,6 +703,10 @@ impl ClaudeHost {
         // daemon から起動する GUI engine には user の shell env が届かないため、hook 有効化を明示する。
         cmd.env(crate::repo::agent_spawner::CLAUDE_FUNCTION_HOOKS_ENV, "1");
         cmd.env(RESUME_INTERRUPTED_TURN_ENV, "1");
+        // 利用者が daemon の環境で決めた値は変えない。
+        if std::env::var_os(BG_WAIT_CEILING_ENV).is_none() {
+            cmd.env(BG_WAIT_CEILING_ENV, BG_WAIT_CEILING_MS);
+        }
         if !config.cwd.is_empty() {
             cmd.current_dir(&config.cwd);
         }
@@ -804,6 +835,8 @@ impl ClaudeHost {
         let pump_session_init = session_init.clone();
         let pump_title = title.clone();
         let pump_context = context.clone();
+        let shells = RunningShells::default();
+        let pump_shells = shells.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -851,6 +884,7 @@ impl ClaudeHost {
                 // 配信済みだが tail に無い増分を replay が取りこぼさないよう、tail を broadcast より先に更新する。
                 fold_in_flight(&mut pump_in_flight.lock().expect("in_flight lock"), &out);
                 for mut event in out.events {
+                    pump_shells.observe(&event);
                     if let ConversationEvent::SessionInit {
                         session_id,
                         command_docs,
@@ -908,6 +942,7 @@ impl ClaudeHost {
             }
             pump_in_flight.lock().expect("in_flight lock").reset();
             pump_pending.lock().clear();
+            pump_shells.clear();
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
             // 通知を止めないよう 100ms で打ち切る（drain task は終了までログを読み続ける）。
             let _ =
@@ -944,6 +979,7 @@ impl ClaudeHost {
             session_init,
             context,
             query_gate: Arc::default(),
+            shells,
         };
         // 休眠中に VP で変えた名前を渡す。
         host.config_handle().spawn_title_sync();
@@ -1043,6 +1079,10 @@ impl ClaudeHost {
     /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。
     pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
         self.pending_permissions.events()
+    }
+
+    pub(crate) fn shells(&self) -> &RunningShells {
+        &self.shells
     }
 
     /// 待っていない `request_id`（ほかの client が回答済み・取り消し済み・未知）は Err。

@@ -1,8 +1,8 @@
-# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP
+# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP・状態と背景 Bash
 
 > **Status**: Draft
-> **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`、`mem_1Ci62rUYVfY2SnLLxUaKfJ`
-> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `mcp_panel.rs` / `slash.rs` / `engine_strip.rs`）
+> **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`、`mem_1Ci62rUYVfY2SnLLxUaKfJ`、`mem_1Ci62rZQwNYKNzB2GSXaXG`
+> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/conversation/claude_shells.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `claude_tasks.rs` / `mcp_panel.rs` / `slash.rs` / `engine_strip.rs`）
 
 ## Abstract
 
@@ -147,6 +147,54 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   server（失敗・要ログイン）を先に並べ、操作は pane ごとに 1 つずつ。操作の後は成否によらず取り直す。
 - 再接続の待ちは CLI の 30 秒を上回る 40 秒（GUI は 45 秒）。ログインは扱わない（Console の `/mcp` で行う）。
 
+### 9. いまの状態と turn の結果
+
+共有語彙（`vendor/agent-chat`）の `EngineStatus` / `ThinkingTokens` / `TurnOutcome` で運ぶ。元の行は 2.1.355 で実測。
+
+| 行 | 実測 |
+|---|---|
+| `system` / `status` | `status` は `requesting`（API 要求ごと）、`compacting`（`/compact`）、`null`（圧縮の終わり、permission mode の変更時） |
+| `system` / `thinking_tokens` | `estimated_tokens`（累計）と `estimated_tokens_delta`。API 要求ごとに数え直す |
+| `result` | `terminal_reason`（通常は `completed`、tool の途中で停止すると `aborted_tools`、`/compact` では無い）、`stop_reason`、`duration_ms`、`permission_denials[]`（`tool_name` / `tool_use_id` / `tool_input`） |
+| `keep_alive` | `{"type":"keep_alive"}` だけの行。stdin を閉じて背景 Bash を待つ間に 30 秒ごとに届いた。静かに捨てる |
+
+- どれも揮発の表示で、replay log に記録しない（再生すると、終わったことを今のこととして見せる）。
+- `permission_denials` の `tool_input` は秘密値を含み得るので運ばない。
+- Status 行は、思考の概算 → 状態 → 直前の turn の要約（所要時間・拒否した tool・通常と違う終わり方）の順に 1 つだけ出す。
+  要約は次の turn が動き出したら消す。
+- 本文を出さない思考でも `thinking_tokens` は届くので、活動語を `thinking` にする。
+
+### 10. 背景 Bash
+
+背景の Bash は `system` の `task_*` 行で届き、共有語彙の `ShellTask` で運ぶ（2.1.355 で実測）。
+
+| 行 | 実測 |
+|---|---|
+| `task_started` | `task_id` / `tool_use_id` / `description` / `is_backgrounded` / `task_type: "local_bash"`。subagent は `task_type: "local_agent"` と `subagent_type` を持つ。`Monitor` も `local_bash` |
+| `task_updated` | `patch` だけ。`{"status":"completed" / "failed" / "killed","end_time":…}`、前景から背景へ移った時は `{"is_backgrounded":true}`。種別は持たない |
+| `task_notification` | `status`（`completed` / `failed` / `stopped`）、`summary`（終了コードを含む文）、`duration_ms`、`output_file` |
+| `task_progress` | Bash では届かなかった |
+| `background_tasks_changed` | 走っている背景 task の全件。個別の行と重複するので使わない |
+
+- 前景の Bash も数秒続くと `task_started`（`is_backgrounded: false`）が出る。dock には背景のものだけを出す。
+- 終わると CLI が自分から turn を始めて結果を読む（`result.origin.kind` が `task-notification`）。
+
+| request | 応答 |
+|---|---|
+| `{"subtype":"get_task_output","task_id":<string>}` | `output` / `total_bytes` / `truncated`。末尾 8 KiB で、行の途中から始まることがある。終わった後も読める。知らない id は error |
+| `{"subtype":"stop_task","task_id":<string>}` | 成功に中身は無い。**知らない id・終わった id も成功**。止まったことは `task_*` 行で届く |
+
+- **表示**: Composer の上に 1 行のチップを出し、押すと一覧・出力・停止が開く。終わった shell は直近 5 件まで残し、
+  走っているものが無く、一覧も閉じていれば何も出さない。出力は端末の制御列を落として見せる。
+- **開き直し**: 走っている shell は transcript に無いので、host が持つ一覧を replay の後に配り直す。配る間に終わると
+  終わりの event が先に届き得るため、GUI は終わった task を `running` に戻さない。
+- **休眠**: 背景 Bash は無音で走る。走っている間は、購読が無くても idle の engine を寝かせない。
+- **interrupt**: turn の外で送った `interrupt` は、背景 Bash も止めた（実測）。turn の途中では、背景 Bash は残った。
+- **`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`**: stdin が閉じた後の待ちの上限で、背景 Bash には掛からない（5000 を指定しても、
+  25 秒の job は最後まで走った。公式 docs も同じ）。VP は stdin を開いたまま使うので、稼働中の会話には効かない。
+  daemon が落ちて process だけが残った時に、subagent などを待ち続けないよう 600000（10 分）を明示する。利用者が daemon の
+  環境で決めた値は変えない。
+
 ## やってはいけない
 
 - `EngineKind::Claude` にモデルや effort の固定候補表を復活させない。
@@ -155,6 +203,8 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - `control_request` の応答待ち中に `RepoState::lane_pool` のロックを保持しない。
 - output style を `--settings` などの起動引数で渡さない（稼働中に既定へ戻せなくなる）。
 - `mcp_status` の応答をそのまま GUI やログへ流さない（`config` に秘密値が入り得る）。
+- `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` を `0`（無制限）にしない（daemon が落ちた後の process が居残り得る）。
+- `stop_task` の成功を「止まった」と扱わない（知らない id でも成功が返る）。
 - `session_title_changed` を受けた処理から `rename_session` を送らない。また、echo を `session_registry::set_title` で保存しない（`Auto` が `Manual` に変わる）。
 
 ## Status log
@@ -163,3 +213,4 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - 2026-12-24: §3 セッション名の双方向同期を追加（`mem_1Ci62rLYn5kbffxLjZVSGq`、2.1.355 で frame を実測）。GUI での反映は実機確認待ち。
 - 2026-12-24: §4 Context メーターと内訳を追加（`mem_1Ci62rQRBrARyuDGPAE4Ug`、2.1.355 で応答を実測）。GUI での表示は実機確認待ち。
 - 2026-12-24: §5〜§8 入力補完・output style・MCP を追加（`mem_1Ci62rUYVfY2SnLLxUaKfJ`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
+- 2026-12-25: §9 状態と turn の結果、§10 背景 Bash を追加（`mem_1Ci62rZQwNYKNzB2GSXaXG`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
