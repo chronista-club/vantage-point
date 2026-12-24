@@ -47,6 +47,10 @@ impl ShellTask {
         self.status == "running"
     }
 
+    fn in_foreground(&self) -> bool {
+        self.backgrounded == Some(false)
+    }
+
     /// 終わった task は `running` に戻らない: 開き直した時の配り直しは、終わりの event に追い越され得る。
     fn merge(&mut self, next: Self) {
         if self.is_running() || !next.is_running() {
@@ -186,13 +190,14 @@ impl ClaudeLive {
         let mut excess = self
             .shells
             .iter()
-            .filter(|t| !t.is_running())
+            .filter(|t| !t.is_running() && !t.in_foreground())
             .count()
             .saturating_sub(MAX_FINISHED);
         self.shells.retain(|t| {
-            let drop = excess > 0 && !t.is_running();
+            // 前景で終わったものは tool の行に結果が出る。背景の分の枠を使わせない。
+            let drop = !t.is_running() && (t.in_foreground() || excess > 0);
             if drop {
-                excess -= 1;
+                excess -= usize::from(!t.in_foreground());
                 self.forgotten.insert(t.task_id.clone());
             }
             !drop
@@ -717,6 +722,10 @@ mod tests {
             .map(|t| t.task_id.as_str())
             .collect();
         assert_eq!(ids, ["keep", "3", "4", "5", "6", "7"]);
+        let before = c.claude_live.shells.clone();
+        c.fold_event(&started("fg", false));
+        c.fold_event(&shell("fg", "completed"));
+        assert_eq!(c.claude_live.shells, before, "前景の shell は枠を使わない");
         c.fold_event(&started("0", true));
         assert_eq!(
             c.claude_live.shells.len(),
