@@ -4817,6 +4817,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11577,6 +11587,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -11590,7 +11601,9 @@ dependencies = [
  "futures",
  "glob",
  "hostname",
+ "if-addrs",
  "image",
+ "jsonwebtoken",
  "libc",
  "lnx-client 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
  "lnx-gear 0.4.1 (git+https://github.com/chronista-club/lnx.git?rev=2de830f3fffe09641f1b56afb37929cdbcde93da)",
@@ -11598,6 +11611,7 @@ dependencies = [
  "notify",
  "portable-pty",
  "rand 0.10.3",
+ "rcgen",
  "regex",
  "reqwest 0.13.5",
  "rmcp",

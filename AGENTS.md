@@ -19,7 +19,8 @@ vp-app（wry + tao / SolidJS + xterm.js + creo-ui）   vp（CLI / MCP）
                       │                              │
                       └──── Unison 制御・購読 ────────┘
                                      │
-                           daemon（HTTP + QUIC :32000）
+                           daemon（HTTP + QUIC :32000、loopback 専用）
+                             ├ Remote World（QUIC :32001、認証必須 — design 103）
                              ├ repo runtime（Arc<RepoState>、同一プロセス）
                              │   ├ lane / session → PTY または chat engine 子プロセス
                              │   └ board / DB / conversation
@@ -331,6 +332,7 @@ artifact の掃除は `VP_GC_DRY=1 mise run dev:gc` で対象を見てから `mi
 | `vp pane show\|clear\|delete` | board の表示・削除 |
 | `vp db init\|path\|status` | DB 管理 |
 | `vp auth login\|logout\|status` | Creo ID 認証 |
+| `vp remote status\|pair\|revoke` | LAN / Tailscale からの接続の状態・ペアリング（[design 103](docs/design/103-remote-world-auth.md)） |
 | `vp update --check` / `vp update` | 更新確認 / 更新適用 |
 | `vp midi devices\|use\|scripts\|nanokontrol` | lnx Gear と Luau 設定（midi feature） |
 

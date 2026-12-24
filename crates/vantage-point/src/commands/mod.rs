@@ -14,6 +14,7 @@ pub mod now;
 pub mod observation;
 pub mod pane;
 pub mod process_client;
+pub mod remote;
 pub mod repos;
 pub mod restart_all;
 pub mod sync;
