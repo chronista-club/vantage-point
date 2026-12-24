@@ -239,7 +239,8 @@ fn is_external_paths_mirror_text(text: &str, external_paths: &[PathBuf]) -> bool
 
 /// Extract image attachments (and any non-mirror explicit text) from a GPUI [`ClipboardItem`].
 ///
-/// When the clipboard has no image entries and no image-extension `ExternalPaths`, returns
+/// When the clipboard has no image entries and no path the session can attach
+/// ([`AttachCaps::claims_path`]), returns
 /// `should_stop_propagation: false` so `CreoTextarea`'s standard text paste runs untouched.
 #[must_use]
 pub(crate) fn extract_clipboard_paste(

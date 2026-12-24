@@ -181,7 +181,6 @@ async fn run_conversation_session(
                 match cmd {
                     Some(ConversationCmd::Submit { prompt, session, images, reply, client_user_message_id }) => {
                         if reply.is_closed() { continue; }
-
                         let result = channel
                             .request::<serde_json::Value, serde_json::Value>(
                                 "conversation_submit",
