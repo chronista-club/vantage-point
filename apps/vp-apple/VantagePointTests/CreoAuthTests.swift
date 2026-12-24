@@ -222,13 +222,13 @@ actor FakeCreoID {
         try saveTokens(CreoAuth.legacyKey, "a-old", "a-r")
         await id.setUserInfo(false)
         let auth = make(), before = try #require(await auth.accounts.activeID)
-        await auth.resolveProfile()
+        await auth.resolveProfiles()
         #expect(await auth.accounts.activeID == before)
         #expect(try await auth.accessToken() == "a-old")
         #expect(try tokens(CreoAuth.legacyKey) != nil)
 
         await id.setUserInfo(true)
-        await auth.resolveProfile()
+        await auth.resolveProfiles()
         #expect(await auth.accounts.saved.map(\.email) == ["a@example.com"])
         #expect(try tokens(CreoAuth.legacyKey) == nil && tokens(CreoAuth.tokenKey("a"))?.refreshToken == "a-r")
         #expect(try await auth.accessToken(for: before) == "a-old", "仮の id で始めた接続も続けられる")
@@ -240,10 +240,47 @@ actor FakeCreoID {
         let auth = make(), old = try #require(await auth.accounts.activeID)
         try await auth.exchange(code: "a", verifier: "v")
         try await auth.switchAccount(id: old)
-        await auth.resolveProfile()
+        await auth.resolveProfiles()
         #expect(await auth.accounts.saved.map(\.id) == ["a"])
         #expect(try await auth.accessToken() == "a-0")
         #expect(try tokens(CreoAuth.legacyKey) == nil)
+    }
+
+    /// 一覧に載せられなかった昇格は、無かったことにする。片方だけ進むと、再起動で古い refresh token を読む。
+    @Test func promotionThatCannotBeListedIsUndone() async throws {
+        try saveTokens(CreoAuth.legacyKey, "a-old", "a-r", expiresIn: 90)
+        let failing = LockableStore(inner: store)
+        failing.isLocked.withLock { $0 = false }
+        failing.refusedKey.withLock { $0 = CreoAuth.indexKey }
+        let auth = CreoAuth(config: .creoID, secrets: failing, post: { [id] in try await id.post($0) })
+        let before = await auth.accounts
+        await auth.resolveProfiles()
+        #expect(await auth.accounts.activeID == before.activeID)
+        #expect(await auth.accounts.saved == before.saved)
+        #expect(try tokens(CreoAuth.legacyKey)?.refreshToken == "a-r")
+        failing.refusedKey.withLock { $0 = nil }
+        await auth.resolveProfiles()
+        #expect(await make().accounts.activeID == "a")
+    }
+
+    /// 誰か分からないままの枠が、いまサインアウトした本人かもしれない。
+    @Test func signingOutDoesNotSlipIntoAnUnidentifiedAccount() async throws {
+        try saveTokens(CreoAuth.legacyKey, "a-old", "a-r")
+        let auth = make()
+        try await auth.exchange(code: "a", verifier: "v")
+        try await auth.signOutAccount(id: "a")
+        #expect(await !auth.isSignedIn)
+    }
+
+    @Test func unidentifiedAccountIsMergedEvenWhenNotInUse() async throws {
+        try saveTokens(CreoAuth.legacyKey, "a-old", "a-r", expiresIn: 1)
+        let auth = make(), old = try #require(await auth.accounts.activeID)
+        try await auth.exchange(code: "a", verifier: "v")
+        await auth.resolveProfiles()
+        #expect(await auth.accounts.saved.map(\.id) == ["a"])
+        #expect(try tokens(CreoAuth.tokenKey("a"))?.accessToken == "a-0" && tokens(CreoAuth.legacyKey) == nil)
+        try await auth.signOutAccount(id: old)
+        #expect(await auth.accounts.saved.isEmpty, "昇格の前に開いた画面からの操作も、同じ人に効く")
     }
 
     /// 切り替えの後に戻った更新は、待っていた側には渡さず、元の人の枠にだけ残す。
@@ -322,10 +359,16 @@ private final class LockableStore: SecretStore {
     struct Locked: Error {}
     let inner: MemorySecretStore
     let isLocked = OSAllocatedUnfairLock(initialState: true)
+    /// この key への書き込みだけを断る。
+    let refusedKey = OSAllocatedUnfairLock<String?>(initialState: nil)
     init(inner: MemorySecretStore) { self.inner = inner }
     private func check() throws { if isLocked.withLock({ $0 }) { throw Locked() } }
     func load(_ key: String) throws -> Data? { try check(); return try inner.load(key) }
-    func save(_ data: Data, for key: String) throws { try check(); try inner.save(data, for: key) }
+    func save(_ data: Data, for key: String) throws {
+        try check()
+        if refusedKey.withLock({ $0 }) == key { throw Locked() }
+        try inner.save(data, for: key)
+    }
     func remove(_ key: String) throws { try check(); try inner.remove(key) }
 }
 

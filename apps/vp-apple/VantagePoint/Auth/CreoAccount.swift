@@ -12,11 +12,6 @@ struct CreoAccount: Sendable, Codable, Equatable, Identifiable {
 
     init(id: String) { self.id = id }
 
-    init(profile: CreoProfile) {
-        self.init(id: profile.sub)
-        adopt(profile)
-    }
-
     mutating func adopt(_ profile: CreoProfile) {
         id = profile.sub
         sub = profile.sub

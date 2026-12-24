@@ -59,6 +59,8 @@ actor CreoAuth {
     private var signOuts = 0
     /// 仮の id から `sub` への読み替え。仮の id で始めた接続が、そのまま続けられるようにする。
     private var promoted: [String: String] = [:]
+    /// 起動してからサインアウトした `sub`。誰か分からない枠がその人だったと後で分かっても、戻さない。
+    private var signedOut: Set<String> = []
 
     init(config: OIDCConfig, secrets: any SecretStore, post: @escaping Post = CreoAuth.urlSessionPost) {
         self.config = config
@@ -82,6 +84,7 @@ actor CreoAuth {
     /// ブラウザを開かずに、保存済みの別の人へ替える。待っている側へは、前の人の token を渡さない。
     func switchAccount(id: String) throws {
         try load()
+        let id = current(id)
         guard entries.contains(where: { $0.account.id == id }) else { throw Failure.signInRequired }
         activeID = id
         try saveIndex()
@@ -92,10 +95,12 @@ actor CreoAuth {
         if let activeID { try signOutAccount(id: activeID) }
     }
 
-    /// 使っている人を消したら、残りの先頭へ移る。
+    /// 使っている人を消したら、残りの先頭へ移る。誰か分からない人へは移らない（いま消した本人かもしれない）。
     func signOutAccount(id: String) throws {
         try load()
+        let id = current(id)
         signOuts += 1
+        signedOut.insert(id)
         try drop(id, movesToNext: true)
     }
 
@@ -103,21 +108,25 @@ actor CreoAuth {
     private func drop(_ id: String, movesToNext: Bool) throws {
         guard let i = entries.firstIndex(where: { $0.account.id == id }) else { return }
         refreshing.removeValue(forKey: entries.remove(at: i).grant)?.cancel()
-        if activeID == id { activeID = movesToNext ? entries.first?.account.id : nil }
+        if activeID == id { activeID = movesToNext ? entries.first { $0.account.sub != nil }?.account.id : nil }
         let removed = Result { try secrets.remove(Self.tokenKey(id)) }
         try saveIndex()
         try removed.get()
     }
 
+    private func current(_ id: String) -> String { promoted[id] ?? id }
+
     // MARK: - token
 
     /// `id` を渡すと、その人が選ばれている間だけ渡す。別の人の token を、前の人の接続先へ送らないため。
     func accessToken(for id: String? = nil) async throws -> String {
-        guard let entry = active, id.map({ promoted[$0] ?? $0 }) ?? entry.account.id == entry.account.id else { throw Failure.signInRequired }
-        if let expiresAt = entry.tokens.expiresAt, expiresAt.timeIntervalSinceNow < Self.expirySkew {
-            return try await refresh(entry).accessToken
-        }
-        return entry.tokens.accessToken
+        guard let entry = active, id == nil || id.map(current) == entry.account.id else { throw Failure.signInRequired }
+        let result: Result<TokenSet, any Error>
+        do { result = .success(try await freshTokens(entry)) } catch { result = .failure(error) }
+        if case .failure(Failure.signInRequired) = result { throw Failure.signInRequired }
+        // 待つ間に、サインアウトや切り替えが入りうる。その時は token を渡さない。
+        guard active?.grant == entry.grant else { throw CancellationError() }
+        return try result.get().accessToken
     }
 
     /// 同じ人なら置き換え、初めての人なら足す。どちらも、その人を選んだ状態にする。
@@ -149,41 +158,49 @@ actor CreoAuth {
             entries.append(entry)
         }
         activeID = account.id
+        signedOut.remove(account.id)
         try save(entry)
         try saveIndex()
     }
 
-    /// 誰のサインインか分からないままの人を確かめる。できなくても、サインインはそのまま使える。
-    func resolveProfile() async {
-        guard let entry = active, entry.account.email == nil,
-              let token = try? await accessToken(for: entry.account.id), let profile = await userInfo(token),
-              let i = entries.firstIndex(where: { $0.grant == entry.grant }) else { return }
-        let old = entries[i]
-        guard old.account.sub == nil || old.account.sub == profile.sub else { return }
-        if old.account.sub == nil, entries.contains(where: { $0.account.id == profile.sub }) {
-            // 同じ人で後からサインインしてある。新しい方を残す。
-            entries.remove(at: i)
-        } else {
-            entries[i].account.adopt(profile)
-            do { try save(entries[i]) } catch {
-                entries[i] = old
-                return
-            }
+    /// 誰か分からないままの人を確かめる。使っていない人も含む。できなくても、サインインはそのまま使える。
+    func resolveProfiles() async {
+        try? load()
+        for entry in entries where entry.account.email == nil {
+            guard let token = try? await freshTokens(entry).accessToken, let profile = await userInfo(token) else { continue }
+            identify(entry.grant, as: profile)
         }
-        if activeID == old.account.id { activeID = profile.sub }
-        if old.account.id != profile.sub { promoted[old.account.id] = profile.sub }
-        // 一覧に載るまで元の保存先を残す。途中で終わっても、次の起動でどちらかは読める。
-        guard (try? saveIndex()) != nil, old.account.id != profile.sub else { return }
-        try? secrets.remove(Self.tokenKey(old.account.id))
     }
 
-    private func refresh(_ entry: Entry) async throws -> TokenSet {
-        let task = refreshing[entry.grant] ?? startRefresh(entry)
-        let result = await task.result
-        if case .failure(Failure.signInRequired) = result { throw Failure.signInRequired }
-        // 待つ間に、サインアウトや切り替えが入りうる。その時は token を渡さない。
-        guard active?.grant == entry.grant else { throw CancellationError() }
-        return try result.get()
+    /// 途中で待たないので、保存できなければ始める前に戻せる。
+    private func identify(_ grant: Int, as profile: CreoProfile) {
+        guard let i = entries.firstIndex(where: { $0.grant == grant }) else { return }
+        let before = (entries, activeID), old = entries[i].account
+        guard old.sub == nil || old.sub == profile.sub else { return }
+        do {
+            if old.sub == nil, signedOut.contains(profile.sub) || entries.contains(where: { $0.account.id == profile.sub }) {
+                // サインアウト済みの人か、同じ人で後からサインインしてある。
+                entries.remove(at: i)
+            } else {
+                entries[i].account.adopt(profile)
+                try save(entries[i])
+            }
+            if activeID == old.id { activeID = entries.contains { $0.account.id == profile.sub } ? profile.sub : nil }
+            try saveIndex()
+        } catch {
+            // 片方だけ進めると、次の更新が一覧に無い保存先へ書かれ、再起動で古い token を読む。
+            (entries, activeID) = before
+            return
+        }
+        guard old.id != profile.sub else { return }
+        promoted[old.id] = profile.sub
+        // 一覧に載るまで元の保存先を残す。途中で終わっても、次の起動でどちらかは読める。
+        try? secrets.remove(Self.tokenKey(old.id))
+    }
+
+    private func freshTokens(_ entry: Entry) async throws -> TokenSet {
+        guard let expiresAt = entry.tokens.expiresAt, expiresAt.timeIntervalSinceNow < Self.expirySkew else { return entry.tokens }
+        return try await (refreshing[entry.grant] ?? startRefresh(entry)).value
     }
 
     private func startRefresh(_ entry: Entry) -> Task<TokenSet, any Error> {

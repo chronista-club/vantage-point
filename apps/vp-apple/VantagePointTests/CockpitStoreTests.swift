@@ -280,7 +280,14 @@ private actor FakeHub {
         #expect(store.hubWorlds.map(\.name) == ["a-0"] && !store.isDiscovering)
     }
 
-    @Test func signingOutMovesToTheNextOnlyWhenActive() async throws {
+    @Test func signingOutTheActiveAccountLooksForTheNextOnesWorlds() async throws {
+        let store = try await signedIn()
+        await store.bootstrap()
+        await store.signOut()
+        #expect(store.activeAccountID == "a" && store.hubWorlds.map(\.name) == ["a-0"])
+    }
+
+    @Test func signingOutAnIdleAccountKeepsTheConnection() async throws {
         let store = try await signedIn()
         await store.bootstrap()
         store.begin(store.hubWorlds[0], ScriptedSession())

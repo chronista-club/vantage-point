@@ -31,7 +31,7 @@ struct WorldsView: View {
         .toolbar {
             Button("設定", systemImage: "gearshape") { showsSettings = true }
         }
-        .refreshable { if store.isSignedIn { await store.discover() } }
+        .refreshable { if store.isSignedIn { await store.reload() } }
         .sheet(isPresented: $showsSettings) { SettingsView() }
     }
 
@@ -45,7 +45,7 @@ struct WorldsView: View {
                     .creoText(.bodyHelper).foregroundStyle(theme.textSecondary)
                 Spacer()
                 if store.isDiscovering { ProgressView() } else {
-                    Button("再読み込み", systemImage: "arrow.clockwise") { Task { await store.discover() } }
+                    Button("再読み込み", systemImage: "arrow.clockwise") { Task { await store.reload() } }
                         .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
                 }
             }

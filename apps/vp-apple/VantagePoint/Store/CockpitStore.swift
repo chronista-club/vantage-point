@@ -89,7 +89,7 @@ final class CockpitStore {
     var focusLanes: [LaneInfo?] { slots.keys.map { key in key.flatMap { k in lanes.first { $0.key == k } } } }
     var hubAddress: String { defaults.string(forKey: Self.hubAddressKey) ?? HubDirectory.defaultAddress.description }
 
-    /// lane は返事を待っているのに、手元にカードが無い。daemon は、開く前に出た要求を送り直さない。
+    /// lane は返事を待っているのに、手元にカードが無い。古い daemon は、開く前に出た要求を送り直さない。
     var isWaitingWithoutCard: Bool {
         guard let conversation, !conversation.isReplaying, conversation.openPrompts.isEmpty, conversation.codexInteractions.isEmpty,
               let session = selectedLane?.sessions.first(where: { $0.key == target?.session }) else { return false }
@@ -122,7 +122,7 @@ final class CockpitStore {
 
     func bootstrap() async {
         await syncAccounts()
-        await refreshAccount()
+        await reload()
     }
 
     /// `chooseAccount` は、前と違う Creo ID を選べる画面で開く。
@@ -146,7 +146,7 @@ final class CockpitStore {
             if failure != nil, activeAccountID != before { leaveAccount() }
             isSigningIn = false
             signInTask = nil
-            await refreshAccount()
+            await reload()
             if let failure { worldsError = failure }
         }
     }
@@ -176,7 +176,7 @@ final class CockpitStore {
         do { try await change(auth) } catch { failure = error.localizedDescription }
         await syncAccounts()
         guard account == mine else { return }
-        await refreshAccount()
+        await reload()
         if let failure, account == mine { worldsError = failure }
     }
 
@@ -193,14 +193,15 @@ final class CockpitStore {
         (savedAccounts, activeAccountID) = (now.saved, now.activeID)
     }
 
-    private func refreshAccount() async {
+    /// World を探し直し、誰か分からないままの Creo ID があれば確かめ直す。
+    func reload() async {
         await discover()
-        guard isSignedIn, activeAccountEmail == nil else { return }
-        await auth.resolveProfile()
+        guard savedAccounts.contains(where: { $0.email == nil }) else { return }
+        await auth.resolveProfiles()
         await syncAccounts()
     }
 
-    func discover() async {
+    private func discover() async {
         guard let id = activeAccountID, !isDiscovering,
               let hub = HostPort(hubAddress, defaultPort: HubDirectory.defaultAddress.port) else { return }
         let mine = account
@@ -290,7 +291,9 @@ final class CockpitStore {
         let pin = (try? secrets.load(world.pinKey)).flatMap { $0 }.flatMap { CertFingerprint(String(decoding: $0, as: UTF8.self)) }
         begin(world, LiveWorldSession(world: world, savedPin: pin) {
             switch world.credential {
-            case .creoID: return try await auth.accessToken(for: accountID)
+            case .creoID:
+                guard let accountID else { throw CreoAuth.Failure.signInRequired }
+                return try await auth.accessToken(for: accountID)
             case .pairing:
                 guard let secret = try secrets.load(world.pairSecretKey) else { throw SessionError.refused("ペアリングの情報がありません。") }
                 return String(decoding: secret, as: UTF8.self)
