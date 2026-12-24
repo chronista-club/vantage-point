@@ -250,7 +250,7 @@ pub(crate) fn extract_clipboard_paste(
 ) -> ClipboardPasteExtraction {
     let mut raw_images = Vec::new();
     let mut all_external_paths: Vec<PathBuf> = Vec::new();
-    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut has_attachable_path = false;
     let mut explicit_text = String::new();
 
     for entry in item.entries() {
@@ -259,9 +259,7 @@ pub(crate) fn extract_clipboard_paste(
             ClipboardEntry::ExternalPaths(paths) => {
                 for p in paths.paths() {
                     all_external_paths.push(p.clone());
-                    if caps.claims_path(p) {
-                        image_paths.push(p.clone());
-                    }
+                    has_attachable_path |= caps.claims_path(p);
                 }
             }
             ClipboardEntry::String(s) => {
@@ -270,7 +268,7 @@ pub(crate) fn extract_clipboard_paste(
         }
     }
 
-    let has_image_content = !raw_images.is_empty() || !image_paths.is_empty();
+    let has_image_content = !raw_images.is_empty() || has_attachable_path;
     if !has_image_content {
         return ClipboardPasteExtraction {
             has_image_content: false,
@@ -335,7 +333,8 @@ pub(crate) fn extract_clipboard_paste(
         }
     }
 
-    for path in &image_paths {
+    // 1 つでも添付できるなら全部を読み、受け付けないファイルの理由を出す（黙って落とさない）。
+    for path in &all_external_paths {
         if remaining == 0 {
             error.get_or_insert_with(|| format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
             break;
@@ -8104,6 +8103,25 @@ mod tests {
         assert!(!plain_out.should_stop_propagation);
         assert!(plain_out.images.is_empty());
         assert!(plain_out.text_to_insert.is_none());
+
+        // 添付できるものと一緒に貼った、受け付けないファイルは、黙って落とさずに知らせる。
+        let zip_path = dir.path().join("b.zip");
+        std::fs::write(&zip_path, b"PK").unwrap();
+        let partly = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [zip_path, png_path.clone()].into_iter().collect(),
+            ))],
+        };
+        let partly_out = extract_clipboard_paste(&partly, 1, 0, &AttachCaps::images_only());
+        assert_eq!(partly_out.images.len(), 1);
+        assert!(
+            partly_out
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("b.zip")),
+            "{:?}",
+            partly_out.error
+        );
 
         // Non-image ExternalPaths also passes through untouched.
         let txt_path = dir.path().join("readme.txt");
