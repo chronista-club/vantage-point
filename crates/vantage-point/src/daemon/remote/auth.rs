@@ -412,7 +412,17 @@ pub(super) mod tests {
             ("kid なし", no_kid),
             ("署名なし", format!("{}.{}", parts[0], parts[1])),
             ("空", String::new()),
-            ("巨大", "e".repeat(MAX_CREDENTIAL_BYTES + 1)),
+            (
+                "署名は正しいが上限超え",
+                idp.sign(
+                    "k1",
+                    &with(
+                        claims(OWNER),
+                        "pad",
+                        json!("x".repeat(MAX_CREDENTIAL_BYTES)),
+                    ),
+                ),
+            ),
         ] {
             assert!(verifier.verify(token.as_bytes()).await.is_none(), "{name}");
         }
@@ -428,6 +438,26 @@ pub(super) mod tests {
         let token = idp.sign("k1", &claims(OWNER));
         assert!(verifier.verify(token.as_bytes()).await.is_none());
         assert_eq!(idp.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn owner_principal_dies_on_logout_or_account_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let idp = TestIdp::new("k1");
+        let owner = Arc::new(std::sync::Mutex::new(Some(OWNER.to_string())));
+        let current = owner.clone();
+        let verifier = RemoteVerifier::new(
+            Arc::new(move || current.lock().unwrap().clone()),
+            idp.clone(),
+            pairing::path(dir.path()),
+        );
+        let token = idp.sign("k1", &claims(OWNER));
+        let principal = verifier.verify(token.as_bytes()).await.unwrap();
+        assert!(verifier.is_current(&principal));
+        for changed in [None, Some("auth0|other".to_string())] {
+            *owner.lock().unwrap() = changed;
+            assert!(!verifier.is_current(&principal));
+        }
     }
 
     #[tokio::test]

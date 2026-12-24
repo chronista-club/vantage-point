@@ -1520,8 +1520,6 @@ pub fn prepare_state_dir_on_boot() {
     }
 }
 
-/// ⚠️ disk state の整え（[`prepare_state_dir_on_boot`]）はここでは**やらない** — 呼び手が
-/// 本関数を `tokio::spawn` するため、repo 起動と並走して race になる。
 /// credential なしの面なので loopback にだけ bind する（LAN からは `remote` の認証必須 listener へ）。
 /// `[::1]` は CLI / vp-app / watchdog の接続先なので必須、`127.0.0.1` は IPv4 で繋ぐ client 用。
 async fn bind_loopback_quic(
@@ -1547,6 +1545,8 @@ async fn bind_loopback_quic(
     Ok((v6, v4))
 }
 
+/// ⚠️ disk state の整え（[`prepare_state_dir_on_boot`]）はここでは**やらない** — 呼び手が
+/// 本関数を `tokio::spawn` するため、repo 起動と並走して race になる。
 pub async fn start_daemon_server(state: Arc<DaemonState>, port: u16) {
     let server =
         ProtocolServer::with_identity("vp-daemon", env!("CARGO_PKG_VERSION"), "vantage-point");

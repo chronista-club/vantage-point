@@ -33,7 +33,8 @@ daemon の起動を止めない、という既存の動作を保つため（`run
 チャネルが増えても自動で門の内側に入る。写されなかったチャネルは、素通しではなく Remote に存在しない。
 
 principal はチャネルを開くたびに確かめ直す。logout、別アカウントへの login、`vp remote revoke` の後は、
-つながったままの接続からも新しいチャネルを開けない。
+つながったままの接続からも新しいチャネルを開けない。`vp auth logout --for hub` のように片方の token だけを
+捨てた時は、残った token の `sub` を本人とするので、ここでの logout には当たらない。
 
 ### client から見た動き
 
@@ -54,7 +55,7 @@ principal はチャネルを開くたびに確かめ直す。logout、別アカ�
 - claims: `iss` = `https://id.creo-memories.in/`、`aud` に `https://hub.chronista.club` を含む、
   `exp` 必須（ずれは 60 秒まで許容）、`nbf` はあれば確認、`sub` が Mac の本人と完全一致
 
-本人の `sub` は Mac の credentials ファイルにある access token から読む。自分のファイルなので署名は確かめない。
+本人の `sub` は Mac の credentials ファイルにある access token から読む（hub 向け、無ければ creo 向け）。自分のファイルなので署名は確かめない。
 
 JWKS は memory に置く。1 時間を過ぎるか、知らない `kid` が来たら取り直す。取り直しは 10 秒に 1 回まで。
 取り直しに失敗した時は手元の鍵を使い続ける（internet が切れても LAN 内で使えるように）。

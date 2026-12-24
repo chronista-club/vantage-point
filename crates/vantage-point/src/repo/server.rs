@@ -369,6 +369,7 @@ fn build_daemon_router(daemon_state: Arc<DaemonState>) -> Router {
         .route("/link", get(link::link_handler))
         .route("/api/update/check", get(update::update_check))
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(reject_non_loopback))
         .with_state(daemon_state)
 }
 
@@ -982,8 +983,7 @@ async fn serve_with_cleanup(
     // `/link` が peer address で loopback を判定するため ConnectInfo を全 route に載せる
     axum::serve(
         listener,
-        app.layer(axum::middleware::from_fn(reject_non_loopback))
-            .into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown.cancelled().await;
@@ -1185,7 +1185,10 @@ mod tests {
     }
 
     async fn daemon_router() -> Router {
-        build_daemon_router(crate::daemon::server::build_test_daemon_state().await)
+        // peer を指定しない test は loopback からの接続として扱う（明示した ConnectInfo が優先される）。
+        build_daemon_router(crate::daemon::server::build_test_daemon_state().await).layer(
+            axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50000))),
+        )
     }
 
     async fn route_status(uri: &str, method: &str) -> axum::http::StatusCode {
@@ -1308,13 +1311,7 @@ mod tests {
                     .unwrap();
                 req.extensions_mut()
                     .insert(ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
-                let status = daemon_router()
-                    .await
-                    .layer(axum::middleware::from_fn(reject_non_loopback))
-                    .oneshot(req)
-                    .await
-                    .unwrap()
-                    .status();
+                let status = daemon_router().await.oneshot(req).await.unwrap().status();
                 assert_eq!(
                     status == axum::http::StatusCode::FORBIDDEN,
                     refused,
