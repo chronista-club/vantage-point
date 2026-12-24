@@ -19,17 +19,20 @@ GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。�
 
 | 層 | 場所 | 中身 |
 |---|---|---|
-| ① 稼働リスト | 中央の 1 本の縦スクロール（見出し・外枠なし） | 起動中（楽観的な起動中を含む）の全 Repo。Lead 行の真下に sub-lane をツリーで直結する |
+| ① 稼働リスト | 中央の 1 本の縦スクロール（見出し・外枠なし） | 起動中（楽観的な起動中を含む）の全 Repo。sub-lane は Repo の行の真下にツリーで直結する |
 | ② `Paused (N)` | 下端の引き出し（既定は閉、0 件なら出さない） | 停止中の全 Repo（Atlas の所属に関係なく） |
 
 World の Repo は専用の Peek が持つので、どちらにも出さない。`partition_repos_and_lanes`（`lanes_panel.rs`）が
 この 2 つに分ける。lane はどれも一覧に 1 回だけ出る（ピンや Atlas の所属で重複も引き剥がしもしない）。
 
-## 並び — 順 1（状況最優先 × `#1–#8` 優先）
+## 並び — `#1–#8` 固定 → 状況 → 熱量
 
 Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `order_live_repos`）。
 
-1. **帯**（`LiveBand`）:
+1. **ピンを持つ Repo**: 番号の昇順（`1 → 8`）で先頭に固定する。`Need you` になっても熱量が変わっても動かない
+   （mako 裁定 2026-12-24「#1–#8は固定だな。」）。番号は Lead か sub-lane が持つ最小で、実在する lane のピンだけ見る
+2. **未ピンの Repo**: その下に、帯（`LiveBand`）→ 熱量の降順 → `ordered_repos` の順（daemon の並び。
+   `vp repos reorder` がそのまま効く）
 
    | 帯 | 条件（Repo のどれか 1 lane でも） |
    |---|---|
@@ -39,8 +42,6 @@ Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `o
 
    「process が生きている」は pid があるか state が `running`。engine を持たない軽量 worktree は daemon が
    `spawning`・pid なしで載せるので数えない
-2. **帯の中**: `#1–#8` のピン番号の昇順（Lead か sub-lane が持つ最小。実在する lane のピンだけ見る）→
-   未ピンは熱量の降順 → `ordered_repos` の順（daemon の並び。`vp repos reorder` がそのまま効く）
 
 Repo の中は Lead → sub-lane（名前順）。
 
@@ -81,11 +82,13 @@ Repo の中は Lead → sub-lane（名前順）。
 | 右 | Atlas アイコン（Lead）→ 状態語 | Atlas アイコン（Lead） |
 | 詳細 | 出さない | now / 状態語 / Board 未読、`Compass`・agent · model・⑂ branch、`Tier`・`~dirty`・`↑↓`・`merged`、session チップ（2 つ以上の時）、操作、稼働中 Subagent の枝、Wire / Local URLs |
 
+- 上の表の Lead は、Repo の行を兼ねる 1 行（sub-lane が無いか畳んでいる時）。sub-lane が見えている間は、
+  Repo の見出し行と Lead の子行に分かれる（下の「sub-lane のツリー」）
 - 名前は Lead が Repo の表示名、sub-lane が session 名（無ければ sub-lane 名）
-- 選択中が sub-lane なら、その親の Lead 行は控えめなまま。Devices 表示中はどの行も選択中にしない
+- 選択中が sub-lane でも、Lead は控えめな子行としてすぐ上に残る。Devices 表示中はどの行も選択中にしない
 - 操作はピンの割当 / 解除・Wire・Local URLs・再起動。Lead はさらに `+ Sub` と `⏸`、sub-lane は `⋯`（削除の 2 段確認）
 - 選んでも 1 行目の位置と高さは変わらない
-- `#N` は、Lead のどれかがピンを持つ時だけ全 Lead 行に列を空けて dot と幹の X を揃える（`LiveTreeLayout`）。
+- `#N` は、Lead のどれかがピンを持つ時だけ全 Repo の行に列を空けて dot と幹の X を揃える（`LiveTreeLayout`）。
   sub-lane の `#N` はその行の先頭に出す
 - **右クリック**: ピン済みの行の 1 行目で、ピンを外す（session 名の編集中は無効）。割当は選択中の行のピンボタンで
   行う（`⌘1–8` と Titlebar のピンはそのまま）
@@ -107,9 +110,25 @@ Repo の中は Lead → sub-lane（名前順）。
 
 ### sub-lane のツリー
 
-sub-lane がある Repo は、選択していなくても Lead 行の真下に 1px の枝（`├` / `╰`）で並べる。Lead 行のシェブロン
-（展開中はホバー時だけ、畳んでいる間は隠れた本数を添えて常に出す）で畳める。sub-lane が選択中か
-`needs_you` の間は、畳んでいても必ず開き、畳めないのでシェブロンも出さない（`subs_view` の `ForcedOpen`）。
+sub-lane がある Repo は、選択していなくても 1px の枝（`├` / `╰`）で開いて見せる。開いている間は、親行を
+Repo の見出しに譲り、Lead を子枝の先頭に並べる（`is_split_tree`。mako 裁定 2026-12-24「Q2は２で」。
+sub-lane を選んだ時に Lead が消えたように見えたため）。
+
+```text
+#1 ● [icon] Vantage Point ⌄          [Atlas]   ← Repo の見出し行
+   ├─ ◉ 🧭 lead                                ← Lead（選択中ならここに詳細を開く）
+   ├─ ● chat-fork                       run
+   ╰─ ● lanes-pin-lead-fix               W1
+```
+
+- **見出し行**: `#N`（Lead のピン。右クリックで外す）・dot・Repo アイコン・Repo 名・シェブロン・Atlas アイコン。
+  クリックで Lead へ移る。選択の面・リング・詳細・状態語は持たない。dot は Repo の lane のうち最も急ぐ状態
+  （応答待ち → 稼働中 → Repo の状態、`repo_header_presence`）
+- **Lead の子行**: `Compass` と session 名（無ければ `lead`）。`#N` は見出し行にあるので繰り返さない。
+  選択中の詳細・session 名の編集・Subagent の子枝は sub-lane の行と同じ形で、操作は Lead のもの（`+ Sub` / `⏸`）
+- **畳む**: 見出し行のシェブロン（ホバー時だけ見える）で畳むと、Lead の 1 行に戻る。畳んでいる間のシェブロンは、
+  隠れた本数を添えて常に出す。sub-lane が選択中か `needs_you` の間は、畳んでいても必ず開き、畳めないので
+  シェブロンも出さない（`subs_view` の `ForcedOpen`）
 
 Lead の lane がまだ届いていない Repo は「起動中…」の仮の行を出し、`+ Sub` / `⏸` はホバー時に出す。
 
@@ -546,3 +565,5 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（行の�
   枠・Selected カード・Atlas のインライン `Actions` ドロワー・子の状態ドットのカプセル・カード上縁の彗星を撤去。
   sub-lane を親の Lead 行に直結し、詳細は選択中の 1 lane だけに。Atlas は兄弟 Repo へ飛ぶポップオーバーになった。
   GPUI 実機での見た目は未確認
+- 2026-12-24: `#1–#8` を帯より優先して先頭に固定し、sub-lane が見えている Repo は見出し行 + Lead の子行に分けた
+  （mem_1CiLSGWs3H64X3p1DbBTeM）。GPUI 実機での見た目は未確認

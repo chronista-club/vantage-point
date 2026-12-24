@@ -2,7 +2,8 @@
 //!
 //! 描画（`lanes_panel`）から切り離した純粋関数だけを置く:
 //! - [`display_repo_name`]: Repo slug を決定論的に表示名へ（略語テーブルなし）
-//! - 稼働リストの並び（`Need you` → `稼働中` → `Idle`、帯の中は `#1–#8` → 熱量）と、ホバー中の並び凍結
+//! - 稼働リストの並び（`#1–#8` は番号順に固定、未ピンは `Need you` → `稼働中` → `Idle` → 熱量）と、
+//!   ホバー中の並び凍結
 //! - `vp-rhythm` の半拍（既定 82.7 BPM ≈ 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする
 //!   FLIP グライドの補間（イージングは [`super::ambient_path::viscous_drag`]）
 //! - 選択中 / 非選択の lane の明度
@@ -135,23 +136,23 @@ pub struct LiveSortKey {
     pub warmth: f64,
 }
 
-/// 稼働リストの Repo の並び（calculation、順 1 = 状況最優先 × `#1–#8` 優先）。
+/// 稼働リストの Repo の並び（calculation）。
 ///
-/// 1. 帯（[`LiveBand`]）: `Need you` → `稼働中` → `Idle`
-/// 2. 帯の中はピン番号の昇順、未ピンはその後ろで熱量の降順
+/// 1. ピンを持つ Repo を番号の昇順で先頭に固定する（帯にも熱量にも左右されない）
+/// 2. 未ピンはその下に、帯（[`LiveBand`]）→ 熱量の降順
 /// 3. 同点は入力順（= `ordered_repos` の順）を保つ（安定ソート）
 #[must_use]
 pub fn order_live_repos(keys: &[LiveSortKey]) -> Vec<String> {
+    use std::cmp::Ordering;
     let mut sorted: Vec<&LiveSortKey> = keys.iter().collect();
-    sorted.sort_by(|a, b| {
-        let pin = |k: &LiveSortKey| k.min_pin_slot.unwrap_or(usize::MAX);
-        a.band
+    sorted.sort_by(|a, b| match (a.min_pin_slot, b.min_pin_slot) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a
+            .band
             .cmp(&b.band)
-            .then_with(|| pin(a).cmp(&pin(b)))
-            .then_with(|| match a.min_pin_slot {
-                Some(_) => std::cmp::Ordering::Equal,
-                None => b.warmth.total_cmp(&a.warmth),
-            })
+            .then_with(|| b.warmth.total_cmp(&a.warmth)),
     });
     sorted.into_iter().map(|k| k.path.clone()).collect()
 }
@@ -580,10 +581,9 @@ mod tests {
     }
 
     #[test]
-    fn live_order_is_band_then_pin_then_warmth() {
+    fn live_order_is_pins_then_band_then_warmth() {
         use LiveBand::{Idle, NeedsYou, Working};
         let keys = [
-            key("/idle-pin1", Idle, Some(1), 9.0),
             key("/work-hot", Working, None, 5.0),
             key("/work-pin8", Working, Some(8), 0.0),
             key("/idle-hot", Idle, None, 100.0),
@@ -591,20 +591,48 @@ mod tests {
             key("/you-cold", NeedsYou, None, 0.0),
             key("/work-pin2", Working, Some(2), 0.0),
             key("/you-pin5", NeedsYou, Some(5), 0.0),
+            key("/idle-pin1", Idle, Some(1), 9.0),
         ];
         assert_eq!(
             order_live_repos(&keys),
             [
-                "/you-pin5",
-                "/you-cold",
+                "/idle-pin1",
                 "/work-pin2",
+                "/you-pin5",
                 "/work-pin8",
+                "/you-cold",
                 "/work-hot",
                 "/work-cold",
-                "/idle-pin1",
                 "/idle-hot",
             ]
         );
+    }
+
+    #[test]
+    fn pinned_repos_stay_in_slot_order_for_every_band_and_warmth() {
+        use LiveBand::{Idle, NeedsYou, Working};
+        let bands = [NeedsYou, Working, Idle];
+        let expected: Vec<String> = (1..=8)
+            .map(|n| format!("/pin{n}"))
+            .chain(["/you", "/work", "/idle"].map(String::from))
+            .collect();
+        // 8 枠 × 3 帯の全組合せ（3^8）。熱量は番号と同順・逆順の両方で当てる
+        for combo in 0..3usize.pow(8) {
+            for hot_first in [false, true] {
+                let mut keys = vec![
+                    key("/idle", Idle, None, 1_000.0),
+                    key("/work", Working, None, 500.0),
+                    key("/you", NeedsYou, None, 0.0),
+                ];
+                // 入力は番号の逆順にして、安定ソートの入力順に助けられないようにする
+                for n in (1..=8usize).rev() {
+                    let band = bands[combo / 3usize.pow(n as u32 - 1) % 3];
+                    let warmth = if hot_first { 9 - n } else { n } as f64;
+                    keys.push(key(&format!("/pin{n}"), band, Some(n), warmth));
+                }
+                assert_eq!(order_live_repos(&keys), expected, "combo={combo}");
+            }
+        }
     }
 
     #[test]
