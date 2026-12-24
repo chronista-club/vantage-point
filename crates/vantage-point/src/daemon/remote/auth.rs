@@ -64,7 +64,7 @@ struct CachedKeys {
 struct JwksCache {
     provider: Arc<dyn JwksProvider>,
     keys: RwLock<CachedKeys>,
-    /// 最後に fetch を試みた時刻。fetch 中は握るが、`keys` は塞がないので既知の `kid` は待たされない。
+    /// 最後に fetch を試みた時刻。fetch 中は握るが、`keys` は塞がないので、期限内の鍵にある `kid` は待たされない。
     last_attempt: Mutex<Option<Instant>>,
 }
 
@@ -131,7 +131,7 @@ fn rs256_key(jwk: &Jwk) -> Option<(String, DecodingKey)> {
 /// 認証を通った相手。以後のチャネル open のたびに、まだ有効かを引き直すための根拠を持つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemotePrincipal {
-    Owner { sub: String },
+    Owner { sub: String, exp: u64 },
     Paired { digest: [u8; 32] },
 }
 
@@ -168,7 +168,7 @@ impl RemoteVerifier {
                 .then_some(RemotePrincipal::Paired { digest });
         }
         match self.verify_jwt(credential).await {
-            Ok(sub) => Some(RemotePrincipal::Owner { sub }),
+            Ok(principal) => Some(principal),
             Err(e) => {
                 tracing::warn!("Remote: Creo ID JWT を拒否: {e:#}");
                 None
@@ -176,10 +176,13 @@ impl RemoteVerifier {
         }
     }
 
-    /// logout / 別アカウントへの login / `vp remote revoke` の後に、残った接続から新しいチャネルを開かせない。
+    /// JWT の期限切れ / logout / 別アカウントへの login / `vp remote revoke` の後に、残った接続から新しいチャネルを開かせない。
     pub(crate) fn is_current(&self, principal: &RemotePrincipal) -> bool {
         match principal {
-            RemotePrincipal::Owner { sub } => (self.owner_sub)().as_ref() == Some(sub),
+            RemotePrincipal::Owner { sub, exp } => {
+                (self.owner_sub)().as_ref() == Some(sub)
+                    && jsonwebtoken::get_current_timestamp() <= exp.saturating_add(CLOCK_SKEW_SECS)
+            }
             RemotePrincipal::Paired { digest } => self.pairing_is_current(digest),
         }
     }
@@ -197,7 +200,7 @@ impl RemoteVerifier {
         }
     }
 
-    async fn verify_jwt(&self, token: &str) -> Result<String> {
+    async fn verify_jwt(&self, token: &str) -> Result<RemotePrincipal> {
         let owner = (self.owner_sub)()
             .context("この Mac は未ログイン（`vp auth login` で本人を登録してください）")?;
         let header = jsonwebtoken::decode_header(token)?;
@@ -220,10 +223,13 @@ impl RemoteVerifier {
         #[derive(serde::Deserialize)]
         struct Claims {
             sub: String,
+            exp: u64,
         }
-        Ok(jsonwebtoken::decode::<Claims>(token, &key, &validation)?
-            .claims
-            .sub)
+        let claims = jsonwebtoken::decode::<Claims>(token, &key, &validation)?.claims;
+        Ok(RemotePrincipal::Owner {
+            sub: claims.sub,
+            exp: claims.exp,
+        })
     }
 }
 
@@ -457,6 +463,18 @@ pub(super) mod tests {
         for changed in [None, Some("auth0|other".to_string())] {
             *owner.lock().unwrap() = changed;
             assert!(!verifier.is_current(&principal));
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_principal_expires_with_its_jwt() {
+        let dir = tempfile::tempdir().unwrap();
+        let verifier = verifier(&TestIdp::new("k1"), dir.path());
+        let now = jsonwebtoken::get_current_timestamp();
+        for (exp, expected) in [(now + 600, true), (now - 30, true), (now - 120, false)] {
+            let sub = OWNER.to_string();
+            let principal = RemotePrincipal::Owner { sub, exp };
+            assert_eq!(verifier.is_current(&principal), expected, "{exp} / {now}");
         }
     }
 

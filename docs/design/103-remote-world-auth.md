@@ -32,7 +32,7 @@ daemon の起動を止めない、という既存の動作を保つため（`run
 
 チャネルが増えても自動で門の内側に入る。写されなかったチャネルは、素通しではなく Remote に存在しない。
 
-principal はチャネルを開くたびに確かめ直す。logout、別アカウントへの login、`vp remote revoke` の後は、
+principal はチャネルを開くたびに確かめ直す。JWT の期限切れ（同じく 60 秒まで許容）、logout、別アカウントへの login、`vp remote revoke` の後は、
 つながったままの接続からも新しいチャネルを開けない。`vp auth logout --for hub` のように片方の token だけを
 捨てた時は、残った token の `sub` を本人とするので、ここでの logout には当たらない。
 
@@ -41,6 +41,7 @@ principal はチャネルを開くたびに確かめ直す。logout、別アカ�
 - library は handler を呼ぶ前に open の成功を返す。**未認証でも open は成功に見える**。最初の request に
   `{"error":"unauthenticated"}` の Error frame が返り、チャネルが閉じる。
 - client は `unison.auth` の `AuthResult.ok == true` を待ってから業務チャネルを開く。
+- JWT の期限が切れたら、新しい JWT で `Authenticate` をやり直す。同じ接続のままでよい。
 
 ## credential
 
@@ -118,8 +119,7 @@ daemon 同士の direct 接続を使うには、pin と credential の対応が�
 
 - 接続直後の `__identity` は未認証の相手にも届き、server 名・version・チャネル名の一覧が見える（library の仕様）。
 - 未認証の接続は、相手が切るまで残る。接続数の上限は無い。
-- 認証は接続に対して 1 回。JWT の `exp` を過ぎても、つながっている間は使える。
-- revoke や logout の時点で開いているチャネルは、端末が切断するか daemon を再起動するまで残る。
+- JWT の期限切れ、revoke、logout の時点で開いているチャネルは、端末が切断するか daemon を再起動するまで残る。
 - 認証を通った端末は Local と同じ操作ができる。チャネルごとの権限は分けていない。
 - Local は同じ Mac の process を区別しない（以前と同じ）。
 - Windows では秘密鍵とトークンの権限を state directory の ACL に任せる。
@@ -137,7 +137,7 @@ daemon 同士の direct 接続を使うには、pin と credential の対応が�
 - 単体: JWT（本人 / 別人 / `exp` / `aud` / `iss` / `nbf` / 欠けた claim / 改ざん / 別の鍵 / `none` / HS256）、
   JWKS の取り直し、トークンの一致・不一致・失効、証明書の再利用・破損・権限、URL、port
 - 実 QUIC: 未認証で全チャネルが拒否、本人の JWT で `lanes/list` が成功、認証失敗後も施錠のまま、
-  失効後に新しいチャネルを拒否、提示した証明書と指紋の一致、Local は両方の loopback で credential なしで成功
+  失効後に新しいチャネルを拒否、同じ接続での認証のやり直し、提示した証明書と指紋の一致、Local は両方の loopback で credential なしで成功
 - HTTP: loopback 以外の peer は health も shutdown も 403
 
 実機で未確認: 実物の Creo ID トークン、iPhone からの LAN / Tailscale 接続、macOS のファイアウォール、Windows の IPv4。

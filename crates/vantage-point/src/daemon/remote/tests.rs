@@ -97,6 +97,21 @@ async fn failed_authentication_leaves_the_connection_locked() {
         .await
         .unwrap_err();
     assert!(error.contains("unauthenticated"), "{error}");
+
+    // 同じ接続のまま認証し直せる（期限切れの JWT を更新する client の道）。
+    let token = fx.idp.sign("k1", &claims(OWNER));
+    let auth = client.open_channel(AUTH_CHANNEL_NAME).await.unwrap();
+    let result: Value = auth
+        .request(
+            unison::network::AUTHENTICATE_METHOD,
+            &json!({"credential": token.as_bytes()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["ok"], true);
+    request(&client, "daemon-control", "lanes/list")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

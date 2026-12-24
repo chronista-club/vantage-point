@@ -51,7 +51,7 @@ pub struct DaemonState {
     pub actor_registry: Arc<RwLock<crate::capability::ActorRegistry>>,
     pub(crate) link: Arc<crate::daemon::link::LinkHub>,
     pub usage: Arc<crate::usage::UsageService>,
-    /// Remote World listener が待ち受けている間だけ値を持つ。
+    /// Remote World listener が起動できた時だけ値を持つ。
     pub(crate) remote: super::remote::RemoteInfoCell,
 }
 
