@@ -498,11 +498,12 @@ async fn context_arrives_before_the_first_turn_and_after_each_turn() {
     assert_context(&feed.next("context_usage").await, 300, 900);
     assert!(rig.users().is_empty(), "turn を起こさない");
 
-    // 開き直した GUI には、内訳を消す ReplayStart より後に届く。
+    // 開き直した GUI には、内訳を消す ReplayStart より後に、取り直した値が届く。
+    std::fs::write(rig.dir.join("context.json"), context_response(350, 900)).unwrap();
     rig.call("conversation_demand_start", json!({"session": 1}))
         .await;
     feed.next("replay_end").await;
-    assert_context(&feed.next("context_usage").await, 300, 900);
+    assert_context(&feed.next("context_usage").await, 350, 900);
 
     std::fs::write(rig.dir.join("context.json"), context_response(400, 900)).unwrap();
     std::fs::write(

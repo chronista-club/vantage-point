@@ -161,13 +161,16 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     topic_router
                         .conversation_progress
                         .observe_engine(&lane, session, generation, &event);
-                    activity.store(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    // ゲージの更新は会話の活動ではない（GUI を開き直しただけでも届く）。
+                    if !matches!(event, ConversationEvent::ContextUsage { .. }) {
+                        activity.store(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     match &event {
                         ConversationEvent::ReplayStart => replaying = true,
                         ConversationEvent::ReplayEnd { .. } => replaying = false,
@@ -561,6 +564,37 @@ mod tests {
             }
         ));
         assert!(!active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// GUI を開き直すと Context を取り直す。それを会話の活動に数えると、止まった lane が動いて見える。
+    #[tokio::test]
+    async fn context_usage_is_not_conversation_activity() {
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut events) = router
+            .subscribe("repo/conversation/data/vp~root/event")
+            .await;
+        let (tx, rx) = broadcast::channel(16);
+        let activity = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let _pump = spawn_lane_conversation_pump(
+            "vp/root".into(),
+            1,
+            rx,
+            router,
+            None,
+            Arc::clone(&activity),
+            Default::default(),
+        );
+        tx.send(ConversationEvent::ContextUsage {
+            context_tokens: 1,
+            context_window: 2,
+            turn_usage: None,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(activity.load(std::sync::atomic::Ordering::Relaxed), 7);
     }
 
     #[tokio::test]
