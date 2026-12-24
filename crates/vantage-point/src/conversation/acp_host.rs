@@ -11,7 +11,7 @@ use agent_client_protocol::v1::schema::{
 use tokio::sync::broadcast;
 
 use super::acp_config::{AcpConfigOption, AcpConfigView};
-use super::attachments::LoadedFile;
+use super::attachments::{LoadedFile, SubmitMedia};
 use super::event::ConversationEvent;
 use super::host::{ImageInput, InFlight};
 use super::replay_source::{AttachFuture, ReplayAttach, ReplayPort, ReplayRequester, ReplaySource};
@@ -489,7 +489,7 @@ impl AcpAgentHost {
         })
     }
 
-    /// ファイルを添えて送る。先に [`AcpConfigHandle::check_files`] を待つこと（起動の途中は断られる）。
+    /// ファイルを添えて送る。先に [`AcpConfigHandle::check_media`] を待つこと（起動の途中は断られる）。
     pub fn submit_with_files(
         &self,
         prompt: &str,
@@ -629,22 +629,21 @@ impl AcpConfigHandle {
         self.grok.apply(self, desired).await
     }
 
-    /// 動いている engine が、これらのファイルの種類を受け付けるか（会話の確定まで待つ）。
+    /// 動いている engine が、ファイルつきの発話の添付をすべて受け付けるか（会話の確定まで待つ）。
+    /// [`AcpAgentHost::submit_with_files`] は画像も能力で断るので、ここでも一緒に見る。
     ///
     /// engine が起動できなかった時は Ok: 続く送信が失敗し、呼び手がいつもの経路で engine を作り直す。
-    pub(crate) async fn check_files(&self, files: &[LoadedFile]) -> Result<(), String> {
+    pub(crate) async fn check_media(&self, media: SubmitMedia<'_>) -> Result<(), String> {
         let Ok(capabilities) = self.host.prompt_capabilities().await else {
             return Ok(());
         };
-        match files
-            .iter()
-            .find(|file| !capabilities.supports(&file.media_type))
-        {
+        let images = media.images.iter().map(|image| &image.media_type);
+        let files = media.files.iter().map(|file| &file.media_type);
+        match images.chain(files).find(|m| !capabilities.supports(m)) {
             None => Ok(()),
-            Some(file) => Err(format!(
-                "動いている {} は {} の添付に対応していません（CLI を更新してください）",
+            Some(media_type) => Err(format!(
+                "動いている {} は {media_type} の添付に対応していません（CLI を更新してください）",
                 self.engine.name(),
-                file.media_type
             )),
         }
     }

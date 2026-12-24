@@ -1014,17 +1014,17 @@ async fn load_files(
         .map_err(|e| format!("conversation_submit: 添付の読み込みに失敗: {e}"))?
 }
 
-/// 動いている engine が添付の種類を受け付けるかを、送る前に確かめる。
+/// 動いている engine がファイルつきの発話の添付を受け付けるかを、送る前に確かめる（画像だけの発話は見ない）。
 ///
 /// 送ってからの失敗は engine の作り直しにつながり（[`ensure_and_submit_chat`]）、走っている turn を
 /// 巻き込む。起動の途中なら確定を待つので、pool の lock は持たない。
-async fn check_files(
+async fn check_media(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
     session: Option<crate::lane::session_registry::SessionKey>,
-    files: &[crate::conversation::LoadedFile],
+    media: crate::conversation::SubmitMedia<'_>,
 ) -> Result<(), String> {
-    if files.is_empty() {
+    if media.files.is_empty() {
         return Ok(());
     }
     let handle = {
@@ -1034,7 +1034,7 @@ async fn check_files(
             .map_err(|e| e.to_string())?;
         pool.intent_config_handle(crate::conversation::EngineKind::Agy, addr, resolved.key)?
     };
-    handle.check_files(files).await
+    handle.check_media(media).await
 }
 
 pub(crate) async fn ensure_and_submit_chat(
@@ -1056,7 +1056,7 @@ pub(crate) async fn ensure_and_submit_chat(
         .ensure_chat_engine_reported(&addr, session, &state.topic_router)
         .await
         .map_err(|e| format!("{ctx}: {e}"))?;
-    check_files(state, &addr, session, media.files).await?;
+    check_media(state, &addr, session, media).await?;
 
     let submit_result = state
         .lane_pool
@@ -1078,7 +1078,7 @@ pub(crate) async fn ensure_and_submit_chat(
                 .await
                 .map_err(|e| format!("{ctx}: engine 再起動失敗: {e}"))?;
         }
-        check_files(state, &addr, session, media.files).await?;
+        check_media(state, &addr, session, media).await?;
         state
             .lane_pool
             .read()
@@ -2810,6 +2810,37 @@ mod tests {
                 "{uri}"
             );
             assert_eq!(blocks[3]["data"], "AAAA");
+        }
+
+        /// ファイルと一緒の画像も、送る前に能力を見る（送ってから断られると engine の作り直しになる）。
+        #[tokio::test]
+        async fn conversation_submit_checks_images_sent_with_files() {
+            let _state_dir = crate::test_env::state_dir_async().await;
+            let script = Script {
+                agy: true,
+                no_image: true,
+                ..Script::default()
+            };
+            let (state, address, agent) = agy_chat_state("noimage", script).await;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.pdf");
+            std::fs::write(&path, b"x").unwrap();
+            let error = dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                serde_json::json!({
+                    "lane": address.to_string(), "session": 1, "prompt": "読んで",
+                    "images": [{"media_type": "image/png", "data": "BBBB"}],
+                    "files": [{"path": path, "media_type": "application/pdf"}],
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("image/png") && error.contains("CLI を更新"),
+                "{error}"
+            );
+            assert_eq!(agent.methods(), ["initialize", "session/new"]);
         }
 
         /// 送れない添付は、発話ごと断る。engine は作り直さない（走っている turn を巻き込まない）。

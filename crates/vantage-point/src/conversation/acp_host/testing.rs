@@ -27,6 +27,8 @@ pub(crate) struct Script {
     pub ignore_config: bool,
     /// agy 1.6.4 と同じ能力（fork・追加の作業 root・添付）を名乗り、`session/fork` に `fork-1` を返す。
     pub agy: bool,
+    /// `agy` の能力から画像だけを外す。
+    pub no_image: bool,
 }
 
 pub(crate) type Log = Arc<Mutex<Vec<(String, Value)>>>;
@@ -225,7 +227,7 @@ async fn run(
                         "protocolVersion": 1,
                         "agentCapabilities": {
                             "loadSession": true,
-                            "promptCapabilities": {"image": true, "audio": true, "embeddedContext": true},
+                            "promptCapabilities": {"image": !script.no_image, "audio": true, "embeddedContext": true},
                             "sessionCapabilities": {"fork": {}, "close": {}, "additionalDirectories": {}},
                             "_meta": {"antigravity": {"systemPrompt": {"append": true}}},
                         },

@@ -109,7 +109,7 @@ impl EngineKind {
     /// 画像のほかに受け付けるファイル（PDF・音声・動画）。None なら画像だけ、または添付なし。
     ///
     /// roster で広告するための静的な表。動いている agy が古くて受け付けない時は、送る直前に
-    /// `promptCapabilities` を見て断る（[`super::AcpConfigHandle::check_files`]）。
+    /// `promptCapabilities` を見て断る（[`super::AcpConfigHandle::check_media`]）。
     pub fn attachment_support(self) -> Option<super::AttachmentSupport> {
         (self == Self::Agy).then(super::AttachmentSupport::agy)
     }

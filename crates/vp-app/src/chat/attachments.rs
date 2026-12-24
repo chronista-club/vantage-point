@@ -130,6 +130,12 @@ impl AttachCaps {
         let (Some(support), Some(media_type)) = (&self.files, self.file_media_type(path)) else {
             return Err(format!("このエンジンが受け付けない形式です（{name}）"));
         };
+        // path は JSON の文字列で daemon へ渡す。
+        if path.to_str().is_none() {
+            return Err(format!(
+                "ファイル名を UTF-8 で表せないため添付できません（{name}）"
+            ));
+        }
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("ファイルを確認できません（{name}）: {e}"))?;
         if !meta.is_file() {
@@ -241,12 +247,23 @@ pub fn pending_label(attachments: &[AttachedImage]) -> String {
     }
 }
 
-/// 送信の payload を、中身を持つ画像（`images`）と path だけのファイル（`files`）に分ける。
+/// daemon の `conversation_submit` の payload。中身を持つ画像は `images`、path だけのファイルは `files` に分ける。
 #[must_use]
-pub fn split_payload(attachments: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
-    attachments
+pub fn submit_payload(
+    lane: &str,
+    session: Option<u32>,
+    prompt: &str,
+    client_user_message_id: &str,
+    attachments: Vec<Value>,
+) -> Value {
+    let (images, files): (Vec<_>, Vec<_>) = attachments
         .into_iter()
-        .partition(|attachment| attachment.get("path").is_none())
+        .partition(|attachment| attachment.get("path").is_none());
+    serde_json::json!({
+        "lane": lane, "prompt": prompt, "session": session,
+        "images": images, "files": files,
+        "client_user_message_id": client_user_message_id,
+    })
 }
 
 #[cfg(test)]
@@ -375,13 +392,31 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_json_cannot_carry_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/\xff.pdf"));
+        assert!(caps().read(1, path).unwrap_err().contains("UTF-8"));
+    }
+
+    /// key の名前は daemon の `handle_conversation_submit` が読むもの。
     #[test]
     fn payload_splits_into_inline_images_and_paths() {
         let image = serde_json::json!({"media_type": "image/png", "data": "AAAA"});
         let file = serde_json::json!({"media_type": "video/mp4", "path": "/v.mp4"});
         assert_eq!(
-            split_payload(vec![file.clone(), image.clone()]),
-            (vec![image], vec![file])
+            submit_payload(
+                "vp/lead",
+                Some(2),
+                "読んで",
+                "r1",
+                vec![file.clone(), image.clone()]
+            ),
+            serde_json::json!({
+                "lane": "vp/lead", "session": 2, "prompt": "読んで",
+                "client_user_message_id": "r1", "images": [image], "files": [file],
+            })
         );
     }
 

@@ -6593,14 +6593,19 @@ impl VpShell {
             .update(cx, |textarea, cx| {
                 textarea.set_text(failed.text, window, cx);
             });
+        let mut error = None;
         for img in failed.images {
             let preview_id = self.chat_ui.next_image_id;
-            let _ = self.chat_ui.push_attached_image(
+            if let Err(err) = self.chat_ui.push_attached_image(
                 lane,
                 session,
                 AttachedImage::from_wire_image(preview_id, format!("image-{preview_id}"), img),
-            );
+            ) {
+                error = Some(err);
+                break;
+            }
         }
+        self.chat_ui.set_attachment_error(lane, session, error);
         cx.notify();
     }
 
