@@ -158,15 +158,16 @@ final class CockpitStore {
     }
 
     /// 使っていない Creo ID なら、今の接続と一覧はそのまま残す。
+    /// 使っている方が誰か分からないままだと、一緒に消えるので畳む。
     func signOutAccount(_ id: String) async {
-        guard id != activeAccountID else { return await signOut() }
+        let active = savedAccounts.first { $0.id == activeAccountID }
+        if id == active?.id || active?.sub == nil { return await changeAccount { try await $0.signOutAccount(id: id) } }
         do { try await auth.signOutAccount(id: id) } catch { worldsError = error.localizedDescription }
         await syncAccounts()
     }
 
     func signOut() async {
-        guard let id = activeAccountID else { return }
-        await changeAccount { try await $0.signOutAccount(id: id) }
+        if let activeAccountID { await signOutAccount(activeAccountID) }
     }
 
     private func changeAccount(_ change: (CreoAuth) async throws -> Void) async {
@@ -198,9 +199,7 @@ final class CockpitStore {
         await discover()
         guard savedAccounts.contains(where: { $0.email == nil }) else { return }
         await auth.resolveProfiles()
-        let wasSignedIn = isSignedIn
         await syncAccounts()
-        if wasSignedIn, !isSignedIn { leaveAccount() }
     }
 
     private func discover() async {

@@ -267,15 +267,28 @@ actor FakeCreoID {
         #expect(await make().accounts.activeID == "a")
     }
 
-    /// 誰か分からないままの枠が、いまサインアウトした本人かもしれない。
-    @Test func signingOutDoesNotSlipIntoAnUnidentifiedAccount() async throws {
+    /// 誰か分からないままの枠は、サインアウトする本人かもしれないので一緒に消す。
+    @Test func signingOutAlsoRemovesUnidentifiedAccounts() async throws {
         try saveTokens(CreoAuth.legacyKey, "a-old", "a-r")
         let auth = make()
+        try await auth.exchange(code: "b", verifier: "v")
         try await auth.exchange(code: "a", verifier: "v")
         try await auth.signOutAccount(id: "a")
-        #expect(await !auth.isSignedIn)
-        await auth.resolveProfiles()
-        #expect(await auth.accounts.saved.isEmpty, "本人だったと分かれば、一覧にも戻さない")
+        // 起動し直した側を先に見る。サインアウトの時点で消えていないと、ここで戻ってくる。
+        for auth in [make(), auth] {
+            await auth.resolveProfiles()
+            #expect(await auth.accounts.saved.map(\.id) == ["b"])
+            #expect(await auth.accounts.activeID == "b")
+        }
+        #expect(try tokens(CreoAuth.legacyKey) == nil)
+    }
+
+    @Test func signingOutAnUnidentifiedAccountLeavesTheOthers() async throws {
+        try saveTokens(CreoAuth.legacyKey, "a-old", "a-r")
+        let auth = make(), old = try #require(await auth.accounts.activeID)
+        try await auth.exchange(code: "b", verifier: "v")
+        try await auth.signOutAccount(id: old)
+        #expect(await auth.accounts.saved.map(\.id) == ["b"])
     }
 
     /// 1 人目を確かめている間に、2 人目の更新が別の所で済む。

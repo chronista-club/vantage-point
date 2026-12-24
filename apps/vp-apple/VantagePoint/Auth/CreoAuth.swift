@@ -61,8 +61,6 @@ actor CreoAuth {
     private var signOuts = 0
     /// 仮の id から `sub` への読み替え。仮の id で始めた接続が、そのまま続けられるようにする。
     private var promoted: [String: String] = [:]
-    /// 起動してからサインアウトした `sub`。誰か分からない枠がその人だったと後で分かっても、戻さない。
-    private var signedOut: Set<String> = []
 
     init(config: OIDCConfig, secrets: any SecretStore, post: @escaping Post = CreoAuth.urlSessionPost) {
         self.config = config
@@ -97,23 +95,25 @@ actor CreoAuth {
         if let activeID { try signOutAccount(id: activeID) }
     }
 
-    /// 使っている人を消したら、残りの先頭へ移る。誰か分からない人へは移らない（いま消した本人かもしれない）。
+    /// 使っている人を消したら、残りの先頭へ移る。
+    /// 誰か分からないままの枠は、消す本人かもしれない。後で本人と分かって戻ってこないよう、一緒に消す。
     func signOutAccount(id: String) throws {
         try load()
         let id = current(id)
         signOuts += 1
-        signedOut.insert(id)
-        try drop(id, movesToNext: true)
+        guard let target = entries.first(where: { $0.account.id == id })?.account else { return }
+        try drop(movesToNext: true) { $0.id == id || (target.sub != nil && $0.sub == nil) }
     }
 
     /// 手元からは必ず消す。保存先から消せなかった時だけ throw する。
-    private func drop(_ id: String, movesToNext: Bool) throws {
-        guard let i = entries.firstIndex(where: { $0.account.id == id }) else { return }
-        refreshing.removeValue(forKey: entries.remove(at: i).grant)?.cancel()
-        if activeID == id { activeID = movesToNext ? entries.first { $0.account.sub != nil }?.account.id : nil }
-        let removed = Result { try secrets.remove(Self.tokenKey(id)) }
+    private func drop(movesToNext: Bool, _ isGone: (CreoAccount) -> Bool) throws {
+        let gone = entries.filter { isGone($0.account) }
+        entries.removeAll { isGone($0.account) }
+        for entry in gone { refreshing.removeValue(forKey: entry.grant)?.cancel() }
+        if gone.contains(where: { $0.account.id == activeID }) { activeID = movesToNext ? entries.first?.account.id : nil }
+        let removals = gone.map { entry in Result { try secrets.remove(Self.tokenKey(entry.account.id)) } }
         try saveIndex()
-        try removed.get()
+        for removal in removals { try removal.get() }
     }
 
     private func current(_ id: String) -> String { promoted[id] ?? id }
@@ -160,7 +160,6 @@ actor CreoAuth {
             entries.append(entry)
         }
         activeID = account.id
-        signedOut.remove(account.id)
         try save(entry)
         try saveIndex()
     }
@@ -181,14 +180,14 @@ actor CreoAuth {
         let before = (entries, activeID), old = entries[i].account
         guard old.sub == nil || old.sub == profile.sub else { return }
         do {
-            if old.sub == nil, signedOut.contains(profile.sub) || entries.contains(where: { $0.account.id == profile.sub }) {
-                // サインアウト済みの人か、同じ人で後からサインインしてある。
+            if old.sub == nil, entries.contains(where: { $0.account.id == profile.sub }) {
+                // 同じ人で後からサインインしてある。新しい方を残す。
                 entries.remove(at: i)
             } else {
                 entries[i].account.adopt(profile)
                 try save(entries[i])
             }
-            if activeID == old.id { activeID = entries.contains { $0.account.id == profile.sub } ? profile.sub : nil }
+            if activeID == old.id { activeID = profile.sub }
             try saveIndex()
         } catch {
             // 片方だけ進めると、次の更新が一覧に無い保存先へ書かれ、再起動で古い token を読む。
@@ -234,7 +233,7 @@ actor CreoAuth {
 
     /// 失効した人を外す。本人が選んだことではないので、黙ってほかの人へは移らない。
     private func expire(_ grant: Int) -> Failure {
-        if let id = entries.first(where: { $0.grant == grant })?.account.id { try? drop(id, movesToNext: false) }
+        if let id = entries.first(where: { $0.grant == grant })?.account.id { try? drop(movesToNext: false) { $0.id == id } }
         return .signInRequired
     }
 

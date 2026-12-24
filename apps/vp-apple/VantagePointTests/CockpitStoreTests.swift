@@ -265,7 +265,7 @@ private actor FakeHub {
         #expect(store.world?.id == "p")
     }
 
-    /// 使っていた枠が、サインアウト済みの本人だったと後で分かる。
+    /// 使っている枠が誰か分からない間に、別の枠をサインアウトすると、使っている枠も一緒に消える。
     @Test func losingTheActiveAccountClosesItsConnection() async throws {
         let secrets = MemorySecretStore()
         try secrets.save(JSONEncoder().encode(TokenSet(accessToken: "a-old", refreshToken: "a-r")), for: CreoAuth.legacyKey)
@@ -277,10 +277,8 @@ private actor FakeHub {
         let store = CockpitStore(secrets: secrets, defaults: UserDefaults(suiteName: "t-\(UUID())")!, auth: auth,
                                  discoverWorlds: { [hub] _, token in await hub.discover(token) })
         await store.bootstrap()
-        await store.signOutAccount("a")
         store.begin(store.hubWorlds[0], ScriptedSession())
-        await id.setUserInfo(true)
-        await store.reload()
+        await store.signOutAccount("a")
         #expect(!store.isSignedIn && store.world == nil && store.hubWorlds.isEmpty)
     }
 
