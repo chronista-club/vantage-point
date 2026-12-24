@@ -89,7 +89,7 @@ Composer の発話に前置する `<system-reminder>`（未読合流）は人の
 Claude Code 2.1.355 での実測（API は手元の偽 server）:
 
 - `message` の中に置いた `isSynthetic` は無視される。
-- model に届く本文の先頭に `[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]` の行が付く。**nudge の本文はユーザーの承認や指示としては扱われない**ので、承認を nudge で代行しない。
+- model に届く本文の先頭に `[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]` の行が付く。model は「ユーザーの入力ではない」と告げられて読むことになるので、**ユーザーの承認を nudge で代行しない**（実 model の振る舞いの差は未計測）。
 - `UserPromptSubmit` hook は通常の発話と同じく発火し、`/cost` のような slash command も実行される。
 - transcript には `isMeta: true`・`origin.kind: "unclassified"` で、上の目印行ごと書かれる。`transcript.rs` は `isMeta` を捨てるため、目印行で始まるものだけを目印を外して `UserMessage` に戻す（nudge は replay に残る、という下記の不変条件を保つ）。目印の文言が CLI 側で変わった場合は、nudge が replay に出なくなる。
 
