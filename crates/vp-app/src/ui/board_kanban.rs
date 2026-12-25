@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::board_pane::{
     BoardItem, BoardThumbnailKind, board_thumbnail_sublabel, classify_board_thumbnail,
-    content_type_badge, format_browser_host_label, is_browser_content_type,
+    contains_diff_hunk, content_type_badge, format_browser_host_label, is_browser_content_type,
     parse_browser_item_spec,
 };
 use crate::chat::markdown::{MarkdownBlock, parse_markdown};
@@ -274,7 +274,9 @@ pub fn board_item_summary(item: &BoardItem, full_title: &str) -> String {
     } else if is_markdown(item) {
         let blocks = parse_markdown(&item.content);
         table_summary(&blocks).or_else(|| first_new(markdown_plain_lines(&blocks)))
-    } else if classify_board_thumbnail(item) == BoardThumbnailKind::Diff {
+    } else if is_type(item, &["diff", "patch"])
+        || (!is_type(item, &["html", "svg"]) && contains_diff_hunk(&item.content))
+    {
         Some(diff_summary(&item.content))
     } else {
         first_new(plain_lines(item))
@@ -581,6 +583,22 @@ mod tests {
         assert_eq!(kanban_card_view(&img).summary, "", "data URI を出さない");
         img.source_path = Some("/tmp/shots/shot.png".to_string());
         assert_eq!(kanban_card_view(&img).summary, "/tmp/shots");
+    }
+
+    #[test]
+    fn title_only_diff_keeps_the_content_summary() {
+        // タイトルの `diff` は図版を Diff にするが、本文が diff でなければ増減数は出さない
+        for (ct, content) in [
+            ("html", "<h1>案</h1><p>左に一覧</p>"),
+            ("text", "左に一覧"),
+            ("code", "左に一覧"),
+        ] {
+            let v = kanban_card_view(&item(ct, Some("画面案 before/after diff"), content));
+            assert_eq!(v.kind, BoardThumbnailKind::Diff, "{ct}");
+            assert_eq!(v.summary, "左に一覧", "{ct}");
+        }
+        assert_eq!(summary("text", Some("T"), "@@ -1 +1 @@\n-a\n+b"), "+1 −1");
+        assert_eq!(summary("patch", Some("T"), "-a\n+b\n+c"), "+2 −1");
     }
 
     #[test]

@@ -1065,7 +1065,7 @@ fn title_names_diff(item: &BoardItem) -> bool {
 
 /// unified diff の hunk 見出し（`@@ … @@`）か、`--- ` 行の直後に `+++ ` 行が続く行対を含むか。
 /// Markdown の区切り線 `---` は後ろに空白と path を持たないので行対にならない。
-fn contains_diff_hunk(src: &str) -> bool {
+pub(super) fn contains_diff_hunk(src: &str) -> bool {
     let mut prev_minus = false;
     for line in src.lines() {
         if line.starts_with("@@ ") && line[3..].contains(" @@") {
@@ -2853,7 +2853,7 @@ fn render_creo_control(
             .text_color(to_rgba(theme.text_secondary))
             .when(state != CreoChipState::Busy, |d| {
                 d.cursor_pointer()
-                    .hover(|s| s.bg(to_rgba(theme.surface_bg_subtle)))
+                    .hover(|s| s.bg(to_rgba(theme.surface_bg_emphasis)))
             })
             .on_click(cx.listener(move |shell, _ev, _win, cx| {
                 shell.run_creo_op(METHOD_CREORIZE, &lane, &item_id, cx);
@@ -2882,9 +2882,9 @@ fn render_creo_control(
         .rounded(logical_px(tokens::RADIUS_XS))
         .border_1()
         .border_color(to_rgba(theme.surface_border_subtle))
-        .when(menu_open, |d| d.bg(to_rgba(theme.surface_bg_subtle)))
+        .when(menu_open, |d| d.bg(to_rgba(theme.surface_bg_emphasis)))
         .cursor_pointer()
-        .hover(|s| s.bg(to_rgba(theme.surface_bg_subtle)))
+        .hover(|s| s.bg(to_rgba(theme.surface_bg_emphasis)))
         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
         .text_color(to_rgba(theme.text_secondary))
         .on_click(cx.listener(move |shell, _ev, _win, cx| {
