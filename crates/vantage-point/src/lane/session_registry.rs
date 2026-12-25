@@ -1093,6 +1093,7 @@ pub fn set_permission_mode(
 }
 
 /// すでに台帳にある、まだ会話の無い session に初期設定を書く。
+/// 権限だけが欠けた台帳を残さないよう、1 回の保存で書く。
 pub fn apply_seed(
     repo: &str,
     lane: &str,
@@ -1100,13 +1101,34 @@ pub fn apply_seed(
     key: SessionKey,
     seed: SessionSeed,
 ) -> std::io::Result<()> {
+    if seed.is_empty() {
+        return Ok(());
+    }
+    let base = crate::config::vp_state_dir();
+    let _guard = mutation_guard();
+    let mut reg = load_in_locked(&base, repo, lane, default_agent);
+    let entry = reg
+        .sessions
+        .iter_mut()
+        .find(|s| s.key == key)
+        .filter(|s| {
+            seed.settings
+                .as_ref()
+                .is_none_or(|settings| settings.kind().agent_name() == s.agent)
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("初期設定を書ける session がありません（repo={repo}, lane={lane}, session={key}）"),
+            )
+        })?;
     if seed.settings.is_some() {
-        set_settings(repo, lane, default_agent, key, seed.settings)?;
+        entry.settings = seed.settings;
     }
-    if let Some(mode) = &seed.permission_mode {
-        set_permission_mode(repo, lane, default_agent, key, Some(mode))?;
+    if seed.permission_mode.is_some() {
+        entry.permission_mode = seed.permission_mode;
     }
-    Ok(())
+    save_in(&base, repo, lane, &reg)
 }
 
 pub fn set_model_in(
@@ -1602,6 +1624,7 @@ pub fn reset_to_single_in(
     lane: &str,
     default_agent: &str,
     mode: SessionMode,
+    seed: SessionSeed,
 ) -> std::io::Result<()> {
     let _guard = mutation_guard();
     let (mut used_ids, mut used_shorts) = collect_existing_ids_and_short_codes(base);
@@ -1610,6 +1633,8 @@ pub fn reset_to_single_in(
     if let Some(root) = reg.sessions.first_mut() {
         root.id = mint_unique_session_id_with(&mut used_ids, &mut used_shorts, SessionId::generate);
         root.mode = mode;
+        root.settings = seed.settings;
+        root.permission_mode = seed.permission_mode;
     }
     save_in(base, repo, lane, &reg)
 }
@@ -1619,6 +1644,7 @@ pub fn reset_to_single(
     lane: &str,
     default_agent: &str,
     mode: SessionMode,
+    seed: SessionSeed,
 ) -> std::io::Result<()> {
     reset_to_single_in(
         &crate::config::vp_state_dir(),
@@ -1626,6 +1652,7 @@ pub fn reset_to_single(
         lane,
         default_agent,
         mode,
+        seed,
     )
 }
 

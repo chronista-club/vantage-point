@@ -332,9 +332,16 @@ fn engine_profiles_json(
                         ProfileAxis::Effort => &profile.effort,
                         ProfileAxis::Mode => &profile.mode,
                     };
+                    let value = value.as_deref().unwrap_or("");
+                    let value = match axis {
+                        ProfileAxis::Mode => {
+                            crate::conversation::engine_profile::canonical_mode(kind, value)
+                        }
+                        _ => value,
+                    };
                     serde_json::json!({
                         "axis": axis.name(),
-                        "value": value.as_deref().unwrap_or(""),
+                        "value": value,
                         "choices": catalog.choices(kind, *axis, profile.model.as_deref()),
                     })
                 })

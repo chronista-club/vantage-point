@@ -240,6 +240,7 @@ impl EngineCatalog {
 pub struct SessionSeed {
     pub settings: Option<EngineSettings>,
     /// 権限 mode を `EngineSettings` に持たない engine（Claude / Codex / VPCode）の初期値。
+    /// 解釈できない mode は、どの engine でも捨てずにここへ残す（[`mode_refusal`] が起動を止める）。
     pub permission_mode: Option<String>,
 }
 
@@ -268,11 +269,33 @@ pub fn resolve_seed(
         }
         None
     };
+    // 1 軸の書き間違いで、ほかの軸（特に権限）まで失わないよう、軸ごとに検査する。
+    let usable = |axis: ProfileAxis, value: &Option<String>| {
+        let value = value.as_deref()?;
+        match validate_axis(kind, axis, value) {
+            Ok(()) => Some(value.to_string()),
+            Err(e) => {
+                tracing::warn!("既定プロファイルの値を適用しません: {e}");
+                None
+            }
+        }
+    };
+    let profile = &EngineProfile {
+        engine: profile.engine.clone(),
+        model: usable(ProfileAxis::Model, &profile.model),
+        effort: usable(ProfileAxis::Effort, &profile.effort),
+        mode: profile.mode.clone(),
+    };
     let model = explicit
         .map(str::to_string)
         .or_else(|| profile.model.clone());
     let effort = profile.effort.clone();
-    let mode = profile.mode.clone();
+    let wanted_mode = profile
+        .mode
+        .as_deref()
+        .filter(|_| kind.profile_axes().contains(&ProfileAxis::Mode))
+        .map(|m| canonical_mode(kind, m).to_string());
+    let mode = wanted_mode.clone().filter(|m| is_valid_mode(kind, m));
     let settings = match kind {
         EngineKind::Claude => {
             let effort = effort.filter(|e| {
@@ -329,7 +352,8 @@ pub fn resolve_seed(
             false
         }
     });
-    let permission_mode = mode.filter(|m| holds_permission_mode(kind) && is_valid_mode(kind, m));
+    let permission_mode =
+        wanted_mode.filter(|m| holds_permission_mode(kind) || !is_valid_mode(kind, m));
     SessionSeed {
         settings,
         permission_mode,
@@ -346,6 +370,26 @@ pub fn holds_permission_mode(kind: EngineKind) -> bool {
         kind,
         EngineKind::Claude | EngineKind::Codex | EngineKind::Vpcode
     )
+}
+
+/// Claude の `default` は、CLI と Chat の表示では `manual`。手で書く人は表示の方を書く。
+pub fn canonical_mode(kind: EngineKind, mode: &str) -> &str {
+    match (kind, mode) {
+        (EngineKind::Claude, "manual") => "default",
+        _ => mode,
+    }
+}
+
+/// 台帳の mode を守って起動できないなら、その理由。
+/// 解釈できない mode を捨てると engine の既定（多くは制限なし）で始まるので、起動の方を止める。
+pub fn mode_refusal(agent: &str, permission_mode: Option<&str>) -> Option<String> {
+    let mode = permission_mode?;
+    let kind = EngineKind::from_agent(agent)?;
+    (!holds_permission_mode(kind) || !is_valid_mode(kind, mode)).then(|| {
+        format!(
+            "{agent} の既定の Mode を解釈できないため、起動を止めました。設定 ＞ 動作 ＞ Agent & Model で選び直し、新しい session を開いてください"
+        )
+    })
 }
 
 /// 起動引数や engine への要求に入る値なので、語彙が決まっている engine はその語彙だけを通す。
@@ -386,14 +430,23 @@ pub fn validate_axis(kind: EngineKind, axis: ProfileAxis, value: &str) -> Result
         ProfileAxis::Mode => is_valid_mode(kind, value),
         ProfileAxis::Effort => is_valid_effort(value),
         ProfileAxis::Model => {
-            let probe = EngineProfile {
-                model: Some(value.to_string()),
-                effort: Some("low".into()),
-                ..Default::default()
+            let model = value.to_string();
+            let probe = match kind {
+                EngineKind::Codex => Some(EngineSettings::Codex(CodexSelection {
+                    model,
+                    effort: "low".into(),
+                })),
+                EngineKind::Grok => Some(EngineSettings::Grok(GrokSettings {
+                    model: Some(model),
+                    reasoning_effort: None,
+                })),
+                EngineKind::Bokka => Some(EngineSettings::Bokka(BokkaSettings {
+                    model: Some(model),
+                    profile: None,
+                })),
+                _ => EngineSettings::from_model(kind, model),
             };
-            resolve_seed(kind, &probe, None, &EngineCatalog::default())
-                .settings
-                .is_some()
+            probe.is_some_and(|s| s.validate_shape().is_ok())
         }
     };
     ok.then_some(())
@@ -628,16 +681,50 @@ mod tests {
             .0
             .is_null()
         );
+        assert_eq!(
+            seed_json(
+                EngineKind::Agy,
+                &profile(Some("bad value"), Some("low"), Some("plan")),
+                None
+            )
+            .0,
+            serde_json::json!({"agy": {"thought_level": "low", "mode": "plan"}}),
+            "model の書き間違いで mode を失わない"
+        );
+    }
+
+    #[test]
+    fn an_unusable_mode_stops_the_engine_instead_of_loosening_it() {
         for (kind, mode) in [
             (EngineKind::Claude, "x; rm"),
+            (EngineKind::Claude, "Plan"),
             (EngineKind::Codex, "nope"),
             (EngineKind::Codex, "profile::workspace"),
             (EngineKind::Vpcode, "bypassPermissions"),
+            (EngineKind::Agy, "bad value"),
+            (EngineKind::Muse, "bad value"),
         ] {
-            assert_eq!(
-                seed_json(kind, &profile(None, None, Some(mode)), None).1,
-                None
+            let seed = resolve_seed(
+                kind,
+                &profile(None, None, Some(mode)),
+                None,
+                &EngineCatalog::default(),
             );
+            assert_eq!(seed.settings, None);
+            assert!(
+                mode_refusal(kind.agent_name(), seed.permission_mode.as_deref()).is_some(),
+                "{kind:?} {mode}"
+            );
+        }
+        for (kind, mode, saved) in [
+            (EngineKind::Claude, "manual", Some("default")),
+            (EngineKind::Codex, "profile:team", Some("profile:team")),
+            (EngineKind::Agy, "plan", None),
+            (EngineKind::Grok, "plan", None),
+        ] {
+            let (_, mode) = seed_json(kind, &profile(None, None, Some(mode)), None);
+            assert_eq!(mode.as_deref(), saved, "{kind:?}");
+            assert_eq!(mode_refusal(kind.agent_name(), mode.as_deref()), None);
         }
     }
 

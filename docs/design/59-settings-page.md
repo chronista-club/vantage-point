@@ -145,10 +145,10 @@ engine-profiles {
 | engine | Model | Effort | Mode | Console（TUI）への反映 |
 |---|---|---|---|---|
 | Claude | ✓ | ✓ | ✓ | 3 軸 |
-| Codex | ✓ | ✓（model と組） | ✓ | 3 軸。名前付きの権限（`profile:…`）は Chat だけ |
+| Codex | ✓ | ✓（model と組） | ✓ | 3 軸 |
 | agy | ✓ | ✓（`thought_level`） | ✓ | 3 軸 |
 | Grok | ✓ | ✓ | — | 2 軸 |
-| Muse | ✓ | — | ✓ | Model だけ（TUI は `--yolo` 固定） |
+| Muse | ✓ | — | ✓ | Model と、Mode の有無。Mode が未指定か `allowAll` なら `--yolo`、それ以外は Muse の既定（承認と sandbox が有効） |
 | Bokka | ✓ | — | — | Chat 専用 |
 | VPCode | ✓ | — | ✓ | Chat 専用。一覧には出さない |
 | OpenCode | — | — | — | OpenCode 自身の設定で選ぶ |
@@ -160,10 +160,13 @@ ACP の config options）を daemon が控え、engine の休眠後も出す。�
 権限 mode の保存先は engine で違う。agy / Muse は `EngineSettings`、Claude / Codex / VPCode は session 台帳の
 `permission_mode`。
 
+- **指定した権限を守れない時は、緩い既定に倒さず止まる。** 解釈できない Mode（手書きの綴り違いなど）は台帳に
+  残して engine の起動を断る。初期設定を保存できない Lane は作らない。agy / Muse は、頼んだ Mode が効いたことを
+  最初の発話の前に確かめ、効いていなければ送信を断る（Chat で Mode を選び直せば送れる）。Codex に無い権限名を
+  渡した時は Codex が起動を断る。Mode の軸を持たない engine（Grok など）の行に書いた `mode` は読まない。
 - Claude と VPCode は engine を起こすたびに台帳の値を使い、Chat で切り替えた mode も台帳に残す（休眠から戻った時に、
   選んだものと違う mode で動かないため）。plan の承認で Claude 自身が mode を変えた分は台帳に戻らない。
-- Codex の会話は自分の権限を覚えるので、新しい thread を始める時だけ渡す。渡した権限が使えなければ、緩い権限で
-  始めずに失敗を表示する。フルアクセスを既定にする時は、Chat と同じく確認を挟む。
+- Codex の会話は自分の権限を覚えるので、新しい thread を始める時だけ渡す。フルアクセスを既定にする時は、Chat と同じく確認を挟む。
 
 ### 5.2 アイドル時間を 1 つにする理由
 

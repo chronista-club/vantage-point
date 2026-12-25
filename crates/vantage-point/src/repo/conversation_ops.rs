@@ -1014,26 +1014,38 @@ async fn load_files(
         .map_err(|e| format!("conversation_submit: 添付の読み込みに失敗: {e}"))?
 }
 
-/// 動いている engine がファイルつきの発話の添付を受け付けるかを、送る前に確かめる（画像だけの発話は見ない）。
+/// 頼んだ権限 mode が効いているかと、ファイルつきの発話の添付を受け付けるかを、送る前に確かめる
+/// （画像だけの発話の添付は見ない）。
 ///
 /// 送ってからの失敗は engine の作り直しにつながり（[`ensure_and_submit_chat`]）、走っている turn を
 /// 巻き込む。起動の途中なら確定を待つので、pool の lock は持たない。
-async fn check_media(
+async fn check_before_submit(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
     session: Option<crate::lane::session_registry::SessionKey>,
     media: crate::conversation::SubmitMedia<'_>,
 ) -> Result<(), String> {
-    if media.files.is_empty() {
-        return Ok(());
-    }
+    use crate::conversation::EngineKind;
     let handle = {
         let pool = state.lane_pool.read().await;
         let resolved = pool
             .resolve_chat_session(addr, session)
             .map_err(|e| e.to_string())?;
-        pool.intent_config_handle(crate::conversation::EngineKind::Agy, addr, resolved.key)?
+        match EngineKind::from_agent(&resolved.agent) {
+            Some(kind @ (EngineKind::Agy | EngineKind::Muse)) => {
+                Some(pool.intent_config_handle(kind, addr, resolved.key)?)
+            }
+            _ if media.files.is_empty() => None,
+            _ => Some(pool.intent_config_handle(EngineKind::Agy, addr, resolved.key)?),
+        }
     };
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    handle.check_mode().await?;
+    if media.files.is_empty() {
+        return Ok(());
+    }
     handle.check_media(media).await
 }
 
@@ -1056,7 +1068,7 @@ pub(crate) async fn ensure_and_submit_chat(
         .ensure_chat_engine_reported(&addr, session, &state.topic_router)
         .await
         .map_err(|e| format!("{ctx}: {e}"))?;
-    check_media(state, &addr, session, media).await?;
+    check_before_submit(state, &addr, session, media).await?;
 
     let submit_result = state
         .lane_pool
@@ -1078,7 +1090,7 @@ pub(crate) async fn ensure_and_submit_chat(
                 .await
                 .map_err(|e| format!("{ctx}: engine 再起動失敗: {e}"))?;
         }
-        check_media(state, &addr, session, media).await?;
+        check_before_submit(state, &addr, session, media).await?;
         state
             .lane_pool
             .read()

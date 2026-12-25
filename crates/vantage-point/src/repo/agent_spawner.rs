@@ -236,7 +236,6 @@ fn claude_command(
 }
 
 /// 新しい会話だけに渡す引数。再開した会話は、自分の model と権限を覚えている。
-/// 名前付きの権限プロファイルは TUI の引数で渡せないので、Codex の設定に任せる。
 fn codex_fresh_args(
     selection: Option<&crate::conversation::codex_settings::CodexSelection>,
     mode: Option<&str>,
@@ -250,6 +249,10 @@ fn codex_fresh_args(
             " -m '{}' -c 'model_reasoning_effort={}'",
             s.model, s.effort
         ));
+    }
+    // Codex は、無い名前の権限を渡すと起動しない（緩い権限には倒れない）。
+    if let Some(profile) = mode.and_then(|m| m.strip_prefix("profile:")) {
+        args.push_str(&format!(" -c 'default_permissions={profile}'"));
     }
     let preset = mode.and_then(|m| {
         crate::conversation::codex_host::permissions::PRESETS
@@ -339,8 +342,13 @@ fn is_valid_muse_session_id(id: &str) -> bool {
     is_safe_session_id(id) && !id.starts_with('-')
 }
 
-fn muse_command(resume_id: Option<&str>, model: Option<&str>) -> String {
-    let mut fresh = "muse --yolo".to_string();
+/// Chat の Mode と TUI の引数は語彙が違う。承認を求める mode が選ばれていれば `--yolo` を外し、
+/// Muse の既定（承認と sandbox が有効）で始める。
+fn muse_command(resume_id: Option<&str>, model: Option<&str>, mode: Option<&str>) -> String {
+    let mut fresh = match mode {
+        None | Some("allowAll") => "muse --yolo".to_string(),
+        Some(_) => "muse".to_string(),
+    };
     if let Some(model) = model.filter(|m| crate::lane::engine_model::is_valid_model(m)) {
         fresh.push_str(&format!(" --model '{model}'"));
     }
@@ -354,20 +362,24 @@ fn agy_command(
     resume_id: Option<&str>,
     settings: Option<&crate::conversation::agy_settings::AgySettings>,
 ) -> String {
+    // CLI の `--mode` は、ACP の `default` にあたる値を持たない。
+    let mode = settings.map_or(String::new(), |s| {
+        quoted_flags([("--mode", s.mode.as_ref().filter(|m| *m != "default"))])
+    });
+    let fresh = settings.map_or("agy".to_string(), |s| {
+        let flags = quoted_flags([
+            ("--model", s.model.as_ref()),
+            ("--effort", s.thought_level.as_ref()),
+        ]);
+        format!("agy{flags}{mode}")
+    });
+    // agy は再開した会話の mode を覚えていないので、mode だけは再開の時も渡す。
     match resume_id.filter(|id| is_safe_session_id(id)) {
-        Some(id) if cfg!(windows) => format!("agy --conversation '{id}'; if (-not $?) {{ agy }}"),
-        Some(id) => format!("agy --conversation '{id}' || agy"),
-        None => {
-            let flags = settings.map_or(String::new(), |s| {
-                quoted_flags([
-                    ("--model", s.model.as_ref()),
-                    ("--effort", s.thought_level.as_ref()),
-                    // CLI の `--mode` は、ACP の `default` にあたる値を持たない。
-                    ("--mode", s.mode.as_ref().filter(|m| *m != "default")),
-                ])
-            });
-            format!("agy{flags}")
+        Some(id) if cfg!(windows) => {
+            format!("agy --conversation '{id}'{mode}; if (-not $?) {{ {fresh} }}")
         }
+        Some(id) => format!("agy --conversation '{id}'{mode} || {fresh}"),
+        None => fresh,
     }
 }
 
@@ -422,7 +434,17 @@ pub fn build_agent_command_for_session(
     #[cfg(windows)]
     let (program, args) = windows_shell(effective_agent, &mut env);
 
+    let console_mode = entry.and_then(|s| s.permission_mode.as_deref());
+    let refusal = engine_profile::mode_refusal(effective_agent, console_mode).or_else(|| {
+        // 引用符の中に埋まる名前なので、狭い語彙だけを通す。
+        console_mode
+            .and_then(|m| m.strip_prefix("profile:"))
+            .filter(|name| !is_valid_model(name))
+            .map(|_| "この名前の Codex の権限は Console に渡せないため、起動を止めました。Chat で開いてください".to_string())
+    });
+
     let initial_input = match crate::conversation::EngineKind::from_agent(effective_agent) {
+        Some(_) if refusal.is_some() => refusal.map(|reason| format!("echo '{reason}'\r")),
         Some(crate::conversation::EngineKind::Claude) => {
             // 発話ゼロでも meta-only transcript が書かれるので、実在でなく会話成立で判定する。
             let resume_id = conversation
@@ -473,13 +495,17 @@ pub fn build_agent_command_for_session(
             Some(format!("{}\r", opencode_command(conversation.as_deref())))
         }
         Some(crate::conversation::EngineKind::Muse) => {
-            let model = entry
+            let settings = entry
                 .and_then(|s| s.settings.as_ref())
-                .and_then(crate::conversation::EngineSettings::muse)
-                .and_then(|s| s.model.as_deref());
+                .and_then(crate::conversation::EngineSettings::muse);
+            let model = settings.and_then(|s| s.model.as_deref());
             Some(format!(
                 "{}\r",
-                muse_command(conversation.as_deref(), model)
+                muse_command(
+                    conversation.as_deref(),
+                    model,
+                    settings.and_then(|s| s.mode.as_deref())
+                )
             ))
         }
         Some(crate::conversation::EngineKind::Agy) => {
@@ -527,16 +553,16 @@ mod tests {
     fn muse_tui_model_and_untrusted_values() {
         let id = "01a21c8b-8008-7091-aa5d-2dafd79b8b0b";
         assert_eq!(
-            muse_command(Some(id), Some("muse-ember-1.0")),
+            muse_command(Some(id), Some("muse-ember-1.0"), None),
             format!(
                 "muse --yolo --model 'muse-ember-1.0' resume '{id}' || muse --yolo --model 'muse-ember-1.0'"
             )
         );
         for bad in ["", "bad'; echo BAD", "x$(id)", "ses_123", "--help"] {
-            assert_eq!(muse_command(Some(bad), None), "muse --yolo");
+            assert_eq!(muse_command(Some(bad), None, None), "muse --yolo");
         }
         for bad in ["", "bad'; echo BAD", "$(id)", "--help"] {
-            assert_eq!(muse_command(None, Some(bad)), "muse --yolo");
+            assert_eq!(muse_command(None, Some(bad), None), "muse --yolo");
         }
     }
 
@@ -1020,6 +1046,34 @@ mod tests {
     }
 
     #[test]
+    fn a_console_with_an_unusable_mode_explains_instead_of_starting() {
+        let _state = crate::test_env::state_dir();
+        let addr = LaneAddress::root("vptest-refuse");
+        for (agent, mode) in [
+            ("claude", "Plan"),
+            ("codex", "profile:two words"),
+            ("agy", "bad value"),
+        ] {
+            crate::lane::session_registry::reset_to_single(
+                "vptest-refuse",
+                "lead",
+                agent,
+                crate::lane::session_registry::SessionMode::Tui,
+                crate::conversation::SessionSeed {
+                    settings: None,
+                    permission_mode: Some(mode.into()),
+                },
+            )
+            .unwrap();
+            let input = build_agent_command(agent, &addr, Path::new("/tmp"))
+                .initial_input
+                .unwrap();
+            assert!(input.starts_with("echo '"), "{agent}: {input}");
+            assert!(!input.contains(mode), "値を shell に埋めない: {input}");
+        }
+    }
+
+    #[test]
     fn a_new_console_starts_with_the_session_profile() {
         use crate::conversation::agy_settings::AgySettings;
         use crate::conversation::codex_settings::CodexSelection;
@@ -1038,7 +1092,12 @@ mod tests {
             args,
             " -m 'gpt-a' -c 'model_reasoning_effort=high' -s read-only -a on-request"
         );
-        assert_eq!(codex_fresh_args(None, Some("profile:team")), "");
+        assert_eq!(
+            codex_fresh_args(None, Some("profile:team")),
+            " -c 'default_permissions=team'"
+        );
+        assert_eq!(muse_command(None, None, Some("onRequest")), "muse");
+        assert_eq!(muse_command(None, None, Some("allowAll")), "muse --yolo");
         let injected = CodexSelection {
             model: "gpt-a".into(),
             effort: "x' ; rm".into(),
@@ -1063,6 +1122,12 @@ mod tests {
         assert_eq!(
             agy_command(None, Some(&agy)),
             "agy --model 'gemini' --effort 'low' --mode 'plan'"
+        );
+        assert!(
+            agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"), Some(&agy)).starts_with(
+                "agy --conversation '29fa9ed4-cd23-429f-9a63-a5d490b0d9b3' --mode 'plan'"
+            ),
+            "再開しても権限を緩めない"
         );
         let default_mode = AgySettings {
             mode: Some("default".into()),

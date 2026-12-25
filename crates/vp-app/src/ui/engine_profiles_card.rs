@@ -78,11 +78,25 @@ impl ProfileAxis {
     /// 候補が並ばない理由。
     fn note(&self, engine: &EngineProfile) -> Option<String> {
         match self.choices.as_deref() {
+            Some(choices)
+                if self.axis == "mode"
+                    && !self.value.is_empty()
+                    && !choices.iter().any(|c| c.value == self.value) =>
+            {
+                Some(format!(
+                    "保存済みの「{}」は候補にありません。効かない Mode のままでは、新しい Session は始まりません。",
+                    self.value
+                ))
+            }
             None => Some(format!(
                 "候補は未取得です。{} の Chat を一度開くと選べます。",
                 engine_display_label(&engine.engine)
             )),
-            Some([]) if self.axis == "effort" && engine.value_of("model").is_empty() => {
+            Some([])
+                if engine.engine == "codex"
+                    && self.axis == "effort"
+                    && engine.value_of("model").is_empty() =>
+            {
                 Some("先に Model を選んでください。".into())
             }
             Some([]) => Some("今の Model では選べません。".into()),
@@ -576,6 +590,10 @@ mod tests {
         assert_eq!(note(0, 1).as_deref(), Some("今の Model では選べません。"));
         assert_eq!(note(1, 1).as_deref(), Some("先に Model を選んでください。"));
         assert!(note(2, 0).unwrap().contains("未取得"));
+        let mut stale = engines[0].clone();
+        stale.axes[0].axis = "mode".into();
+        stale.axes[0].value = "Plan".into();
+        assert!(stale.axes[0].note(&stale).unwrap().contains("Plan"));
     }
 
     #[test]

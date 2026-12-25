@@ -156,19 +156,20 @@ impl LanePool {
                 .unwrap_or_else(|| default_agent.to_string())
         } else {
             let mode = session_registry::default_mode_for_agent(default_agent);
-            if let Err(e) = session_registry::set_root_mode(&repo_id, label, default_agent, mode) {
-                tracing::warn!(
-                    "main 既定レンズの永続失敗（Tui 相当で継続）: repo={repo_id} err={e}"
-                );
-            }
-            if let Err(e) = session_registry::apply_seed(
+            // 初期設定を先に書く。書けなければ Chat の mode も書かない（台帳の無い root は Tui として読まれ、
+            // 権限の指定を失った Chat は起きない）。
+            let saved = session_registry::apply_seed(
                 &repo_id,
                 label,
                 default_agent,
                 1,
                 seed_for_new_session(default_agent, None),
-            ) {
-                tracing::warn!("main の既定プロファイルの永続失敗: repo={repo_id} err={e}");
+            )
+            .and_then(|()| session_registry::set_root_mode(&repo_id, label, default_agent, mode));
+            if let Err(e) = saved {
+                tracing::warn!(
+                    "main の初期設定の永続失敗（Tui 相当で継続）: repo={repo_id} err={e}"
+                );
             }
             default_agent.to_string()
         };
@@ -421,21 +422,15 @@ impl LanePool {
                 )
             })?;
         }
-        session_registry::reset_to_single(&addr.repo, &lane_label, default_agent, root_mode)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "fresh restart: session registry の初期化に失敗（addr={addr}）: {e}"
-                )
-            })?;
-        session_registry::apply_seed(
+        session_registry::reset_to_single(
             &addr.repo,
             &lane_label,
             default_agent,
-            1,
+            root_mode,
             seed_for_new_session(default_agent, None),
         )
         .map_err(|e| {
-            anyhow::anyhow!("fresh restart: 既定プロファイルの適用に失敗（addr={addr}）: {e}")
+            anyhow::anyhow!("fresh restart: session registry の初期化に失敗（addr={addr}）: {e}")
         })?;
         Ok(())
     }
@@ -1389,6 +1384,12 @@ impl LanePool {
             session: resolved.key,
             error,
         };
+        if let Some(reason) = crate::conversation::engine_profile::mode_refusal(
+            &resolved.agent,
+            resolved.permission_mode.as_deref(),
+        ) {
+            return Err(spawn_error(anyhow::anyhow!(reason)).into());
+        }
         let host = match EngineKind::from_agent(&resolved.agent) {
             Some(EngineKind::Codex) => ChatHost::Codex(
                 crate::conversation::CodexAgentHost::spawn_with_question_session(
@@ -1814,7 +1815,18 @@ impl LanePool {
         session: Option<SessionKey>,
         mode: &str,
     ) -> anyhow::Result<()> {
-        let key = self.resolve_chat_session(addr, session)?.key;
+        let resolved = self.resolve_chat_session(addr, session)?;
+        let key = resolved.key;
+        // 控えた値は次の起動引数になるので、語彙に無い値は送る前に断る。
+        if let Some(kind @ (EngineKind::Claude | EngineKind::Vpcode)) =
+            EngineKind::from_agent(&resolved.agent)
+        {
+            anyhow::ensure!(
+                crate::conversation::engine_profile::is_valid_mode(kind, mode),
+                "{} の permission mode が不正です: {mode:?}",
+                resolved.agent
+            );
+        }
         self.chat_slot(addr, Some(key))?
             .host
             .set_permission_mode(mode)
