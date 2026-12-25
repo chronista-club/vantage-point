@@ -940,6 +940,7 @@ impl LanePool {
             crate::conversation::SessionSeed {
                 settings: source.settings.clone(),
                 permission_mode: source.permission_mode.clone(),
+                start_model: None,
             },
         )
         .map_err(|e| anyhow::anyhow!("分岐した session の作成に失敗（addr={addr}）: {e}"))?;

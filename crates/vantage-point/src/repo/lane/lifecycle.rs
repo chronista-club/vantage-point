@@ -312,7 +312,12 @@ async fn adopt_lightweight_sub_inner(
                 == crate::lane::session_registry::SessionMode::Gui;
         }
         if !had_recorded_agent {
-            seed_unstarted_root(addr, &agent, None)?;
+            // `vp lane new --model` で先に書かれた model は、名指しの指定として残す。
+            let prewritten = crate::lane::session_registry::exists(&addr.repo, lane_label)
+                .then(|| crate::lane::session_registry::load(&addr.repo, lane_label, &agent))
+                .and_then(|reg| reg.sessions.into_iter().find(|s| s.key == reg.root))
+                .and_then(|root| root.settings?.claude()?.model.clone());
+            seed_unstarted_root(addr, &agent, prewritten.as_deref())?;
         }
         // TUI root の PTY が `reconcile_lane` で立ち上がるまでの窓で `Dead` と観測されないよう `Spawning` で登録する。
         let initial_state = if root_is_gui {
@@ -360,7 +365,6 @@ async fn adopt_lightweight_sub_inner(
 }
 
 /// まだ会話の無い root に、その engine の既定プロファイルを当てる。
-/// `explicit_model` が無ければ、`vp lane new --model` で先に書かれた model を名指しの指定として残す。
 ///
 /// 失敗したら lane を起こさないこと。権限の指定が欠けたまま、engine の緩い既定で始まる。
 fn seed_unstarted_root(
@@ -379,13 +383,8 @@ fn seed_unstarted_root(
     else {
         return Ok(());
     };
-    let explicit = explicit_model.or_else(|| {
-        root.settings
-            .as_ref()
-            .and_then(crate::conversation::EngineSettings::claude)
-            .and_then(|c| c.model.as_deref())
-    });
-    let seed = crate::conversation::engine_profile::seed_for_new_session(&root.agent, explicit);
+    let seed =
+        crate::conversation::engine_profile::seed_for_new_session(&root.agent, explicit_model);
     registry::apply_seed(&addr.repo, lane_label, agent, root.key, seed)
         .map_err(|e| format!("初期設定を保存できないため lane を起動しません（addr={addr}）: {e}"))
 }
@@ -506,6 +505,18 @@ async fn create_sub_seeded(
         .as_deref()
         .map(str::to_string)
         .unwrap_or_else(crate::settings_file::default_lane_agent);
+
+    if let Some(model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        && let Some(kind) = crate::conversation::EngineKind::from_agent(&agent)
+            .filter(|kind| kind.takes_model_intent())
+    {
+        use crate::conversation::engine_profile::{ProfileAxis, validate_axis};
+        validate_axis(kind, ProfileAxis::Model, model)?;
+    }
 
     // 二重 create（lane watcher の loopback を含む）を防ぐため、確認と同じ write lock 内で placeholder を insert する。
     // ⚠️ 末尾の実 insert 前に return する全経路で reservation を除去しないと、その addr は二度と作れない。
@@ -1613,6 +1624,27 @@ mod core_tests {
             .expect("作れる");
         assert_eq!(root("named").0["claude"]["model"], "sonnet");
         assert_eq!(root("named").1.as_deref(), Some("plan"));
+
+        // 作りかけで終わった同名の lane の設定は引き継がない。
+        crate::lane::session_registry::reset_to_single(
+            &state.repo_name,
+            "again",
+            "claude",
+            crate::lane::session_registry::SessionMode::Gui,
+            crate::conversation::SessionSeed {
+                settings: crate::conversation::EngineSettings::from_model(
+                    crate::conversation::EngineKind::Claude,
+                    "old".into(),
+                ),
+                permission_mode: Some("auto".into()),
+                start_model: None,
+            },
+        )
+        .unwrap();
+        create_sub_orchestrated(&state, request("again", None))
+            .await
+            .expect("作れる");
+        assert_eq!(root("again"), root("plain"));
 
         // 台帳の置き場を塞ぐ。
         let sessions = crate::config::vp_state_dir().join("conversation_sessions");

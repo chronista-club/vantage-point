@@ -40,6 +40,10 @@ struct EngineProfile {
     engine: String,
     default_lane: bool,
     is_default_lane: bool,
+    #[serde(default)]
+    mode_chat_only: bool,
+    #[serde(default)]
+    auto_approves: bool,
     axes: Vec<ProfileAxis>,
 }
 
@@ -51,6 +55,20 @@ impl ProfileAxis {
             "mode" => "Mode",
             other => other,
         }
+    }
+
+    /// その値がどこまで効くか。
+    fn scope_notes(&self, engine: &EngineProfile) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if self.axis == "mode" && engine.mode_chat_only {
+            notes.push("Chat のみに効きます。Console は engine 自身の設定で始まります。");
+        }
+        if self.axis == "mode" && engine.auto_approves {
+            notes.push(
+                "engine が承認を求めても、VP の Chat は尋ねずに許可します（承認の画面は未対応）。",
+            );
+        }
+        notes
     }
 
     /// 「既定」+ 候補 + （候補に無い）保存済みの値。
@@ -443,7 +461,13 @@ fn render_axis_chip(
                 .flex_shrink_0()
                 .text_size(logical_px(10.0))
                 .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(axis.title().to_string())),
+                .child(SharedString::from(
+                    if axis.axis == "mode" && engine.mode_chat_only {
+                        format!("{}（Chat のみ）", axis.title())
+                    } else {
+                        axis.title().to_string()
+                    },
+                )),
         )
         .child(
             div()
@@ -527,6 +551,9 @@ fn render_axis_picker(
     if !notes.is_empty() {
         panel = panel.child(caption(theme, notes.join(" / ")));
     }
+    for note in axis.scope_notes(engine) {
+        panel = panel.child(caption(theme, note));
+    }
     if let Some(value) = confirm {
         panel = panel
             .child(caption(
@@ -594,6 +621,21 @@ mod tests {
         stale.axes[0].axis = "mode".into();
         stale.axes[0].value = "Plan".into();
         assert!(stale.axes[0].note(&stale).unwrap().contains("Plan"));
+    }
+
+    #[test]
+    fn a_mode_says_where_it_does_not_apply() {
+        let mut engine = engines()[0].clone();
+        let mut mode = engine.axes[0].clone();
+        mode.axis = "mode".into();
+        assert!(mode.scope_notes(&engine).is_empty());
+        engine.mode_chat_only = true;
+        engine.auto_approves = true;
+        assert_eq!(mode.scope_notes(&engine).len(), 2);
+        assert!(
+            engine.axes[0].scope_notes(&engine).is_empty(),
+            "Model には付けない"
+        );
     }
 
     #[test]

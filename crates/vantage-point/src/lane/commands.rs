@@ -470,16 +470,16 @@ fn persist_lane_model_in(
     lane: &str,
     model: Option<&str>,
 ) -> Result<(), String> {
+    let repo = lane_state_repo_key(repo_root);
+    // 前の lane の model を「名指しの指定」と取り違えないよう、発話の無い古い台帳は先に消す。
+    super::session_registry::clear_unspoken_in(base, repo, lane)
+        .map_err(|e| format!("古い session 台帳の整理に失敗: {e}"))?;
     let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(());
     };
     if !super::engine_model::is_valid_model(model) {
         return Err(format!("model 名が不正です: {model:?}"));
     }
-    let repo = repo_root
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
     super::session_registry::set_model_in(base, repo, lane, "claude", 1, Some(model))
         .map(|_| ())
         .map_err(|e| format!("model 永続に失敗: {e}"))
@@ -1849,6 +1849,29 @@ mod tests {
             model_of("feat").as_deref(),
             Some("claude-fable-5-1"),
             "repo spawn が読む repo=basename('vp') key の session 1 に書かれる"
+        );
+
+        persist_lane_model_in(base, &repo_root, "feat", None).expect("作り直し");
+        assert_eq!(
+            model_of("feat"),
+            None,
+            "発話の無い前の lane の model は残さない"
+        );
+        persist_lane_model_in(base, &repo_root, "feat", Some("opus")).expect("record");
+        session_registry::set_conversation_in(
+            base,
+            "vp",
+            "feat",
+            "claude",
+            1,
+            Some("11111111-1111-1111-1111-111111111111"),
+        )
+        .unwrap();
+        persist_lane_model_in(base, &repo_root, "feat", None).expect("会話あり");
+        assert_eq!(
+            model_of("feat").as_deref(),
+            Some("opus"),
+            "会話の続きは残す"
         );
 
         let err =

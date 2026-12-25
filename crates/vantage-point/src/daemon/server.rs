@@ -316,7 +316,7 @@ fn engine_profiles_json(
     catalog: &crate::conversation::engine_profile::EngineCatalog,
 ) -> serde_json::Value {
     use crate::conversation::EngineKind;
-    use crate::conversation::engine_profile::ProfileAxis;
+    use crate::conversation::engine_profile::{ProfileAxis, auto_approves, mode_reaches_console};
     let lane_agent = s.default_lane.clone().unwrap_or_default();
     let lane_agent = lane_agent.agent_effective();
     s.new_pane_effective()
@@ -352,6 +352,8 @@ fn engine_profiles_json(
                 "engine": engine,
                 "default_lane": crate::settings_file::SELECTABLE_AGENTS.contains(&engine.as_str()),
                 "is_default_lane": engine == lane_agent,
+                "mode_chat_only": !mode_reaches_console(kind),
+                "auto_approves": auto_approves(kind),
                 "axes": axes,
             }))
         })
@@ -3541,6 +3543,10 @@ mod tests {
         );
         assert_eq!(row("agy")["default_lane"], true);
         assert_eq!(row("agy")["is_default_lane"], false);
+        assert_eq!(row("agy")["mode_chat_only"], false);
+        assert_eq!(row("agy")["auto_approves"], true);
+        assert_eq!(row("codex")["mode_chat_only"], true);
+        assert_eq!(row("codex")["auto_approves"], false);
         assert_eq!(row("claude")["is_default_lane"], true, "未設定なら claude");
         assert_eq!(row("muse")["default_lane"], false);
         assert_eq!(row("opencode")["axes"], serde_json::json!([]));

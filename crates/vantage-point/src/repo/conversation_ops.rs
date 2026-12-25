@@ -1642,6 +1642,7 @@ mod tests {
             crate::conversation::SessionSeed {
                 settings: Some(settings.clone()),
                 permission_mode: None,
+                start_model: None,
             },
         )
         .unwrap();

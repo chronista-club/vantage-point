@@ -235,10 +235,10 @@ fn claude_command(
     }
 }
 
-/// 新しい会話だけに渡す引数。再開した会話は、自分の model と権限を覚えている。
+/// 新しい会話だけに渡す引数。再開した会話は、自分の model を覚えている。
+/// 権限は Codex 自身の設定に任せる（VP の Mode は Chat だけに効く）。
 fn codex_fresh_args(
     selection: Option<&crate::conversation::codex_settings::CodexSelection>,
-    mode: Option<&str>,
     start_model: Option<&str>,
 ) -> String {
     let mut args = String::new();
@@ -253,19 +253,6 @@ fn codex_fresh_args(
             " -m '{}' -c 'model_reasoning_effort={}'",
             s.model, s.effort
         ));
-    }
-    // Codex は、無い名前の権限を渡すと起動しない（緩い権限には倒れない）。
-    if let Some(profile) = mode.and_then(|m| m.strip_prefix("profile:")) {
-        args.push_str(&format!(" -c 'default_permissions={profile}'"));
-    }
-    let preset = mode.and_then(|m| {
-        crate::conversation::codex_host::permissions::PRESETS
-            .iter()
-            .find(|p| p.id == m)
-    });
-    for arg in preset.map_or(&[][..], |p| p.cli_args) {
-        args.push(' ');
-        args.push_str(arg);
     }
     args
 }
@@ -346,13 +333,8 @@ fn is_valid_muse_session_id(id: &str) -> bool {
     is_safe_session_id(id) && !id.starts_with('-')
 }
 
-/// Chat の Mode と TUI の引数は語彙が違う。承認を求める mode が選ばれていれば `--yolo` を外し、
-/// Muse の既定（承認と sandbox が有効）で始める。
-fn muse_command(resume_id: Option<&str>, model: Option<&str>, mode: Option<&str>) -> String {
-    let mut fresh = match mode {
-        None | Some("allowAll") => "muse --yolo".to_string(),
-        Some(_) => "muse".to_string(),
-    };
+fn muse_command(resume_id: Option<&str>, model: Option<&str>) -> String {
+    let mut fresh = "muse --yolo".to_string();
     if let Some(model) = model.filter(|m| crate::lane::engine_model::is_valid_model(m)) {
         fresh.push_str(&format!(" --model '{model}'"));
     }
@@ -438,23 +420,18 @@ pub fn build_agent_command_for_session(
     #[cfg(windows)]
     let (program, args) = windows_shell(effective_agent, &mut env);
 
-    let console_mode = entry.and_then(|s| s.permission_mode.as_deref());
-    let refusal = engine_profile::mode_refusal(effective_agent, console_mode).or_else(|| {
-        // 引用符の中に埋まる名前なので、狭い語彙だけを通す。
-        console_mode
-            .and_then(|m| m.strip_prefix("profile:"))
-            .filter(|name| !is_valid_model(name))
-            .map(|_| "この名前の Codex の権限は Console に渡せないため、起動を止めました。Chat で開いてください".to_string())
-    });
     // agy の TUI は、知らない `--mode` に警告だけ出して既定の権限で動く。
-    let refusal = refusal.or_else(|| {
-        entry
-            .and_then(|s| s.settings.as_ref())
-            .and_then(crate::conversation::EngineSettings::agy)
-            .and_then(|s| s.mode.as_deref())
-            .filter(|m| !["default", "accept-edits", "auto", "plan"].contains(m))
-            .map(|_| "agy の Console が知らない Mode のため、起動を止めました。設定 ＞ 動作 ＞ Agent & Model で選び直し、新しい session を開いてください".to_string())
-    });
+    let unknown_agy_mode = entry
+        .and_then(|s| s.settings.as_ref())
+        .and_then(crate::conversation::EngineSettings::agy)
+        .and_then(|s| s.mode.as_deref())
+        .filter(|m| !["default", "accept-edits", "auto", "plan"].contains(m));
+    let refusal = EngineKind::from_agent(effective_agent)
+        .filter(|kind| engine_profile::mode_reaches_console(*kind))
+        .and_then(|_| {
+            let mode = entry.and_then(|s| s.permission_mode.as_deref());
+            engine_profile::mode_refusal(effective_agent, mode.or(unknown_agy_mode))
+        });
 
     let initial_input = match crate::conversation::EngineKind::from_agent(effective_agent) {
         Some(_) if refusal.is_some() => refusal.map(|reason| format!("echo '{reason}'\r")),
@@ -488,8 +465,7 @@ pub fn build_agent_command_for_session(
                 entry
                     .and_then(|s| s.settings.as_ref())
                     .and_then(crate::conversation::EngineSettings::codex),
-                entry.and_then(|s| s.permission_mode.as_deref()),
-                engine_profile::codex_start_model().as_deref(),
+                entry.and_then(|s| s.start_model.as_deref()),
             );
             Some(format!(
                 "{}\r",
@@ -515,11 +491,7 @@ pub fn build_agent_command_for_session(
             let model = settings.and_then(|s| s.model.as_deref());
             Some(format!(
                 "{}\r",
-                muse_command(
-                    conversation.as_deref(),
-                    model,
-                    settings.and_then(|s| s.mode.as_deref())
-                )
+                muse_command(conversation.as_deref(), model)
             ))
         }
         Some(crate::conversation::EngineKind::Agy) => {
@@ -567,16 +539,16 @@ mod tests {
     fn muse_tui_model_and_untrusted_values() {
         let id = "01a21c8b-8008-7091-aa5d-2dafd79b8b0b";
         assert_eq!(
-            muse_command(Some(id), Some("muse-ember-1.0"), None),
+            muse_command(Some(id), Some("muse-ember-1.0")),
             format!(
                 "muse --yolo --model 'muse-ember-1.0' resume '{id}' || muse --yolo --model 'muse-ember-1.0'"
             )
         );
         for bad in ["", "bad'; echo BAD", "x$(id)", "ses_123", "--help"] {
-            assert_eq!(muse_command(Some(bad), None, None), "muse --yolo");
+            assert_eq!(muse_command(Some(bad), None), "muse --yolo");
         }
         for bad in ["", "bad'; echo BAD", "$(id)", "--help"] {
-            assert_eq!(muse_command(None, Some(bad), None), "muse --yolo");
+            assert_eq!(muse_command(None, Some(bad)), "muse --yolo");
         }
     }
 
@@ -1063,12 +1035,7 @@ mod tests {
     fn a_console_with_an_unusable_mode_explains_instead_of_starting() {
         let _state = crate::test_env::state_dir();
         let addr = LaneAddress::root("vptest-refuse");
-        for (agent, mode) in [
-            ("claude", "Plan"),
-            ("codex", "profile:two words"),
-            ("agy", "bad value"),
-            ("agy", "Plan"),
-        ] {
+        for (agent, mode) in [("claude", "Plan"), ("agy", "bad value"), ("agy", "Plan")] {
             let kind = EngineKind::from_agent(agent).unwrap();
             let profile = crate::settings_file::EngineProfile {
                 mode: Some(mode.into()),
@@ -1091,6 +1058,39 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_only_mode_leaves_the_console_as_it_was() {
+        let _state = crate::test_env::state_dir();
+        let addr = LaneAddress::root("vptest-chat-only");
+        for (agent, mode) in [
+            ("codex", "read-only"),
+            ("codex", "nope"),
+            ("muse", "denyUnmatched"),
+        ] {
+            let input = |mode: Option<&str>| {
+                let profile = crate::settings_file::EngineProfile {
+                    mode: mode.map(Into::into),
+                    ..Default::default()
+                };
+                crate::lane::session_registry::reset_to_single(
+                    "vptest-chat-only",
+                    "lead",
+                    agent,
+                    crate::lane::session_registry::SessionMode::Tui,
+                    engine_profile::resolve_seed(
+                        EngineKind::from_agent(agent).unwrap(),
+                        &profile,
+                        None,
+                        &Default::default(),
+                    ),
+                )
+                .unwrap();
+                build_agent_command(agent, &addr, Path::new("/tmp")).initial_input
+            };
+            assert_eq!(input(Some(mode)), input(None), "{agent} {mode}");
+        }
+    }
+
+    #[test]
     fn a_new_console_starts_with_the_session_profile() {
         use crate::conversation::agy_settings::AgySettings;
         use crate::conversation::codex_settings::CodexSelection;
@@ -1104,23 +1104,14 @@ mod tests {
             model: "gpt-a".into(),
             effort: "high".into(),
         };
-        let args = codex_fresh_args(Some(&selection), Some("read-only"), None);
-        assert_eq!(
-            args,
-            " -m 'gpt-a' -c 'model_reasoning_effort=high' -s read-only -a on-request"
-        );
-        assert_eq!(
-            codex_fresh_args(None, Some("profile:team"), None),
-            " -c 'default_permissions=team'"
-        );
-        assert_eq!(muse_command(None, None, Some("onRequest")), "muse");
-        assert_eq!(muse_command(None, None, Some("allowAll")), "muse --yolo");
-        assert_eq!(codex_fresh_args(None, None, Some("gpt-z")), " -m 'gpt-z'");
+        let args = codex_fresh_args(Some(&selection), None);
+        assert_eq!(args, " -m 'gpt-a' -c 'model_reasoning_effort=high'");
+        assert_eq!(codex_fresh_args(None, Some("gpt-z")), " -m 'gpt-z'");
         let injected = CodexSelection {
             model: "gpt-a".into(),
             effort: "x' ; rm".into(),
         };
-        assert_eq!(codex_fresh_args(Some(&injected), None, None), "");
+        assert_eq!(codex_fresh_args(Some(&injected), None), "");
         assert!(codex_command(None, "/bin/sh", &args).contains(&args));
         assert!(
             !codex_command(

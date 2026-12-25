@@ -145,10 +145,10 @@ engine-profiles {
 | engine | Model | Effort | Mode | Console（TUI）への反映 |
 |---|---|---|---|---|
 | Claude | ✓ | ✓ | ✓ | 3 軸 |
-| Codex | ✓ | ✓（model と組） | ✓ | 3 軸 |
+| Codex | ✓ | ✓（model と組） | ✓（Chat のみ） | Model と Effort |
 | agy | ✓ | ✓（`thought_level`） | ✓ | 3 軸 |
 | Grok | ✓ | ✓ | — | 2 軸 |
-| Muse | ✓ | — | ✓ | Model と、Mode の有無。Mode が未指定か `allowAll` なら `--yolo`、それ以外は Muse の既定（承認と sandbox が有効） |
+| Muse | ✓ | — | ✓（Chat のみ） | Model だけ（`--yolo` は従来どおり） |
 | Bokka | ✓ | — | — | Chat 専用 |
 | VPCode | ✓ | — | ✓ | Chat 専用。一覧には出さない |
 | OpenCode | — | — | — | OpenCode 自身の設定で選ぶ |
@@ -165,6 +165,13 @@ ACP の config options）を daemon が控え、engine の休眠後も出す。�
   root は保存できていなくても既定プロファイルで動かす。agy / Muse は、頼んだ Mode が効いたことを
   最初の発話の前に確かめ、効いていなければ送信を断る（Chat で Mode を選び直せば送れる）。Codex に無い権限名を
   渡した時は Codex が起動を断る。Mode の軸を持たない engine（Grok など）の行に書いた `mode` は読まない。
+- **Codex と Muse の Mode は Chat だけに効く**（2026-12-26 lead 裁定）。CLI の引数は Chat の Mode と語彙も再開時の
+  残り方も違い、似た引数へ読み替えると指定より緩くなる場合があった（例: Codex を `-s workspace-write` で始めた
+  会話は、再開すると Codex の config の sandbox に戻る）。Console は engine 自身の設定で始める。設定画面にも
+  「Chat のみ」と出す。Console にも渡すのは、語彙が同じ Claude と agy だけ。
+- **既知の制約: ACP の engine（agy / Muse など）の承認要求は、VP が利用者に尋ねずに許可する**（`acp_host.rs` の
+  `auto_allow`、以前からの挙動）。承認を求める Mode を選んでも Chat に確認は出ない。設定画面にも書く。承認の画面は
+  別 task で扱う。
 - Claude と VPCode は engine を起こすたびに台帳の値を使い、Chat で切り替えた mode も台帳に残す（休眠から戻った時に、
   選んだものと違う mode で動かないため）。plan の承認で Claude 自身が mode を変えた分は台帳に戻らない。
 - Codex の会話は自分の権限を覚えるので、新しい thread を始める時だけ渡す。フルアクセスを既定にする時は、Chat と同じく確認を挟む。

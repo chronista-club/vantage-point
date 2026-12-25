@@ -242,6 +242,8 @@ pub struct SessionSeed {
     /// 権限 mode を `EngineSettings` に持たない engine（Claude / Codex / VPCode）の初期値。
     /// 解釈できない mode は、どの engine でも捨てずにここへ残す（[`mode_refusal`] が起動を止める）。
     pub permission_mode: Option<String>,
+    /// effort と組にできない Codex の model（[`codex_unpaired_model`]）。
+    pub start_model: Option<String>,
 }
 
 impl SessionSeed {
@@ -257,18 +259,6 @@ pub fn resolve_seed(
     explicit_model: Option<&str>,
     catalog: &EngineCatalog,
 ) -> SessionSeed {
-    let explicit = explicit_model.map(str::trim).filter(|m| !m.is_empty());
-    let explicit = if kind.takes_model_intent() {
-        explicit
-    } else {
-        if let Some(model) = explicit {
-            tracing::warn!(
-                "{} は VP からの model 単独指定を受けないため無視: {model:?}",
-                kind.agent_name()
-            );
-        }
-        None
-    };
     // 1 軸の書き間違いで、ほかの軸（特に権限）まで失わないよう、軸ごとに検査する。
     let usable = |axis: ProfileAxis, value: &Option<String>| {
         let value = value.as_deref()?;
@@ -279,6 +269,18 @@ pub fn resolve_seed(
                 None
             }
         }
+    };
+    let explicit = explicit_model.map(str::trim).filter(|m| !m.is_empty());
+    let explicit = if kind.takes_model_intent() {
+        explicit.filter(|m| usable(ProfileAxis::Model, &Some((*m).to_string())).is_some())
+    } else {
+        if let Some(model) = explicit {
+            tracing::warn!(
+                "{} は VP からの model 単独指定を受けないため無視: {model:?}",
+                kind.agent_name()
+            );
+        }
+        None
     };
     let profile = &EngineProfile {
         engine: profile.engine.clone(),
@@ -296,6 +298,7 @@ pub fn resolve_seed(
         .filter(|_| kind.profile_axes().contains(&ProfileAxis::Mode))
         .map(|m| canonical_mode(kind, m).to_string());
     let mode = wanted_mode.clone().filter(|m| is_valid_mode(kind, m));
+    let mut start_model = None;
     let settings = match kind {
         EngineKind::Claude => {
             let effort = effort.filter(|e| {
@@ -313,10 +316,8 @@ pub fn resolve_seed(
         }
         EngineKind::Codex => {
             let selection = catalog.codex_selection(profile);
-            if selection.is_none()
-                && codex_unpaired_model(profile, catalog).is_none()
-                && profile.model.is_some()
-            {
+            start_model = codex_unpaired_model(profile, catalog);
+            if selection.is_none() && start_model.is_none() && profile.model.is_some() {
                 tracing::warn!(
                     "Codex の既定 model / effort を今の候補で確認できないため適用しません: {profile:?}"
                 );
@@ -360,6 +361,7 @@ pub fn resolve_seed(
     SessionSeed {
         settings,
         permission_mode,
+        start_model,
     }
 }
 
@@ -377,10 +379,22 @@ pub fn codex_unpaired_model(profile: &EngineProfile, catalog: &EngineCatalog) ->
         .filter(|m| validate_axis(EngineKind::Codex, ProfileAxis::Model, m).is_ok())
 }
 
-/// 設定の無い Codex の session が、新しい会話を始める時に使う model。
-pub fn codex_start_model() -> Option<String> {
-    let profile = crate::settings_file::SettingsFile::load().engine_profile("codex");
-    codex_unpaired_model(&profile, &observed())
+/// Mode を Console（TUI）の起動引数にも渡せるか。CLI の語彙が Chat と同じ engine だけ。
+/// 似た引数への読み替えはしない（意味も、再開した時の残り方も CLI ごとに違う）。
+pub fn mode_reaches_console(kind: EngineKind) -> bool {
+    matches!(kind, EngineKind::Claude | EngineKind::Agy)
+}
+
+/// engine の承認要求を、VP が利用者に尋ねずに許可するか（ACP の host）。
+pub fn auto_approves(kind: EngineKind) -> bool {
+    matches!(
+        kind,
+        EngineKind::Grok
+            | EngineKind::OpenCode
+            | EngineKind::Agy
+            | EngineKind::Muse
+            | EngineKind::Bokka
+    )
 }
 
 /// 権限 mode を `SessionEntry::permission_mode` に持つ engine か。
@@ -685,6 +699,8 @@ mod tests {
             Some("gpt-z"),
             "組にできない間も model の指定は失わない"
         );
+        let seed = resolve_seed(EngineKind::Codex, &alone, None, &EngineCatalog::default());
+        assert_eq!(seed.start_model.as_deref(), Some("gpt-z"));
         assert_eq!(codex_unpaired_model(&alone, &catalog()), None);
     }
 
@@ -708,6 +724,16 @@ mod tests {
             .0,
             serde_json::json!({"agy": {"thought_level": "low", "mode": "plan"}}),
             "model の書き間違いで mode を失わない"
+        );
+        assert_eq!(
+            seed_json(
+                EngineKind::Muse,
+                &profile(None, None, Some("onRequest")),
+                Some("a/b")
+            )
+            .0,
+            serde_json::json!({"muse": {"mode": "onRequest"}}),
+            "名指しの model が不正でも mode を失わない"
         );
     }
 

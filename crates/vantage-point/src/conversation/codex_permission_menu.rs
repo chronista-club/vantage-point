@@ -18,8 +18,6 @@ pub(crate) struct PermissionPreset {
     profile: &'static str,
     approval: &'static str,
     reviewer: &'static str,
-    /// 同じ権限で TUI を起動する引数。
-    pub cli_args: &'static [&'static str],
 }
 
 pub(crate) const PRESETS: [PermissionPreset; 4] = [
@@ -30,7 +28,6 @@ pub(crate) const PRESETS: [PermissionPreset; 4] = [
         profile: ":read-only",
         approval: "on-request",
         reviewer: "user",
-        cli_args: &["-s", "read-only", "-a", "on-request"],
     },
     PermissionPreset {
         id: "standard",
@@ -39,7 +36,6 @@ pub(crate) const PRESETS: [PermissionPreset; 4] = [
         profile: ":workspace",
         approval: "on-request",
         reviewer: "user",
-        cli_args: &["-s", "workspace-write", "-a", "on-request"],
     },
     PermissionPreset {
         id: "auto-review",
@@ -48,7 +44,6 @@ pub(crate) const PRESETS: [PermissionPreset; 4] = [
         profile: ":workspace",
         approval: "on-request",
         reviewer: "auto_review",
-        cli_args: &["--approve-for-me"],
     },
     PermissionPreset {
         id: "full-access",
@@ -57,7 +52,6 @@ pub(crate) const PRESETS: [PermissionPreset; 4] = [
         profile: ":danger-full-access",
         approval: "never",
         reviewer: "user",
-        cli_args: &["-s", "danger-full-access", "-a", "never"],
     },
 ];
 

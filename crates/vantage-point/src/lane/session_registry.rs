@@ -261,6 +261,9 @@ pub struct SessionEntry {
     /// Codex は会話自身が権限を覚えるので、新しい会話を始める時だけ使う。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// 新しい会話を始める時だけ使う Codex の model。effort と組にできた設定は `settings` が持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_model: Option<String>,
     /// 最終応答の完了。会話IDを伴うので新しい会話へ時刻を流用しない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_response: Option<ResponseStamp>,
@@ -334,6 +337,7 @@ impl SessionRegistry {
                 conversation: None,
                 settings: seed.settings,
                 permission_mode: seed.permission_mode,
+                start_model: seed.start_model,
                 last_response: None,
                 title: None,
                 title_origin: None,
@@ -702,6 +706,7 @@ pub fn create_with_conversation_in(
         conversation: conversation.map(str::to_string),
         settings: seed.settings,
         permission_mode: seed.permission_mode,
+        start_model: seed.start_model,
         last_response: None,
         title: None,
         title_origin: None,
@@ -736,6 +741,7 @@ pub fn create_root_in(
         conversation: None,
         settings: seed.settings,
         permission_mode: seed.permission_mode,
+        start_model: seed.start_model,
         last_response: None,
         title: None,
         title_origin: None,
@@ -1104,10 +1110,10 @@ pub fn apply_seed(
     key: SessionKey,
     seed: SessionSeed,
 ) -> std::io::Result<()> {
-    if seed.is_empty() {
+    let base = crate::config::vp_state_dir();
+    if seed.is_empty() && !exists_in(&base, repo, lane) {
         return Ok(());
     }
-    let base = crate::config::vp_state_dir();
     let _guard = mutation_guard();
     let mut reg = load_in_locked(&base, repo, lane, default_agent);
     let entry = reg
@@ -1125,13 +1131,25 @@ pub fn apply_seed(
                 format!("初期設定を書ける session がありません（repo={repo}, lane={lane}, session={key}）"),
             )
         })?;
-    if seed.settings.is_some() {
-        entry.settings = seed.settings;
-    }
-    if seed.permission_mode.is_some() {
-        entry.permission_mode = seed.permission_mode;
-    }
+    // 空の軸も書く。作りかけで終わった同名の lane の設定が残っていることがある。
+    entry.settings = seed.settings;
+    entry.permission_mode = seed.permission_mode;
+    entry.start_model = seed.start_model;
     save_in(&base, repo, lane, &reg)
+}
+
+/// 一度も発話しないまま畳まれた、同じ名前の lane の台帳を消す。会話があれば続きなので残す。
+pub fn clear_unspoken_in(base: &Path, repo: &str, lane: &str) -> std::io::Result<()> {
+    let _guard = mutation_guard();
+    let path = registry_file_in(base, repo, lane);
+    let unspoken = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SessionRegistry>(&raw).ok())
+        .is_some_and(|reg| reg.sessions.iter().all(|s| s.conversation.is_none()));
+    if unspoken {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 pub fn set_model_in(
@@ -1638,6 +1656,7 @@ pub fn reset_to_single_in(
         root.mode = mode;
         root.settings = seed.settings;
         root.permission_mode = seed.permission_mode;
+        root.start_model = seed.start_model;
     }
     save_in(base, repo, lane, &reg)
 }
@@ -2188,6 +2207,7 @@ mod tests {
                 SessionSeed {
                     settings: None,
                     permission_mode: Some("plan".into()),
+                    start_model: None,
                 },
             )
         };
@@ -2340,6 +2360,7 @@ mod tests {
                     conversation: None,
                     settings: None,
                     permission_mode: None,
+                    start_model: None,
                     last_response: None,
                     title: None,
                     title_origin: None,
@@ -3428,6 +3449,7 @@ mod tests {
                 conversation: None,
                 settings: None,
                 permission_mode: None,
+                start_model: None,
                 last_response: None,
                 title: None,
                 title_origin: None,
@@ -3449,6 +3471,7 @@ mod tests {
                     conversation: None,
                     settings: None,
                     permission_mode: None,
+                    start_model: None,
                     last_response: None,
                     title: None,
                     title_origin: None,
@@ -3462,6 +3485,7 @@ mod tests {
                     conversation: None,
                     settings: None,
                     permission_mode: None,
+                    start_model: None,
                     last_response: None,
                     title: None,
                     title_origin: None,
@@ -3501,6 +3525,7 @@ mod tests {
                 conversation: None,
                 settings: None,
                 permission_mode: None,
+                start_model: None,
                 last_response: None,
                 title: None,
                 title_origin: None,

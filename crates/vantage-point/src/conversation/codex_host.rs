@@ -493,21 +493,17 @@ impl CodexAgentHost {
         let stderr = child.stderr.take();
         let child_pid = child.id();
 
-        let (settings, start_mode) =
+        let (settings, start_mode, start_model) =
             crate::lane::session_registry::load(&config.repo, &config.lane_label, "codex")
                 .sessions
                 .into_iter()
                 .find(|entry| entry.key == config.session_key)
-                .map(|entry| (entry.settings, entry.permission_mode))
+                .map(|entry| (entry.settings, entry.permission_mode, entry.start_model))
                 .unwrap_or_default();
         let selection = settings.and_then(|settings| match settings {
             crate::conversation::EngineSettings::Codex(sel) => Some(sel),
             _ => None,
         });
-        let start_model = selection
-            .is_none()
-            .then(super::engine_profile::codex_start_model)
-            .flatten();
         let (event_tx, _rx) = broadcast::channel::<ConversationEvent>(256);
         let inner = Arc::new(RpcInner {
             start_mode,

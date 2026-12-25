@@ -747,6 +747,12 @@ mod tests {
             Some("claude-opus-5")
         );
         assert_eq!(f.engine_profile("agy").model, None);
+        let unsupported = SettingsFile::from_kdl("default-lane agent=codex model=opus\n").unwrap();
+        assert_eq!(
+            unsupported.engine_profile("codex").model,
+            None,
+            "旧形式で無視していた組み合わせは、今も効かない"
+        );
         f.absorb_legacy_model();
         assert_eq!(
             f.to_kdl().unwrap(),
