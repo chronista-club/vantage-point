@@ -575,7 +575,7 @@ impl ChatAutoScrollState {
         let show_jump_to_bottom = !self.pinned_to_bottom
             && (!near_bottom || returned || holding)
             && !should_scroll
-            && fingerprint.item_count > 0;
+            && (fingerprint.item_count > 0 || holding);
 
         ChatScrollDecision {
             scroll_to_bottom: should_scroll,
@@ -7469,6 +7469,7 @@ mod tests {
             for &(items, offset, max) in &midway {
                 let d = sc.sync_frame("lane-a", 1, make_fp(items, 1, false), 1, offset, max);
                 assert!(!d.scroll_to_bottom && d.restore_offset_y.is_none());
+                assert!(d.show_jump_to_bottom, "再送中も最下部へ戻る操作を残す");
                 last = (offset, max);
             }
             sc.set_replaying(false);

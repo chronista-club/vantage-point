@@ -156,9 +156,6 @@ fn parse_slots(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("slots[{i}].address が必要です: {item}"))?;
-        if slots.iter().flatten().any(|pin| pin.address == address) {
-            continue;
-        }
         let path = match item.get("path") {
             None => None,
             Some(raw) => Some(
@@ -167,6 +164,9 @@ fn parse_slots(
             )
             .filter(|s| !s.is_empty()),
         };
+        if slots.iter().flatten().any(|pin| pin.address == address) {
+            continue;
+        }
         let path = match path {
             Some(path) => path.to_string(),
             None => resolve_path(address, stored, repos)
@@ -399,6 +399,11 @@ mod tests {
             json!({"slots": empty, "colors": null}),
             json!({"slots": empty, "dimGain": null}),
             json!({"slots": slots(&[json!({"path": null, "address": "vp/lane/lead"})])}),
+            // 捨てる重複でも型は検証する
+            json!({"slots": slots(&[
+                pin("/vp", "vp/lane/lead"),
+                json!({"path": null, "address": "vp/lane/lead"}),
+            ])}),
             json!({"slots": empty, "dimGain": 1.01}),
             json!({"slots": empty, "dimGain": -0.1}),
             json!({"slots": empty, "dimGain": "0.5"}),
