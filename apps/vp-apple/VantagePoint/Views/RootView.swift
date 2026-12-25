@@ -18,21 +18,20 @@ struct RootView: View {
             case .pair(let link): PairConfirmView(link: link)
             }
         }
-        // 確認が済んだ後に、設定へ戻さない。
-        .onChange(of: store.pendingPair?.id) { _, id in if id != nil { showsSettings = false } }
         .environment(\.openURL, OpenURLAction { url in
             // 会話の中のリンクから、ほかのアプリの操作やペアリングを起こさせない。
             ["http", "https"].contains(url.scheme) ? .systemAction : .discarded
         })
     }
 
-    /// シートを 2 つ並べると、片方を開いている間に届いたもう片方が出ないまま消える。1 つにまとめ、ペアリングの確認を優先する。
+    /// シートを 2 つ並べると、片方を開いている間に届いたもう片方が出ないまま消えるので、1 つにまとめる。
+    /// アカウントの削除の途中かもしれない設定は閉じさせず、ペアリングの確認は閉じた後に出す。
     private var sheet: Binding<RootSheet?> {
         Binding {
-            store.pendingPair.map(RootSheet.pair) ?? (showsSettings ? .settings : nil)
+            showsSettings ? .settings : store.pendingPair.map(RootSheet.pair)
         } set: {
             guard $0 == nil else { return }
-            if store.pendingPair != nil { store.pendingPair = nil } else { showsSettings = false }
+            if showsSettings { showsSettings = false } else { store.pendingPair = nil }
         }
     }
 }

@@ -45,29 +45,39 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(app.buttons["open-demo"].waitForExistence(timeout: 5))
     }
 
-    /// 設定を開いている間に届いたペアリングの確認も、取りこぼさない。
+    /// 設定を開いている間に届いたペアリングの確認は、設定を閉じさせず、閉じた後に出す。
     @MainActor
-    func testPairingLinkReplacesOpenSettings() throws {
+    func testPairingLinkWaitsForSettingsToClose() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
         app.buttons["open-demo"].tap()
-        let gear = app.buttons["open-settings"]
+        let gear = app.buttons["open-settings"], settings = app.navigationBars["設定"]
         XCTAssertTrue(gear.waitForExistence(timeout: 5))
-        gear.tap()
-        XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
-
-        // `app.open` はアプリを起動し直すので、動いているまま受け取る経路にならない。
-        let hex = String(repeating: "ab", count: 32)
-        XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: "vp://pair?host=192.168.1.5:32001&cert_sha256=\(hex)&token=pair:x&name=mac")))
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons
-            .matching(NSPredicate(format: "label IN {'Open', '開く'}")).firstMatch
-        if allow.waitForExistence(timeout: 3) { allow.tap() }
-        XCTAssertTrue(app.staticTexts["この Mac とペアリングしますか？"].waitForExistence(timeout: 5))
-        app.buttons["やめる"].tap()
-        XCTAssertTrue(gear.waitForExistence(timeout: 5))
-        wait(for: [expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: gear)], timeout: 5)
-        XCTAssertFalse(app.navigationBars["設定"].exists)
+        let closers: [() -> Void] = [
+            { app.buttons["完了"].tap() },
+            { settings.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.95))) },
+        ]
+        for close in closers {
+            wait(for: [expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: gear)], timeout: 5)
+            gear.tap()
+            XCTAssertTrue(settings.waitForExistence(timeout: 5))
+            // `app.open` はアプリを起動し直すので、動いているまま受け取る経路にならない。
+            let hex = String(repeating: "ab", count: 32)
+            XCUIDevice.shared.system.open(try XCTUnwrap(URL(string: "vp://pair?host=192.168.1.5:32001&cert_sha256=\(hex)&token=pair:x&name=mac")))
+            let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons
+                .matching(NSPredicate(format: "label IN {'Open', '開く'}")).firstMatch
+            if allow.waitForExistence(timeout: 3) { allow.tap() }
+            let title = app.staticTexts["この Mac とペアリングしますか？"]
+            XCTAssertFalse(title.waitForExistence(timeout: 2))
+            XCTAssertTrue(settings.exists, "アカウントの削除の途中かもしれないので、設定は閉じない")
+            close()
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            app.buttons["やめる"].tap()
+            XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+            XCTAssertFalse(settings.exists)
+        }
     }
 
     @MainActor
