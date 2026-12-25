@@ -29,7 +29,7 @@ final class ScrollMemoryTests: XCTestCase {
         wait(for: [expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: answer)], timeout: 5)
         XCTAssertFalse(pill.exists)
 
-        app.swipeDown()
+        // 終わった質問カードより下を読む。カードは履歴に無いので、戻った時にその分だけ上が詰まる。
         app.swipeDown()
         XCTAssertTrue(pill.waitForExistence(timeout: 5))
         Thread.sleep(forTimeInterval: 1.5)
@@ -44,7 +44,6 @@ final class ScrollMemoryTests: XCTestCase {
         XCTAssertTrue(pill.waitForExistence(timeout: 5))
         Thread.sleep(forTimeInterval: 1)
         snap(app, "2-back")
-        // 終わった質問カードは履歴に無いので、読んでいた一番上の行で比べる。
         let top = try XCTUnwrap(texts.min { $0.value < $1.value }), back = visibleTexts(app)
         XCTAssertEqual(try XCTUnwrap(back[top.key], "読んでいた「\(top.key)」が見えない"), top.value, accuracy: 30)
 

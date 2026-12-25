@@ -74,7 +74,7 @@ private actor ScriptedSession: WorldSession {
     }
 
     private func opened(pins: FocusSlots? = FocusSlots(), defaults: UserDefaults = UserDefaults(suiteName: "t-\(UUID())")!) async throws -> (CockpitStore, ScriptedSession) {
-        let store = CockpitStore(secrets: MemorySecretStore(), defaults: defaults), session = ScriptedSession(pins: pins)
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: defaults, replayLimit: .milliseconds(200)), session = ScriptedSession(pins: pins)
         store.begin(world, session)
         try await until { store.target != nil && store.link == .online }
         return (store, session)
@@ -269,6 +269,37 @@ private actor ScriptedSession: WorldSession {
         #expect(store.scrollMemory(a) == ScrollMemory())
         store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "x"), for: a)
         #expect(store.scrollMemory(a) == ScrollMemory(), "離れた後に画面が閉じても書き戻さない")
+    }
+
+    @Test func swappedHistoryKeepsTheReadingRow() async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        func send(_ kinds: String...) { for text in kinds { session.sink.yield(.conversation(target, json(text))) } }
+        send(#"{"kind":"notice","message":"履歴に無い"}"#, #"{"kind":"user_message","text":"読んでいる"}"#)
+        try await until { store.conversation?.items.count == 2 }
+        store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "item-1", anchorY: 0.3), for: target)
+        send(#"{"kind":"replay_start"}"#, #"{"kind":"user_message","text":"読んでいる"}"#, #"{"kind":"replay_end","in_flight":false}"#)
+        try await until { store.scrollRequest != nil }
+        #expect(store.scrollRequest?.target == target && store.scrollRequest?.memory == store.scrollMemory(target))
+        #expect(store.scrollMemory(target) == ScrollMemory(followsBottom: false, anchorID: "item-0", anchorY: 0.3))
+    }
+
+    @Test func replayWithoutAnEndDoesNotFreezeTheScreen() async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        func send(_ kinds: String...) { for text in kinds { session.sink.yield(.conversation(target, json(text))) } }
+        send(#"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"履歴"}"#)
+        try await until { store.conversation?.isReplaying == true }
+        #expect(store.conversation?.items.isEmpty == true)
+        try await until { store.conversation?.assistantTexts == ["履歴"] }
+        #expect(store.conversation?.isReplaying == false)
+
+        // 切れている間は、途中までの履歴に替えない。
+        send(#"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"途中"}"#)
+        session.sink.yield(.link(.retrying("切断")))
+        try await until { store.link != .online }
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(store.conversation?.assistantTexts == ["履歴"])
     }
 
     @Test(arguments: [("requesting", PromptCard.Phase.open), ("working", .answered)])

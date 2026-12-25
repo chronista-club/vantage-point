@@ -195,6 +195,13 @@ struct ConversationState: Sendable, Equatable {
 
     // MARK: - 再生
 
+    /// 終わりの印が届かない再生を、届いた所までで終える。daemon も SDK も、溢れた event を知らせずに捨てることがある。
+    mutating func finishStalledReplay() {
+        guard replay != nil else { return }
+        endReplay(inFlight: false)
+        revision += 1
+    }
+
     private mutating func beginReplay() {
         let waiting = shown.items.compactMap { if case .prompt(let card) = $0.kind, card.phase.isPending { card.requestID } else { nil } }
         // 前の再生が終わらないままやり直された時は、最初に始めた時から数える。
@@ -217,7 +224,9 @@ struct ConversationState: Sendable, Equatable {
                 case .user(let message) where message.clientID != nil:
                     let isUnsent = submission?.id == message.clientID && submission?.error == nil
                     if isUnsent || item.id >= replay.localFrom, page.lastUserText != message.text { page.append(item.kind) }
-                case .prompt(var card) where replay.cards.contains(card.requestID) && (card.phase.isPending || card.phase == .answered):
+                // 取り消しが返答より先に届いた回答（要約がある）は、返答で「回答済み」に変わるのを待つ。
+                case .prompt(var card) where replay.cards.contains(card.requestID)
+                    && (card.phase.isPending || card.phase == .answered || card.summary != nil):
                     card.isCarried = true
                     page.carry(card)
                 default: break

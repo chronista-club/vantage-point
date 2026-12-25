@@ -76,7 +76,48 @@ extension ConversationState {
     }
 }
 
+extension ConversationState {
+    /// 履歴で差し替える前の行が、今はどの行か。`isSame` が false なら、その行は無くなっていて、次に残った行を返す。
+    ///
+    /// id は並び順の番号なので、履歴に載らない回答済みのカードや、長い会話で切り落とされた先頭の分だけずれる。中身で突き合わせる。
+    func row(for rowID: String, in old: ConversationState) -> (id: String, isSame: Bool)? {
+        guard let from = old.items.firstIndex(where: { rowID == "item-\($0.id)" || rowID == "group-\($0.id)" }) else { return nil }
+        let changes = items.map(\.fingerprint).difference(from: old.items.map(\.fingerprint))
+        var removed: Set<Int> = [], inserted: Set<Int> = []
+        for change in changes {
+            switch change {
+            case .remove(let offset, _, _): removed.insert(offset)
+            case .insert(let offset, _, _): inserted.insert(offset)
+            }
+        }
+        // 残ったものは、前後で同じ順に並んでいる。
+        let kept = zip(old.items.indices.filter { !removed.contains($0) }, items.indices.filter { !inserted.contains($0) })
+        guard let match = kept.first(where: { $0.0 >= from }) ?? Array(kept).last else { return nil }
+        let id = items[match.1].id
+        let row = timeline.first {
+            switch $0 {
+            case .single(let item): item.id == id
+            case .group(let group): group.items.contains { $0.id == id }
+            }
+        }
+        return row.map { ($0.id, match.0 == from) }
+    }
+}
+
 private extension ChatItem {
+    /// 再生し直しても変わらない見分け。長い文は頭だけで足りる。
+    var fingerprint: String {
+        switch kind {
+        case .user(let message): "u" + message.text.prefix(200)
+        case .assistant(let message): "a" + message.text.prefix(200)
+        case .thinking(let text): "t" + text.prefix(200)
+        case .tool(let tool): "c" + tool.callID
+        case .prompt(let card): "p" + card.requestID
+        case .notice(let text): "n" + text
+        case .error(let text): "e" + text
+        }
+    }
+
     var isActivity: Bool {
         switch kind {
         case .thinking, .tool: true

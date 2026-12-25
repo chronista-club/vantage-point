@@ -135,8 +135,8 @@ struct FocusSlots: Sendable, Equatable {
     }
 
     private static func isHexColor(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        return bytes.count == 7 && bytes[0] == UInt8(ascii: "#") && text.dropFirst().allSatisfy(\.isHexDigit)
+        // `isHexDigit` は全角も通すので、ASCII に限る。
+        text.count == 7 && text.first == "#" && text.dropFirst().allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     /// 別の枠に居る lane を置くと、行き先に居た lane と入れ替わる（vp-app の `assign_pin_slot` と同じ）。
@@ -153,6 +153,38 @@ struct FocusSlots: Sendable, Equatable {
 
     mutating func clear(_ index: Int) {
         if entries.indices.contains(index) { entries[index] = nil }
+    }
+}
+
+/// `#1–#8` の読み書きが重なった時に、読んだ並びを画面へ知らせてよいかを決める。
+struct PinSync: Sendable, Equatable {
+    /// 最後に知らせた並び。nil なら、次に読めたものを必ず知らせる。
+    private var known: FocusSlots?
+    private var isWriting = false
+    /// 書き込みの始まりで進む。
+    private var serial = 0
+
+    mutating func connected() { known = nil }
+
+    /// 読み始める時の印。
+    var mark: Int { serial }
+
+    /// 知らせる時だけ true。書き込みと重なって読んだものは、書く前の並びかもしれないので、知らせも覚えもしない。
+    mutating func read(_ pins: FocusSlots, since mark: Int) -> Bool {
+        guard !isWriting, mark == serial, pins != known else { return false }
+        known = pins
+        return true
+    }
+
+    mutating func beginWriting() {
+        serial += 1
+        isWriting = true
+    }
+
+    /// 失敗（nil）なら、次に読めた並びを必ず知らせて、画面を Mac に合わせる。
+    mutating func endWriting(_ saved: FocusSlots?) {
+        isWriting = false
+        known = saved
     }
 }
 

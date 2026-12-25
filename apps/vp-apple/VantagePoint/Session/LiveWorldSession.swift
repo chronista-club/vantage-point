@@ -17,10 +17,7 @@ actor LiveWorldSession: WorldSession {
     private var backoffSleep: Task<Void, Never>?
     private var connection: Connection?
     private var reauthentication: Task<Void, any Error>?
-    /// 今の接続で最後に知らせた `#1–#8`。nil なら、次に読めた時に必ず知らせる。
-    private var knownPins: FocusSlots?
-    /// 書き込みの始まりと終わりで進む。その間に読んだ古い並びを捨てる。
-    private var pinSerial = 0
+    private var pinSync = PinSync()
     private var target: ConversationTarget?
     private var conversation: Task<Void, Never>?
     /// 今の gui channel で event を受け取ったか。
@@ -209,7 +206,7 @@ actor LiveWorldSession: WorldSession {
         if let settings = try? await rpc(conn, channel: "daemon-control", "settings/get", [:]) {
             sink.yield(.chatAgents(ChatAgents.list(settings: settings)))
         }
-        knownPins = nil
+        pinSync.connected()
         await withTaskGroup(of: String?.self) { group in
             var following: Set<String> = [], known: [RepoInfo]?
             // nil は見直しの合図、文字列は購読が終わった repo。
@@ -244,25 +241,22 @@ actor LiveWorldSession: WorldSession {
 
     /// `pins/get` を知らない古い daemon は断ってくる。`#1–#8` が空のまま、ほかは普通に使える。
     private func pollPins(_ conn: Connection) async {
-        let serial = pinSerial
+        let mark = pinSync.mark
         guard let reply = try? await rpc(conn, channel: "daemon-control", "pins/get", [:], timeout: .seconds(5)),
-              reply["slots"]?.array != nil, serial == pinSerial else { return }
+              reply["slots"]?.array != nil else { return }
         let pins = FocusSlots(daemonJSON: reply)
-        guard pins != knownPins else { return }
-        knownPins = pins
-        sink.yield(.pins(pins))
+        if pinSync.read(pins, since: mark) { sink.yield(.pins(pins)) }
     }
 
     func setPins(_ slots: FocusSlots) async throws -> FocusSlots {
-        pinSerial += 1
-        // 失敗した時は、次に読んだ並びを必ず知らせて、画面を Mac に合わせる。
-        knownPins = nil
-        defer { pinSerial += 1 }
+        var saved: FocusSlots?
+        pinSync.beginWriting()
+        defer { pinSync.endWriting(saved) }
         let reply = try await rpc(online(), channel: "daemon-control", "pins/set", slots.daemonJSON)
         guard reply["slots"]?.array != nil else { throw SessionError.unconfirmed("保存した並びが返りません") }
-        let saved = FocusSlots(daemonJSON: reply)
-        knownPins = saved
-        return saved
+        let pins = FocusSlots(daemonJSON: reply)
+        saved = pins
+        return pins
     }
 
     private func followLanes(_ conn: Connection, repoPath: String) async {

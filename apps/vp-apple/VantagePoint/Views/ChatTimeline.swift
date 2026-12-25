@@ -9,8 +9,6 @@ struct ChatTimeline: View {
     @State private var initial: ScrollMemory
     /// 本人が上へ戻って読んでいる間は、新しい応答で画面を動かさない。
     @State private var follows: Bool
-    /// 画面の一番上にある行。
-    @State private var scrolledID: String?
     @State private var isAtBottom = false
     /// 画面の上端にかかっている行と、その中の位置。スクロールのたびに変わるので、描画には使わない。
     @State private var top = TopRow()
@@ -67,12 +65,10 @@ struct ChatTimeline: View {
                         // まだ作られていない行へも飛べるよう、一番外側に付ける。
                         .id(Self.bottom)
                 }
-                .scrollTargetLayout()
                 .padding(CreoUITokens.spacingM)
                 .frame(maxWidth: CreoUITokens.layoutContainerM)
                 .frame(maxWidth: .infinity)
             }
-            .scrollPosition(id: $scrolledID, anchor: .top)
             .defaultScrollAnchor(initial.followsBottom ? .bottom : .top)
             .scrollDismissesKeyboard(.interactively)
             .overlay {
@@ -90,13 +86,19 @@ struct ChatTimeline: View {
             .onChange(of: conversation.revision) { if follows { jump(proxy, to: Self.bottom, anchor: .bottom) } }
             .onChange(of: isAtBottom) { _, now in if now, !isRestoring { follows = true } }
             .onChange(of: follows) { remember() }
-            .task {
-                guard isRestoring else { return }
-                if let anchor = initial.anchorID { jump(proxy, to: anchor, anchor: UnitPoint(x: 0.5, y: initial.anchorY)) }
-                try? await Task.sleep(for: .milliseconds(100))
-                isRestoring = false
+            .task { if !initial.followsBottom { await restore(initial, proxy) } }
+            .onChange(of: store.scrollRequest) { _, request in
+                guard let request, request.target == target, !follows else { return }
+                Task { await restore(request.memory, proxy) }
             }
         }
+    }
+
+    private func restore(_ memory: ScrollMemory, _ proxy: ScrollViewProxy) async {
+        isRestoring = true
+        if let anchor = memory.anchorID { jump(proxy, to: anchor, anchor: UnitPoint(x: 0.5, y: memory.anchorY)) }
+        try? await Task.sleep(for: .milliseconds(100))
+        isRestoring = false
     }
 
     private func latestPill(_ proxy: ScrollViewProxy) -> some View {
@@ -114,6 +116,7 @@ struct ChatTimeline: View {
         .accessibilityIdentifier("jump-latest")
     }
 
+    /// 位置を動かすのはここだけ。`scrollPosition(id:)` を併用すると、前の行へ引き戻されて動かないことがある。
     /// 切り替えや再生で、上から下へ流れて見えないよう、動きを付けない。
     private func jump(_ proxy: ScrollViewProxy, to id: String, anchor: UnitPoint) {
         var transaction = Transaction()
@@ -124,7 +127,7 @@ struct ChatTimeline: View {
     private func remember() {
         // 戻している途中の位置で、覚えていた位置を上書きしない。
         guard !isRestoring else { return }
-        store.rememberScroll(follows ? ScrollMemory() : ScrollMemory(followsBottom: false, anchorID: top.id ?? scrolledID, anchorY: top.y), for: target)
+        store.rememberScroll(follows ? ScrollMemory() : ScrollMemory(followsBottom: false, anchorID: top.id, anchorY: top.y), for: target)
     }
 
     private final class TopRow {

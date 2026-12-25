@@ -46,12 +46,36 @@ import Testing
     }
 
     @Test func focusSlotsRepairAnythingThatBreaksTheContract() {
-        let old = FocusSlots(daemonJSON: json(##"{"slots":[{"path":"/r/a","address":"a"},{"path":"","address":"b"},{"path":"/r/c"},{"path":"/r/a","address":"a"}],"colors":["#111111","red","#12345","#１２３４５６"],"dimGain":7}"##))
+        let old = FocusSlots(daemonJSON: json(##"{"slots":[{"path":"/r/a","address":"a"},{"path":"","address":"b"},{"path":"/r/c"},{"path":"/r/a","address":"a"}],"colors":["#111111","red","#12345","#１２"],"dimGain":7}"##))
         #expect(old.keys == ["a", nil, nil, nil, nil, nil, nil, nil])
         #expect(old.colors == ["#111111"] + FocusSlots.defaultColors.dropFirst() && old.dimGain == 0.25)
         #expect(FocusSlots(daemonJSON: .null) == FocusSlots())
         #expect(FocusSlots().daemonJSON["slots"]?.array?.count == 8 && FocusSlots().colors.count == 8)
         #expect(FocusSlots(daemonJSON: json(#"{"dimGain":1}"#)).dimGain == 1)
+    }
+
+    @Test func pinsReadWhileWritingAreForgottenAndTheTruthComesBackAfterAFailure() {
+        let mac = FocusSlots(entries: [Self.pin("c")]), saved = FocusSlots(entries: [Self.pin("b")])
+        for result in [saved, nil] {
+            var sync = PinSync(), told: [Bool] = []
+            func read(_ pins: FocusSlots, _ mark: Int) { told.append(sync.read(pins, since: mark)) }
+            read(FocusSlots(), sync.mark)
+            read(FocusSlots(), sync.mark)
+            #expect(told == [true, false], "空の並びも、読めたことを 1 度は知らせる")
+            let before = sync.mark
+            sync.beginWriting()
+            let during = sync.mark
+            read(mac, before)
+            read(mac, during)
+            sync.endWriting(result)
+            read(mac, before)
+            #expect(told.suffix(3) == [false, false, false], "書き込みと重なって読んだもの")
+            read(mac, sync.mark)
+            read(mac, sync.mark)
+            sync.connected()
+            read(mac, sync.mark)
+            #expect(told.suffix(3) == [true, false, true], "繋ぎ直したら、変わっていなくても知らせる")
+        }
     }
 
     /// vp-app の `assign_pin_slot` と同じ。

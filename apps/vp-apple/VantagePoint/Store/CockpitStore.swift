@@ -11,6 +11,13 @@ struct ScrollMemory: Equatable {
     var anchorY: CGFloat = 0
 }
 
+/// 履歴で差し替えた後に、読んでいた行へ戻す合図。
+struct ScrollRequest: Equatable {
+    let id = UUID()
+    var target: ConversationTarget
+    var memory: ScrollMemory
+}
+
 /// 画面の状態と操作の入口。通信は WorldSession、会話の意味は ConversationState に任せる。
 @MainActor
 @Observable
@@ -45,6 +52,7 @@ final class CockpitStore {
         var answers: [ConversationTarget: [String: [String: AnswerDraft]]] = [:]
     }
     private var unsent: [String: Unsent] = [:]
+    private(set) var scrollRequest: ScrollRequest?
     private var boards: [String: [BoardItem]] = [:]
     /// 画面の上に短く出す失敗。
     var banner: String?
@@ -83,6 +91,9 @@ final class CockpitStore {
     @ObservationIgnored private var pinEpoch = 0
     /// 描画には使わず、会話を開く時に 1 度だけ読む。
     @ObservationIgnored private var scrolls: [ConversationTarget: ScrollMemory] = [:]
+    /// 会話ごとの、再生が始まった回数。
+    @ObservationIgnored private var replays: [ConversationTarget: Int] = [:]
+    @ObservationIgnored private let replayLimit: Duration
     /// つながるたびに進む番号と、届いたか分からない回答を送った時の番号。
     @ObservationIgnored private var connectionSerial = 0
     @ObservationIgnored private var unconfirmedSince: [ConversationTarget: Int] = [:]
@@ -94,10 +105,11 @@ final class CockpitStore {
     typealias Discover = @Sendable (HostPort, String) async throws -> [World]
 
     init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard, auth: CreoAuth? = nil,
-         deletion: AccountDeletionService? = nil,
+         deletion: AccountDeletionService? = nil, replayLimit: Duration = .seconds(10),
          discoverWorlds: @escaping Discover = { try await HubDirectory.discover(hub: $0, accessToken: $1) }) {
         self.secrets = secrets
         self.defaults = defaults
+        self.replayLimit = replayLimit
         self.auth = auth ?? CreoAuth(config: .creoID, secrets: secrets)
         self.discoverWorlds = discoverWorlds
         let signInFlow = WebSignIn()
@@ -372,7 +384,7 @@ final class CockpitStore {
         (repos, lanes, chatAgents, slots) = ([], [], [], FocusSlots())
         (selectedLaneKey, target, banner) = (nil, nil, nil)
         (conversations, boards, lastSession, unconfirmedSince) = ([:], [:], [:], [:])
-        (macSlots, scrolls) = (FocusSlots(), [:])
+        (macSlots, scrolls, scrollRequest) = (FocusSlots(), [:], nil)
     }
 
     private func closeSession() {
@@ -440,7 +452,7 @@ final class CockpitStore {
             for target in conversations.keys where target.repoPath == path { settlePrompts(target) }
             settleSelection()
         case .conversation(let target, let event):
-            conversations[target, default: ConversationState()].apply(event)
+            fold(event, into: target)
             if event["kind"]?.string == "replay_end" { settlePrompts(target) }
             if event["kind"]?.string == "codex_interactions", canDecideUnconfirmed(target) {
                 conversations[target]?.reopenUndeliveredCodexAnswers()
@@ -449,6 +461,44 @@ final class CockpitStore {
         case .notChat(let target):
             if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
         }
+    }
+
+    private func fold(_ event: JSONValue, into target: ConversationTarget) {
+        switch event["kind"]?.string {
+        case "replay_start":
+            conversations[target, default: ConversationState()].apply(event)
+            watchReplay(target)
+        case "replay_end", "codex_history":
+            swapHistory(target) { $0.apply(event) }
+        default:
+            conversations[target, default: ConversationState()].apply(event)
+        }
+    }
+
+    /// 終わりの印が落ちると、その後の応答も裏に溜まって画面が止まる。待つのは `replayLimit` まで。
+    private func watchReplay(_ target: ConversationTarget) {
+        let mine = epoch, turn = replays[target, default: 0] + 1
+        replays[target] = turn
+        Task {
+            try? await Task.sleep(for: replayLimit)
+            // 切れている間や、離れた会話では、途中までの履歴より前の画面を残す。次に開けば再生し直される。
+            guard epoch == mine, replays[target] == turn, link == .online, self.target == target,
+                  conversations[target]?.isReplaying == true else { return }
+            swapHistory(target) { $0.finishStalledReplay() }
+            settlePrompts(target)
+        }
+    }
+
+    /// 会話を履歴で差し替え、上へ戻って読んでいたなら、同じ中身の行へ戻す。
+    private func swapHistory(_ target: ConversationTarget, _ change: (inout ConversationState) -> Void) {
+        let before = conversations[target] ?? ConversationState()
+        change(&conversations[target, default: ConversationState()])
+        guard var memory = scrolls[target], !memory.followsBottom, let anchor = memory.anchorID,
+              let row = conversations[target]?.row(for: anchor, in: before) else { return }
+        memory.anchorID = row.id
+        if !row.isSame { memory.anchorY = 0 }
+        scrolls[target] = memory
+        scrollRequest = ScrollRequest(target: target, memory: memory)
     }
 
     /// 回答待ちのカードを daemon の状態と突き合わせる。今の接続で届いた lane だけを根拠にする。

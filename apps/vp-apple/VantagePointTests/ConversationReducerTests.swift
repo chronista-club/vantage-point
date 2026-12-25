@@ -246,6 +246,51 @@ private func state(_ events: [String]) -> ConversationState {
         #expect(s.userTexts == ["途中で送った"])
     }
 
+    @Test func stalledReplayShowsWhatArrivedAndGoesOnLive() {
+        var s = state([Self.start] + Self.past)
+        let revision = s.revision
+        s.finishStalledReplay()
+        #expect(!s.isReplaying && s.assistantTexts == ["答え"] && s.revision == revision + 1 && !s.isStreaming)
+        s.finishStalledReplay()
+        s.apply(json(Self.end))
+        s.apply(json(#"{"kind":"message_chunk","text":"続き"}"#))
+        #expect(s.assistantTexts == ["答え", "続き"])
+    }
+
+    @Test func answerCancelledBeforeItsReplyDuringAReplayEndsAsAnswered() {
+        var s = state([Self.ask])
+        let began = s.beginResponse("q1", summary: "赤")
+        for event in [Self.start, #"{"kind":"permission_cancelled","request_id":"q1"}"#, Self.end] { s.apply(json(event)) }
+        s.finishResponse("q1")
+        #expect(began && s.prompt("q1")?.phase == .answered)
+    }
+
+    /// 履歴には回答済みのカードが載らず、長い会話では先頭も切り落とされる。
+    @Test func readingRowIsFoundByContentAfterTheSwap() {
+        func say(_ n: Int) -> [String] { [#"{"kind":"user_message","text":"u\#(n)"}"#, #"{"kind":"message_chunk","text":"a\#(n)"}"#] }
+        var old = state(say(1) + [Self.ask] + say(2) + [Self.call("t1", "x"), Self.call("t2", "y")] + say(3))
+        let began = old.beginResponse("q1", summary: "")
+        old.finishResponse("q1")
+        func row(_ s: ConversationState, _ match: (ChatItem.Kind) -> Bool) -> String {
+            s.timeline.first {
+                switch $0 {
+                case .single(let item): match(item.kind)
+                case .group(let group): group.items.contains { match($0.kind) }
+                }
+            }!.id
+        }
+        func user(_ text: String) -> (ChatItem.Kind) -> Bool { { if case .user(let m) = $0 { m.text == text } else { false } } }
+        let new = state([Self.start] + say(2) + [Self.call("t1", "x"), Self.call("t2", "y")] + say(3) + say(4) + [Self.end])
+        #expect(began)
+        for match in [user("u2"), user("u3"), { if case .tool = $0 { true } else { false } }] {
+            let found = new.row(for: row(old, match), in: old)
+            #expect(found?.id == row(new, match) && found?.isSame == true)
+        }
+        let gone = new.row(for: row(old, user("u1")), in: old)
+        #expect(gone?.id == row(new, user("u2")) && gone?.isSame == false)
+        #expect(new.row(for: "item-99", in: old) == nil && ConversationState().row(for: "item-0", in: old) == nil)
+    }
+
     /// 繋ぎ直しで再生が最初からやり直されても、その間に答えたカードを失わない。
     @Test func restartedReplayKeepsWhatHappenedDuringTheFirstOne() {
         var s = state([Self.ask, Self.start])
