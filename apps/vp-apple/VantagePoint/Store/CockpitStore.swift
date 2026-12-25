@@ -128,7 +128,8 @@ final class CockpitStore {
     var activeAccountEmail: String? { activeAccount?.email }
     var isDemo: Bool { world?.id == Self.demoWorld.id }
     var selectedLane: LaneInfo? { lanes.first { $0.key == selectedLaneKey } }
-    var conversation: ConversationState? { target.flatMap { conversations[$0] } }
+    var conversation: ConversationState? { target.flatMap(conversation(for:)) }
+    func conversation(for target: ConversationTarget) -> ConversationState? { conversations[target] }
     var boardItems: [BoardItem] { selectedLaneKey.flatMap { boards[$0] } ?? [] }
     var focusLanes: [LaneInfo?] { slots.keys.map { key in key.flatMap { k in lanes.first { $0.key == k } } } }
     var hubAddress: String { defaults.string(forKey: Self.hubAddressKey) ?? HubDirectory.defaultAddress.description }
@@ -580,7 +581,8 @@ final class CockpitStore {
             case .success(let saved): adopt(saved)
             case .failure(let error):
                 slots = macSlots
-                banner = "#1–#8 を Mac に保存できたか確かめられないので、前の並びに戻しました（\(error.localizedDescription)）"
+                let why = if case SessionError.unconfirmed(let why) = error { why } else { error.localizedDescription }
+                banner = "#1–#8 を Mac に保存できたか確かめられないので、前の並びに戻しました（\(why)）"
             }
         }
     }

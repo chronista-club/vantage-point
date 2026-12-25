@@ -82,7 +82,7 @@ extension ConversationState {
     /// id は並び順の番号なので、履歴に載らない回答済みのカードや、長い会話で切り落とされた先頭の分だけずれる。中身で突き合わせる。
     func row(for rowID: String, in old: ConversationState) -> (id: String, isSame: Bool)? {
         guard let from = old.items.firstIndex(where: { rowID == "item-\($0.id)" || rowID == "group-\($0.id)" }) else { return nil }
-        let changes = items.map(\.fingerprint).difference(from: old.items.map(\.fingerprint))
+        let changes = items.difference(from: old.items) { old, new in new.continues(old) }
         var removed: Set<Int> = [], inserted: Set<Int> = []
         for change in changes {
             switch change {
@@ -105,16 +105,16 @@ extension ConversationState {
 }
 
 private extension ChatItem {
-    /// 再生し直しても変わらない見分け。長い文は頭だけで足りる。
-    var fingerprint: String {
-        switch kind {
-        case .user(let message): "u" + message.text.prefix(200)
-        case .assistant(let message): "a" + message.text.prefix(200)
-        case .thinking(let text): "t" + text.prefix(200)
-        case .tool(let tool): "c" + tool.callID
-        case .prompt(let card): "p" + card.requestID
-        case .notice(let text): "n" + text
-        case .error(let text): "e" + text
+    /// 差し替える前の `old` と同じ行か。読んでいる間に伸びた応答も、同じ行とみなす。
+    func continues(_ old: ChatItem) -> Bool {
+        func grown(_ new: String, _ old: String) -> Bool { old.isEmpty ? new.isEmpty : new.utf8.starts(with: old.utf8) }
+        return switch (kind, old.kind) {
+        case (.user(let new), .user(let old)): new.text == old.text
+        case (.assistant(let new), .assistant(let old)): grown(new.text, old.text)
+        case (.thinking(let new), .thinking(let old)): grown(new, old)
+        case (.tool(let new), .tool(let old)): new.callID == old.callID
+        case (.prompt(let new), .prompt(let old)): new.requestID == old.requestID
+        default: kind == old.kind
         }
     }
 

@@ -291,6 +291,16 @@ private func state(_ events: [String]) -> ConversationState {
         #expect(new.row(for: "item-99", in: old) == nil && ConversationState().row(for: "item-0", in: old) == nil)
     }
 
+    @Test func readingRowIsNotConfusedByASharedOpeningOrGrowth() {
+        let opening = String(repeating: "同じ前置き", count: 100)
+        func said(_ tail: String) -> String { #"{"kind":"user_message","text":"\#(opening)\#(tail)"}"# }
+        let old = state([said("A"), said("B"), #"{"kind":"message_chunk","text":"途中"}"#])
+        let new = state([Self.start, said("B"), #"{"kind":"message_chunk","text":"途中から伸びた"}"#, said("C"), Self.end])
+        #expect(new.row(for: "item-1", in: old)?.id == "item-0")
+        let grown = new.row(for: "item-2", in: old)
+        #expect(grown?.id == "item-1" && grown?.isSame == true)
+    }
+
     /// 繋ぎ直しで再生が最初からやり直されても、その間に答えたカードを失わない。
     @Test func restartedReplayKeepsWhatHappenedDuringTheFirstOne() {
         var s = state([Self.ask, Self.start])

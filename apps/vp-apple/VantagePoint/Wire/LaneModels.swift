@@ -161,7 +161,7 @@ struct PinSync: Sendable, Equatable {
     /// 最後に知らせた並び。nil なら、次に読めたものを必ず知らせる。
     private var known: FocusSlots?
     private var isWriting = false
-    /// 書き込みの始まりで進む。
+    /// 書き込みの始まりと終わりで進む。
     private var serial = 0
 
     mutating func connected() { known = nil }
@@ -183,6 +183,7 @@ struct PinSync: Sendable, Equatable {
 
     /// 失敗（nil）なら、次に読めた並びを必ず知らせて、画面を Mac に合わせる。
     mutating func endWriting(_ saved: FocusSlots?) {
+        serial += 1
         isWriting = false
         known = saved
     }

@@ -14,6 +14,10 @@ struct ChatTimeline: View {
     @State private var top = TopRow()
     /// 前の読み位置へ戻している間は、途中で末尾が見えても、追いついたとみなさない。
     @State private var isRestoring: Bool
+    /// 前の読み位置に戻るまで隠す。戻す前の、会話の先頭が一瞬見えるのを防ぐ。
+    @State private var isPlaced: Bool
+    /// 続けて戻した時は、最後の 1 回が終わるまで待つ。
+    @State private var restoring: Task<Void, Never>?
 
     private static let bottom = "bottom"
 
@@ -22,10 +26,12 @@ struct ChatTimeline: View {
         _initial = State(initialValue: memory)
         _follows = State(initialValue: memory.followsBottom)
         _isRestoring = State(initialValue: !memory.followsBottom)
+        _isPlaced = State(initialValue: memory.followsBottom)
     }
 
     var body: some View {
-        let conversation = store.conversation ?? ConversationState()
+        // 閉じていく間に、選び直された別の会話を描かない（その見え方で、この会話の読み位置を書き換えてしまう）。
+        let conversation = store.conversation(for: target) ?? ConversationState()
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -69,6 +75,7 @@ struct ChatTimeline: View {
                 .frame(maxWidth: CreoUITokens.layoutContainerM)
                 .frame(maxWidth: .infinity)
             }
+            .opacity(isPlaced ? 1 : 0)
             .defaultScrollAnchor(initial.followsBottom ? .bottom : .top)
             .scrollDismissesKeyboard(.interactively)
             .overlay {
@@ -86,19 +93,23 @@ struct ChatTimeline: View {
             .onChange(of: conversation.revision) { if follows { jump(proxy, to: Self.bottom, anchor: .bottom) } }
             .onChange(of: isAtBottom) { _, now in if now, !isRestoring { follows = true } }
             .onChange(of: follows) { remember() }
-            .task { if !initial.followsBottom { await restore(initial, proxy) } }
+            .onAppear { if !initial.followsBottom { restore(initial, proxy) } }
             .onChange(of: store.scrollRequest) { _, request in
                 guard let request, request.target == target, !follows else { return }
-                Task { await restore(request.memory, proxy) }
+                restore(request.memory, proxy)
             }
         }
     }
 
-    private func restore(_ memory: ScrollMemory, _ proxy: ScrollViewProxy) async {
+    private func restore(_ memory: ScrollMemory, _ proxy: ScrollViewProxy) {
         isRestoring = true
         if let anchor = memory.anchorID { jump(proxy, to: anchor, anchor: UnitPoint(x: 0.5, y: memory.anchorY)) }
-        try? await Task.sleep(for: .milliseconds(100))
-        isRestoring = false
+        restoring?.cancel()
+        restoring = Task {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            isRestoring = false
+            isPlaced = true
+        }
     }
 
     private func latestPill(_ proxy: ScrollViewProxy) -> some View {

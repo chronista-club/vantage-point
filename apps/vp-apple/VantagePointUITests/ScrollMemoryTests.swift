@@ -47,6 +47,13 @@ final class ScrollMemoryTests: XCTestCase {
         let top = try XCTUnwrap(texts.min { $0.value < $1.value }), back = visibleTexts(app)
         XCTAssertEqual(try XCTUnwrap(back[top.key], "読んでいた「\(top.key)」が見えない"), top.value, accuracy: 30)
 
+        // 触らずにもう一度往復しても、覚えた位置は変わらない。
+        lane(app, "vantage-point couch-cockpit").tap()
+        lane(app, "vantage-point lead").tap()
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(try XCTUnwrap(visibleTexts(app)[top.key]), try XCTUnwrap(back[top.key]), accuracy: 5)
+
         pill.tap()
         wait(for: [expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: answer)], timeout: 5)
         XCTAssertFalse(pill.exists)

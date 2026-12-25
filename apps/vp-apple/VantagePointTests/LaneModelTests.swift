@@ -68,7 +68,7 @@ import Testing
             read(mac, before)
             read(mac, during)
             sync.endWriting(result)
-            read(mac, before)
+            read(mac, during)
             #expect(told.suffix(3) == [false, false, false], "書き込みと重なって読んだもの")
             read(mac, sync.mark)
             read(mac, sync.mark)
