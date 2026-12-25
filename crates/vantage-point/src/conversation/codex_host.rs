@@ -125,6 +125,8 @@ impl std::error::Error for CodexSelectionRejected {}
 struct RpcInner {
     /// 新しい thread を始める時の権限。再開した thread は自分の権限を覚えているので使わない。
     start_mode: Option<String>,
+    /// 新しい thread を始める時の model（effort と組にできた設定は `selection` が持つ）。
+    start_model: Option<String>,
     question_session: CodexQuestionSession,
     event_tx: broadcast::Sender<ConversationEvent>,
     repo: String,
@@ -502,9 +504,14 @@ impl CodexAgentHost {
             crate::conversation::EngineSettings::Codex(sel) => Some(sel),
             _ => None,
         });
+        let start_model = selection
+            .is_none()
+            .then(super::engine_profile::codex_start_model)
+            .flatten();
         let (event_tx, _rx) = broadcast::channel::<ConversationEvent>(256);
         let inner = Arc::new(RpcInner {
             start_mode,
+            start_model,
             event_tx,
             repo: config.repo,
             lane: config.lane,
@@ -856,9 +863,12 @@ fn build_initialized() -> String {
     serde_json::json!({ "method": "initialized", "params": {} }).to_string()
 }
 
-fn build_thread_start(id: i64, cwd: &str, mode: Option<&str>) -> String {
+fn build_thread_start(id: i64, cwd: &str, mode: Option<&str>, model: Option<&str>) -> String {
     let mut params = mode.map_or_else(thread_permission_fields, permissions::thread_start_fields);
     params["cwd"] = serde_json::json!(cwd);
+    if let Some(model) = model {
+        params["model"] = serde_json::json!(model);
+    }
     serde_json::json!({ "id": id, "method": "thread/start", "params": params }).to_string()
 }
 
@@ -1434,7 +1444,12 @@ async fn handle_response(
                     }
                     None => {
                         let id = st.alloc(ReqKind::ThreadStart);
-                        build_thread_start(id, &inner.cwd, inner.start_mode.as_deref())
+                        build_thread_start(
+                            id,
+                            &inner.cwd,
+                            inner.start_mode.as_deref(),
+                            inner.start_model.as_deref(),
+                        )
                     }
                 }
             };
@@ -1643,11 +1658,17 @@ mod tests {
     #[test]
     fn a_new_thread_starts_with_the_chosen_permissions() {
         let params = |mode| {
-            serde_json::from_str::<serde_json::Value>(&build_thread_start(1, "/w", mode)).unwrap()
-                ["params"]
+            serde_json::from_str::<serde_json::Value>(&build_thread_start(1, "/w", mode, None))
+                .unwrap()["params"]
                 .clone()
         };
         assert_eq!(params(None), serde_json::json!({"cwd": "/w"}));
+        let with_model: serde_json::Value =
+            serde_json::from_str(&build_thread_start(1, "/w", None, Some("gpt-z"))).unwrap();
+        assert_eq!(
+            with_model["params"],
+            serde_json::json!({"cwd": "/w", "model": "gpt-z"})
+        );
         assert_eq!(
             params(Some("auto-review")),
             serde_json::json!({"cwd": "/w", "permissions": ":workspace",
@@ -2323,7 +2344,7 @@ for line in sys.stdin: pass
     #[test]
     fn interactions_preserve_native_permission_settings() {
         for line in [
-            build_thread_start(1, "/work", None),
+            build_thread_start(1, "/work", None, None),
             build_thread_resume(2, "thread", "/work"),
         ] {
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -3551,6 +3572,7 @@ for line in sys.stdin:
         CodexAgentHost {
             inner: Arc::new(RpcInner {
                 start_mode: None,
+                start_model: None,
                 question_session: question_session.clone(),
                 event_tx,
                 repo: "codex-resume-test".into(),
@@ -3728,7 +3750,7 @@ for line in sys.stdin:
         );
 
         let start: serde_json::Value =
-            serde_json::from_str(&build_thread_start(2, "/w", None)).unwrap();
+            serde_json::from_str(&build_thread_start(2, "/w", None, None)).unwrap();
         assert_eq!(start["method"], "thread/start");
         assert_eq!(start["params"]["cwd"], "/w");
         assert!(start["params"].get("approvalPolicy").is_none());
@@ -3758,7 +3780,7 @@ for line in sys.stdin:
         for line in [
             build_initialize(1),
             build_initialized(),
-            build_thread_start(2, "/w", None),
+            build_thread_start(2, "/w", None, None),
             build_thread_resume(3, "t", "/w"),
             build_turn_start(4, "t", "複数\n行の\nprompt"),
             build_turn_interrupt(5, "t", "u"),

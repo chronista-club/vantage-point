@@ -286,7 +286,9 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
         "default_agent_takes_model".into(),
         serde_json::json!(crate::settings_file::agent_accepts_model(&effective_agent)),
     );
-    if let Some(model) = s.engine_profile(&effective_agent).model {
+    if crate::settings_file::agent_accepts_model(&effective_agent)
+        && let Some(model) = s.engine_profile(&effective_agent).model
+    {
         out.insert("default_model".into(), serde_json::json!(model));
     }
     out.insert(

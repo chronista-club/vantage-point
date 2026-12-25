@@ -313,7 +313,10 @@ pub fn resolve_seed(
         }
         EngineKind::Codex => {
             let selection = catalog.codex_selection(profile);
-            if selection.is_none() && profile.model.is_some() {
+            if selection.is_none()
+                && codex_unpaired_model(profile, catalog).is_none()
+                && profile.model.is_some()
+            {
                 tracing::warn!(
                     "Codex の既定 model / effort を今の候補で確認できないため適用しません: {profile:?}"
                 );
@@ -364,6 +367,22 @@ fn some_unless_default<T: Default + PartialEq>(value: T) -> Option<T> {
     (value != T::default()).then_some(value)
 }
 
+/// effort と組にできない Codex の model。候補を観測するまで model の既定 effort が分からないので、
+/// 新しい会話を始める要求に model だけを添える。
+pub fn codex_unpaired_model(profile: &EngineProfile, catalog: &EngineCatalog) -> Option<String> {
+    profile
+        .model
+        .clone()
+        .filter(|_| profile.effort.is_none() && catalog.codex_models.is_empty())
+        .filter(|m| validate_axis(EngineKind::Codex, ProfileAxis::Model, m).is_ok())
+}
+
+/// 設定の無い Codex の session が、新しい会話を始める時に使う model。
+pub fn codex_start_model() -> Option<String> {
+    let profile = crate::settings_file::SettingsFile::load().engine_profile("codex");
+    codex_unpaired_model(&profile, &observed())
+}
+
 /// 権限 mode を `SessionEntry::permission_mode` に持つ engine か。
 pub fn holds_permission_mode(kind: EngineKind) -> bool {
     matches!(
@@ -409,6 +428,7 @@ pub fn is_valid_mode(kind: EngineKind, mode: &str) -> bool {
         }
         _ => {
             !mode.is_empty()
+                && !mode.starts_with('-')
                 && mode.len() <= 64
                 && mode
                     .chars()
@@ -659,15 +679,13 @@ mod tests {
             &EngineCatalog::default(),
         );
         assert!(unobserved.settings.is_some(), "未観測なら保存値を信じる");
-        assert!(
-            resolve_seed(
-                EngineKind::Codex,
-                &profile(Some("gpt-z"), None, None),
-                None,
-                &EngineCatalog::default(),
-            )
-            .is_empty()
+        let alone = profile(Some("gpt-z"), None, None);
+        assert_eq!(
+            codex_unpaired_model(&alone, &EngineCatalog::default()).as_deref(),
+            Some("gpt-z"),
+            "組にできない間も model の指定は失わない"
         );
+        assert_eq!(codex_unpaired_model(&alone, &catalog()), None);
     }
 
     #[test]
@@ -702,6 +720,7 @@ mod tests {
             (EngineKind::Codex, "profile::workspace"),
             (EngineKind::Vpcode, "bypassPermissions"),
             (EngineKind::Agy, "bad value"),
+            (EngineKind::Agy, "-plan"),
             (EngineKind::Muse, "bad value"),
         ] {
             let seed = resolve_seed(

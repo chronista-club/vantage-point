@@ -318,7 +318,10 @@ fn default_root() -> SessionKey {
 }
 
 impl SessionRegistry {
+    /// 台帳が無い・読めない時の既定。保存できていない root も既定プロファイルで動かす
+    /// （ここで権限の指定が欠けると、engine の緩い既定で始まる）。
     fn single(default_agent: &str) -> Self {
+        let seed = crate::conversation::engine_profile::seed_for_new_session(default_agent, None);
         Self {
             focused: 1,
             root: 1,
@@ -329,8 +332,8 @@ impl SessionRegistry {
                 agent: default_agent.to_string(),
                 mode: SessionMode::Tui,
                 conversation: None,
-                settings: None,
-                permission_mode: None,
+                settings: seed.settings,
+                permission_mode: seed.permission_mode,
                 last_response: None,
                 title: None,
                 title_origin: None,

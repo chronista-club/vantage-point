@@ -156,19 +156,9 @@ impl LanePool {
                 .unwrap_or_else(|| default_agent.to_string())
         } else {
             let mode = session_registry::default_mode_for_agent(default_agent);
-            // 初期設定を先に書く。書けなければ Chat の mode も書かない（台帳の無い root は Tui として読まれ、
-            // 権限の指定を失った Chat は起きない）。
-            let saved = session_registry::apply_seed(
-                &repo_id,
-                label,
-                default_agent,
-                1,
-                seed_for_new_session(default_agent, None),
-            )
-            .and_then(|()| session_registry::set_root_mode(&repo_id, label, default_agent, mode));
-            if let Err(e) = saved {
+            if let Err(e) = session_registry::set_root_mode(&repo_id, label, default_agent, mode) {
                 tracing::warn!(
-                    "main の初期設定の永続失敗（Tui 相当で継続）: repo={repo_id} err={e}"
+                    "main 既定レンズの永続失敗（Tui 相当で継続）: repo={repo_id} err={e}"
                 );
             }
             default_agent.to_string()
@@ -2986,6 +2976,39 @@ mod tests {
             state_of(1),
             (serde_json::json!({"claude": {"model": "sonnet"}}), None),
             "Reset は新しい会話なので今の既定で始める"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_root_still_runs_with_the_profile_mode() {
+        let _state = crate::test_env::state_dir_async().await;
+        crate::settings_file::set_for_test(
+            "engine-profiles {\n    profile engine=claude mode=plan\n}\n",
+        );
+        let sessions = crate::config::vp_state_dir().join("conversation_sessions");
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        std::fs::write(&sessions, "").unwrap();
+        let addr = LaneAddress::root("vptest-unsaved");
+        let pool = LanePool::with_root_agent("vptest-unsaved", "/tmp", "claude");
+        let input = crate::repo::agent_spawner::build_agent_command(
+            "claude",
+            &addr,
+            std::path::Path::new("/tmp"),
+        )
+        .initial_input
+        .unwrap();
+        assert!(input.contains("--permission-mode plan"), "{input}");
+
+        std::fs::remove_file(&sessions).unwrap();
+        session_registry::set_session_mode("vptest-unsaved", "lead", "claude", 1, SessionMode::Gui)
+            .unwrap();
+        assert_eq!(
+            pool.resolve_chat_session(&addr, None)
+                .unwrap()
+                .permission_mode
+                .as_deref(),
+            Some("plan"),
+            "後から台帳ができても権限の指定は残る"
         );
     }
 

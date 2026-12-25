@@ -626,13 +626,17 @@ pub struct AcpConfigHandle {
 const MODE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 impl AcpConfigHandle {
+    /// 頼んだ権限 mode が、まだ効いていない（確かめられていない）か。
+    pub(crate) fn unverified_mode(&self) -> Option<String> {
+        self.unverified_mode.lock().unwrap().clone()
+    }
+
     /// 起動時に頼んだ権限 mode が効いているかを、最初の発話の前に確かめる。
     ///
     /// 共有 host は当て直しに失敗しても発話を流すので、ここで止めないと engine の既定の権限で動く。
     /// 一度効けば、その後 engine や利用者が mode を変えるのは妨げない。
     pub(crate) async fn check_mode(&self) -> Result<(), String> {
-        let unverified = || self.unverified_mode.lock().unwrap().clone();
-        let Some(mode) = unverified() else {
+        let Some(mode) = self.unverified_mode() else {
             return Ok(());
         };
         // `SessionInit` は、設定の当て直しが終わってから控えられる。
@@ -652,7 +656,7 @@ impl AcpConfigHandle {
                     .iter()
                     .any(|o| o.id == "mode" && o.current_value == mode)
             });
-        if applied || unverified().is_none() {
+        if applied || self.unverified_mode().is_none() {
             *self.unverified_mode.lock().unwrap() = None;
             return Ok(());
         }
@@ -662,7 +666,7 @@ impl AcpConfigHandle {
         ))
     }
 
-    pub(super) fn options(&self) -> Option<Vec<AcpConfigOption>> {
+    pub(crate) fn options(&self) -> Option<Vec<AcpConfigOption>> {
         self.host
             .config_view()
             .map(|v| v.options.into_iter().map(Into::into).collect())

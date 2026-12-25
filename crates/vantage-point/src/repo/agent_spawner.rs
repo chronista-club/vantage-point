@@ -239,8 +239,12 @@ fn claude_command(
 fn codex_fresh_args(
     selection: Option<&crate::conversation::codex_settings::CodexSelection>,
     mode: Option<&str>,
+    start_model: Option<&str>,
 ) -> String {
     let mut args = String::new();
+    if let Some(model) = start_model.filter(|m| selection.is_none() && is_valid_model(m)) {
+        args.push_str(&format!(" -m '{model}'"));
+    }
     if let Some(s) = selection
         .filter(|s| is_valid_model(&s.model) && claude_settings::is_valid_effort(&s.effort))
     {
@@ -442,6 +446,15 @@ pub fn build_agent_command_for_session(
             .filter(|name| !is_valid_model(name))
             .map(|_| "この名前の Codex の権限は Console に渡せないため、起動を止めました。Chat で開いてください".to_string())
     });
+    // agy の TUI は、知らない `--mode` に警告だけ出して既定の権限で動く。
+    let refusal = refusal.or_else(|| {
+        entry
+            .and_then(|s| s.settings.as_ref())
+            .and_then(crate::conversation::EngineSettings::agy)
+            .and_then(|s| s.mode.as_deref())
+            .filter(|m| !["default", "accept-edits", "auto", "plan"].contains(m))
+            .map(|_| "agy の Console が知らない Mode のため、起動を止めました。設定 ＞ 動作 ＞ Agent & Model で選び直し、新しい session を開いてください".to_string())
+    });
 
     let initial_input = match crate::conversation::EngineKind::from_agent(effective_agent) {
         Some(_) if refusal.is_some() => refusal.map(|reason| format!("echo '{reason}'\r")),
@@ -476,6 +489,7 @@ pub fn build_agent_command_for_session(
                     .and_then(|s| s.settings.as_ref())
                     .and_then(crate::conversation::EngineSettings::codex),
                 entry.and_then(|s| s.permission_mode.as_deref()),
+                engine_profile::codex_start_model().as_deref(),
             );
             Some(format!(
                 "{}\r",
@@ -1053,23 +1067,26 @@ mod tests {
             ("claude", "Plan"),
             ("codex", "profile:two words"),
             ("agy", "bad value"),
+            ("agy", "Plan"),
         ] {
+            let kind = EngineKind::from_agent(agent).unwrap();
+            let profile = crate::settings_file::EngineProfile {
+                mode: Some(mode.into()),
+                ..Default::default()
+            };
             crate::lane::session_registry::reset_to_single(
                 "vptest-refuse",
                 "lead",
                 agent,
                 crate::lane::session_registry::SessionMode::Tui,
-                crate::conversation::SessionSeed {
-                    settings: None,
-                    permission_mode: Some(mode.into()),
-                },
+                engine_profile::resolve_seed(kind, &profile, None, &Default::default()),
             )
             .unwrap();
             let input = build_agent_command(agent, &addr, Path::new("/tmp"))
                 .initial_input
                 .unwrap();
             assert!(input.starts_with("echo '"), "{agent}: {input}");
-            assert!(!input.contains(mode), "値を shell に埋めない: {input}");
+            assert!(!input.contains("--mode"), "{input}");
         }
     }
 
@@ -1087,22 +1104,23 @@ mod tests {
             model: "gpt-a".into(),
             effort: "high".into(),
         };
-        let args = codex_fresh_args(Some(&selection), Some("read-only"));
+        let args = codex_fresh_args(Some(&selection), Some("read-only"), None);
         assert_eq!(
             args,
             " -m 'gpt-a' -c 'model_reasoning_effort=high' -s read-only -a on-request"
         );
         assert_eq!(
-            codex_fresh_args(None, Some("profile:team")),
+            codex_fresh_args(None, Some("profile:team"), None),
             " -c 'default_permissions=team'"
         );
         assert_eq!(muse_command(None, None, Some("onRequest")), "muse");
         assert_eq!(muse_command(None, None, Some("allowAll")), "muse --yolo");
+        assert_eq!(codex_fresh_args(None, None, Some("gpt-z")), " -m 'gpt-z'");
         let injected = CodexSelection {
             model: "gpt-a".into(),
             effort: "x' ; rm".into(),
         };
-        assert_eq!(codex_fresh_args(Some(&injected), None), "");
+        assert_eq!(codex_fresh_args(Some(&injected), None, None), "");
         assert!(codex_command(None, "/bin/sh", &args).contains(&args));
         assert!(
             !codex_command(
