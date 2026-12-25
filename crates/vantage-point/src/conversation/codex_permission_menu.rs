@@ -10,6 +10,73 @@ struct Choice {
     reviewer: Option<&'static str>,
 }
 
+/// VP が名前を付けた権限の組。表示・切替・新しい会話の既定が、同じ表を使う。
+pub(crate) struct PermissionPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    description: &'static str,
+    profile: &'static str,
+    approval: &'static str,
+    reviewer: &'static str,
+    /// 同じ権限で TUI を起動する引数。
+    pub cli_args: &'static [&'static str],
+}
+
+pub(crate) const PRESETS: [PermissionPreset; 4] = [
+    PermissionPreset {
+        id: "read-only",
+        label: "承認を求める",
+        description: "読み取りを基本にし、編集やネット利用は承認を求めます。",
+        profile: ":read-only",
+        approval: "on-request",
+        reviewer: "user",
+        cli_args: &["-s", "read-only", "-a", "on-request"],
+    },
+    PermissionPreset {
+        id: "standard",
+        label: "標準",
+        description: "作業範囲内の編集を許可し、範囲外の操作は承認を求めます。",
+        profile: ":workspace",
+        approval: "on-request",
+        reviewer: "user",
+        cli_args: &["-s", "workspace-write", "-a", "on-request"],
+    },
+    PermissionPreset {
+        id: "auto-review",
+        label: "代わりに承認",
+        description: "標準の作業範囲を使い、承認が必要な操作を自動レビューへ渡します。",
+        profile: ":workspace",
+        approval: "on-request",
+        reviewer: "auto_review",
+        cli_args: &["--approve-for-me"],
+    },
+    PermissionPreset {
+        id: "full-access",
+        label: "フルアクセス",
+        description: "ファイルとネットワークへのアクセス制限を外します。",
+        profile: ":danger-full-access",
+        approval: "never",
+        reviewer: "user",
+        cli_args: &["-s", "danger-full-access", "-a", "never"],
+    },
+];
+
+/// 新しい thread を `mode` で始めるための `thread/start` の追加 field。
+/// 名前付きプロファイルの承認方法は、切替の時と同じく native の設定に任せる。
+pub(crate) fn thread_start_fields(mode: &str) -> Value {
+    if let Some(preset) = PRESETS.iter().find(|p| p.id == mode) {
+        json!({
+            "permissions": preset.profile,
+            "approvalPolicy": preset.approval,
+            "approvalsReviewer": preset.reviewer,
+        })
+    } else if let Some(profile) = mode.strip_prefix("profile:") {
+        json!({ "permissions": profile })
+    } else {
+        json!({})
+    }
+}
+
 fn allowed(requirements: &Value, key: &str, value: &str) -> bool {
     requirements[key].is_null()
         || requirements[key]
@@ -69,40 +136,16 @@ async fn choices(inner: &RpcInner, deadline: tokio::time::Instant) -> anyhow::Re
         }
     }
     let mut result = Vec::new();
-    for (id, label, description, profile, approval, reviewer) in [
-        (
-            "read-only",
-            "承認を求める",
-            "読み取りを基本にし、編集やネット利用は承認を求めます。",
-            ":read-only",
-            "on-request",
-            "user",
-        ),
-        (
-            "standard",
-            "標準",
-            "作業範囲内の編集を許可し、範囲外の操作は承認を求めます。",
-            ":workspace",
-            "on-request",
-            "user",
-        ),
-        (
-            "auto-review",
-            "代わりに承認",
-            "標準の作業範囲を使い、承認が必要な操作を自動レビューへ渡します。",
-            ":workspace",
-            "on-request",
-            "auto_review",
-        ),
-        (
-            "full-access",
-            "フルアクセス",
-            "ファイルとネットワークへのアクセス制限を外します。",
-            ":danger-full-access",
-            "never",
-            "user",
-        ),
-    ] {
+    for PermissionPreset {
+        id,
+        label,
+        description,
+        profile,
+        approval,
+        reviewer,
+        ..
+    } in PRESETS
+    {
         let available = profiles.iter().find(|p| p["id"] == profile);
         let reason = if available.is_none() {
             Some("この Codex では対応する権限を確認できません。")
@@ -206,6 +249,9 @@ pub(super) async fn control(
                 );
                 state.config.permission_choices =
                     Some(choices.iter().map(|c| c.view.clone()).collect());
+                crate::conversation::engine_profile::observe_codex_modes(
+                    choices.iter().map(|c| c.view.clone()).collect(),
+                );
                 let event = RpcInner::config_event(&state);
                 inner.emit_locked(&mut state, event);
             }

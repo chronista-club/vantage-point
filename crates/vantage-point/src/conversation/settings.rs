@@ -107,6 +107,13 @@ impl EngineSettings {
         }
     }
 
+    pub fn grok(&self) -> Option<&GrokSettings> {
+        match self {
+            Self::Grok(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn agy(&self) -> Option<&AgySettings> {
         match self {
             Self::Agy(s) => Some(s),

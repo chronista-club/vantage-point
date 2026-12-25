@@ -430,7 +430,7 @@ World A/B 再検証（doc 53 §6.5）は R3 と並行の**調査**として残�
       （**registry file 不在 = 初回**を生成契機とみなして書く。既存 file は honor —
       user の act 切替が boot で戻らない）
     - **model は user 設定に委ねる**（mako 同日修正「Opus のところはユーザ設定に任せる」）:
-      明示指定 > VP config `default-lane-model` > **無記録** = engine 側の user 既定
+      明示指定 > settings.kdl の engine 別プロファイル（[doc 59](./59-settings-page.md) §5.1） > **無記録** = engine 側の user 既定
       （claude なら ~/.claude 設定）。**旧「未設定なら Opus を強制 record」は撤去**
       （user の claude 既定を上書きしていた — 隠れた変換の一種）
     - 残: `MODEL_CHOICES` の鮮度（Opus 5 が表に無い）= handoff-add-menu-polish ②' の束。

@@ -18,8 +18,59 @@ pub struct SettingsFile {
     #[kdl(child, name = "default-lane")]
     pub default_lane: Option<DefaultLane>,
 
+    #[kdl(child, name = "engine-profiles")]
+    pub engine_profiles: Option<EngineProfiles>,
+
     #[kdl(child, name = "new-pane")]
     pub new_pane: Option<NewPane>,
+}
+
+/// engine 別の既定プロファイル。1 engine 1 行で、書かれていない軸は engine の既定に従う。
+#[derive(Debug, Clone, Default, PartialEq, KdlDeserialize, KdlSerialize)]
+#[kdl(name = "engine-profiles")]
+pub struct EngineProfiles {
+    #[kdl(children)]
+    pub profiles: Vec<EngineProfile>,
+}
+
+// 手で書かれた値の欠けで settings.kdl 全体が既定に倒れないよう、property は全て Option で受ける。
+#[derive(Debug, Clone, Default, PartialEq, KdlDeserialize, KdlSerialize)]
+#[kdl(name = "profile")]
+pub struct EngineProfile {
+    #[kdl(property)]
+    pub engine: Option<String>,
+    #[kdl(property)]
+    pub model: Option<String>,
+    #[kdl(property)]
+    pub effort: Option<String>,
+    /// 実行・権限 mode（Chat の Mode チップと同じ値）。`new-pane` の `mode`（tui / gui）とは別物。
+    #[kdl(property)]
+    pub mode: Option<String>,
+}
+
+impl EngineProfile {
+    fn is_for(&self, engine: &str) -> bool {
+        self.engine.as_deref().map(str::trim) == Some(engine)
+    }
+
+    fn has_no_axis(&self) -> bool {
+        self.model.is_none() && self.effort.is_none() && self.mode.is_none()
+    }
+
+    fn without_blanks(&self) -> Self {
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            engine: clean(&self.engine),
+            model: clean(&self.model),
+            effort: clean(&self.effort),
+            mode: clean(&self.mode),
+        }
+    }
 }
 
 pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 5;
@@ -243,7 +294,8 @@ impl NewPane {
     }
 }
 
-// model は UI に出さなくても、既存 settings.kdl・CLI・protocol との互換のため保持する。
+// model は旧形式。`engine-profiles` が無い時代の既定 agent の model で、読む時は既定 agent のプロファイルに
+// 重ね、プロファイルを書き換える時に移す（[`SettingsFile::absorb_legacy_model`]）。
 #[derive(Debug, Clone, Default, PartialEq, KdlDeserialize, KdlSerialize)]
 #[kdl(name = "default-lane")]
 pub struct DefaultLane {
@@ -287,14 +339,6 @@ pub fn default_lane_agent() -> String {
         .to_string()
 }
 
-pub fn default_lane_pair() -> (String, Option<String>) {
-    let lane = SettingsFile::load().default_lane.unwrap_or_default();
-    (
-        lane.agent_effective().to_string(),
-        lane.model_effective().map(str::to_string),
-    )
-}
-
 pub fn agent_accepts_model(agent: &str) -> bool {
     crate::conversation::engine::EngineKind::from_agent(agent)
         .is_some_and(crate::conversation::engine::EngineKind::takes_model_intent)
@@ -304,7 +348,26 @@ pub fn settings_file_path() -> PathBuf {
     crate::config::config_dir().join("settings.kdl")
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SETTINGS: std::cell::RefCell<SettingsFile> = std::cell::RefCell::default();
+}
+
+/// この thread の [`SettingsFile::load`] が返す値を差し替える。
+#[cfg(test)]
+pub(crate) fn set_for_test(kdl: &str) {
+    let settings = SettingsFile::from_kdl(kdl).expect("test settings");
+    TEST_SETTINGS.with(|s| *s.borrow_mut() = settings);
+}
+
 impl SettingsFile {
+    /// test では開発機の settings.kdl を読まない（利用者の好みで結果が変わる）。
+    #[cfg(test)]
+    pub fn load() -> Self {
+        TEST_SETTINGS.with(|s| s.borrow().clone())
+    }
+
+    #[cfg(not(test))]
     pub fn load() -> Self {
         let path = settings_file_path();
         if !path.exists() {
@@ -340,6 +403,60 @@ impl SettingsFile {
 
     pub fn to_kdl(&self) -> Result<String> {
         club_kdl::to_string_pretty(self).context("settings.kdl シリアライズ失敗")
+    }
+
+    /// `engine` の既定プロファイル。旧 `default-lane model=` は、既定 agent の model が未指定の時だけ使う。
+    pub fn engine_profile(&self, engine: &str) -> EngineProfile {
+        let mut profile = self
+            .engine_profiles
+            .iter()
+            .flat_map(|p| &p.profiles)
+            .find(|p| p.is_for(engine))
+            .map(EngineProfile::without_blanks)
+            .unwrap_or_default();
+        profile.engine = Some(engine.to_string());
+        if profile.model.is_none()
+            && let Some(lane) = &self.default_lane
+            && lane.agent_effective() == engine
+        {
+            profile.model = lane.model_effective().map(str::to_string);
+        }
+        profile
+    }
+
+    /// `profile.engine` の行を置き換える（他の engine の行には触らない）。全軸が空なら行ごと消す。
+    pub fn set_engine_profile(&mut self, profile: EngineProfile) {
+        let Some(engine) = profile.engine.clone() else {
+            return;
+        };
+        let mut rows = self.engine_profiles.take().unwrap_or_default().profiles;
+        let at = rows.iter().position(|p| p.is_for(&engine));
+        rows.retain(|p| !p.is_for(&engine));
+        if !profile.has_no_axis() {
+            let at = at.unwrap_or(rows.len()).min(rows.len());
+            rows.insert(at, profile);
+        }
+        self.engine_profiles = (!rows.is_empty()).then_some(EngineProfiles { profiles: rows });
+    }
+
+    /// 旧 `default-lane model=` を、それが効いていた engine のプロファイルへ移す。
+    /// 移さずに既定 agent を替えると、別の engine の model として読まれる。
+    pub fn absorb_legacy_model(&mut self) {
+        let Some(lane) = &self.default_lane else {
+            return;
+        };
+        if lane.model.is_none() {
+            return;
+        }
+        let profile = self.engine_profile(lane.agent_effective());
+        self.set_engine_profile(profile);
+        if let Some(lane) = &mut self.default_lane {
+            lane.model = None;
+        }
+        self.default_lane = self
+            .default_lane
+            .take()
+            .filter(|l| *l != DefaultLane::default());
     }
 
     // 不正な directive は全ログを止めうるため、EnvFilter に渡す前に検証する。
@@ -422,6 +539,13 @@ const HEADER: &str = "\
 //       order agy claude shell            // 並び（書かなかった engine は既定順で後ろに続く）
 //       hide engine=codex mode=gui        // + メニューから隠す枠（書かなければ全部出る）
 //       quick-pane engine=shell mode=tui  // ⌘D で追加する枠。`quick-pane none` で割り当てなし
+//   }
+//
+// engine-profiles は、新しく作る lane / session の初期設定です（動いている session は変わりません）。
+// 書かなかった項目は engine の既定に従います。mode は Chat の Mode / Permission と同じ値です。
+//   engine-profiles {
+//       profile engine=claude model=opus effort=high mode=plan
+//       profile engine=agy mode=accept-edits
 //   }
 
 ";
@@ -572,8 +696,92 @@ mod tests {
                 agent: Some("claude".into()),
                 model: Some("claude-opus-5".into()),
             }),
+            engine_profiles: None,
             new_pane: None,
         }
+    }
+
+    #[test]
+    fn engine_profiles_roundtrip_in_a_hand_editable_shape() {
+        let text = concat!(
+            "default-lane agent=agy\n",
+            "engine-profiles {\n",
+            "    profile engine=claude model=opus effort=high mode=plan\n",
+            "    profile engine=agy mode=accept-edits\n",
+            "}\n",
+        );
+        let f = SettingsFile::from_kdl(text).unwrap();
+        assert_eq!(f.to_kdl().unwrap(), text, "空の軸は書かない");
+        assert_eq!(f.engine_profile("claude").effort.as_deref(), Some("high"));
+        assert_eq!(
+            f.engine_profile("agy").mode.as_deref(),
+            Some("accept-edits")
+        );
+        assert!(f.engine_profile("codex").has_no_axis());
+    }
+
+    #[test]
+    fn setting_one_profile_leaves_the_others_and_clearing_removes_the_row() {
+        let mut f = SettingsFile::default();
+        let row = |engine: &str, model: Option<&str>| EngineProfile {
+            engine: Some(engine.into()),
+            model: model.map(Into::into),
+            ..Default::default()
+        };
+        f.set_engine_profile(row("claude", Some("opus")));
+        f.set_engine_profile(row("agy", Some("gemini")));
+        f.set_engine_profile(row("claude", Some("sonnet")));
+        assert_eq!(f.engine_profile("claude").model.as_deref(), Some("sonnet"));
+        assert_eq!(f.engine_profile("agy").model.as_deref(), Some("gemini"));
+        f.set_engine_profile(row("claude", None));
+        f.set_engine_profile(row("agy", None));
+        assert_eq!(f, SettingsFile::default());
+    }
+
+    #[test]
+    fn legacy_default_model_reads_as_the_default_agents_profile() {
+        let mut f =
+            SettingsFile::from_kdl("default-lane agent=claude model=claude-opus-5\n").unwrap();
+        assert_eq!(
+            f.engine_profile("claude").model.as_deref(),
+            Some("claude-opus-5")
+        );
+        assert_eq!(f.engine_profile("agy").model, None);
+        f.absorb_legacy_model();
+        assert_eq!(
+            f.to_kdl().unwrap(),
+            concat!(
+                "default-lane agent=claude\n",
+                "engine-profiles {\n",
+                "    profile engine=claude model=claude-opus-5\n",
+                "}\n",
+            )
+        );
+        let explicit = SettingsFile::from_kdl(concat!(
+            "default-lane agent=claude model=opus\n",
+            "engine-profiles {\n    profile engine=claude model=sonnet\n}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            explicit.engine_profile("claude").model.as_deref(),
+            Some("sonnet"),
+            "新しい形式が優先"
+        );
+    }
+
+    #[test]
+    fn broken_profile_rows_do_not_lose_other_settings() {
+        let f = SettingsFile::from_kdl(concat!(
+            "log-level debug\n",
+            "engine-profiles {\n",
+            "    profile model=opus\n",
+            "    profile engine=future model=x\n",
+            "    profile engine=claude effort=\"\"\n",
+            "}\n",
+        ))
+        .unwrap();
+        assert_eq!(f.log_level.as_deref(), Some("debug"));
+        assert!(f.engine_profile("claude").has_no_axis());
     }
 
     fn slot(engine: &str, mode: &str) -> PaneSlot {

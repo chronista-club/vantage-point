@@ -459,25 +459,9 @@ fn clear_lane_state_files(repo_root: &Path, lane: &str) {
     clear_lane_state_files_in(&crate::config::vp_state_dir(), repo_root, lane);
 }
 
-// 保存先は claude 固定なので、別 engine の既定 model を流用すると session の agent まで上書きする。
-fn resolve_cli_lane_model(
-    explicit_model: Option<&str>,
-    default_agent: &str,
-    default_model: Option<&str>,
-) -> Option<String> {
-    let claude_default = default_model.filter(|_| default_agent == "claude");
-    super::engine_model::resolve_default(explicit_model, claude_default)
-}
-
+// 既定プロファイルは daemon が lane を採用する時に当てるので、ここでは名指しの model だけを残す。
 fn persist_lane_model(repo_root: &Path, lane: &str, model: Option<&str>) -> Result<(), String> {
-    let (default_agent, default_model) = crate::settings_file::default_lane_pair();
-    let effective = resolve_cli_lane_model(model, &default_agent, default_model.as_deref());
-    persist_lane_model_in(
-        &crate::config::vp_state_dir(),
-        repo_root,
-        lane,
-        effective.as_deref(),
-    )
+    persist_lane_model_in(&crate::config::vp_state_dir(), repo_root, lane, model)
 }
 
 fn persist_lane_model_in(
@@ -1870,22 +1854,6 @@ mod tests {
         let err =
             persist_lane_model_in(base, &repo_root, "feat", Some("opus; rm -rf /")).unwrap_err();
         assert!(err.contains("不正"), "injection 形は Err: {err}");
-    }
-
-    #[test]
-    fn resolve_cli_lane_model_does_not_leak_non_claude_default_model() {
-        assert_eq!(
-            resolve_cli_lane_model(None, "agy", Some("gemini-3-pro")),
-            None
-        );
-        assert_eq!(
-            resolve_cli_lane_model(None, "claude", Some("opus")).as_deref(),
-            Some("opus")
-        );
-        assert_eq!(
-            resolve_cli_lane_model(Some("sonnet"), "agy", Some("gemini-3-pro")).as_deref(),
-            Some("sonnet")
-        );
     }
 
     fn test_dir(name: &str) -> std::path::PathBuf {

@@ -337,6 +337,10 @@ async fn adopt_lightweight_sub_inner(
         info
     };
 
+    if !had_recorded_agent {
+        seed_unstarted_root(addr, lane_label, &agent);
+    }
+
     if let Err(e) = crate::lane::agent_store::record(&addr.repo, &addr.name, &agent) {
         tracing::warn!(
             "軽量 lane 採用時の agent 永続に失敗（次回起動時は自動 respawn されない）: addr={addr} agent={agent}: {e}"
@@ -354,6 +358,29 @@ async fn adopt_lightweight_sub_inner(
         emit_lane_update(state, addr).await;
     }
     Ok(true)
+}
+
+/// まだ会話の無い root に、その engine の既定プロファイルを当てる。
+/// `vp lane new --model` で先に書かれた model は、名指しの指定として残す。
+fn seed_unstarted_root(addr: &LaneAddress, lane_label: &str, agent: &str) {
+    use crate::lane::session_registry as registry;
+    let reg = registry::load(&addr.repo, lane_label, agent);
+    let Some(root) = reg
+        .sessions
+        .iter()
+        .find(|s| s.key == reg.root && s.conversation.is_none())
+    else {
+        return;
+    };
+    let explicit = root
+        .settings
+        .as_ref()
+        .and_then(crate::conversation::EngineSettings::claude)
+        .and_then(|c| c.model.as_deref());
+    let seed = crate::conversation::engine_profile::seed_for_new_session(&root.agent, explicit);
+    if let Err(e) = registry::apply_seed(&addr.repo, lane_label, agent, root.key, seed) {
+        tracing::warn!("既定プロファイルの永続失敗（engine の既定で起動）: addr={addr}: {e}");
+    }
 }
 
 async fn discard_lane_rows(state: &Arc<RepoState>, key: &str, addr: &LaneAddress) {
@@ -597,28 +624,14 @@ async fn create_sub_seeded(
         return Err(e);
     }
 
-    // ⚠️ 既定 model は、この lane の agent が既定 agent と一致し model を受け付ける時だけ当てる。
-    let (default_agent, default_model) = crate::settings_file::default_lane_pair();
-    let default_model = default_model.filter(|_| {
-        !seeded && agent == default_agent && crate::settings_file::agent_accepts_model(&agent)
-    });
-    if let Some(model) =
-        crate::lane::engine_model::resolve_default(req.model.as_deref(), default_model.as_deref())
-    {
+    if !seeded {
+        let seed =
+            crate::conversation::engine_profile::seed_for_new_session(&agent, req.model.as_deref());
         let lane_label = crate::repo::agent_spawner::lane_label(&addr);
-        if let Err(e) = crate::lane::session_registry::set_model(
-            &addr.repo,
-            lane_label,
-            &agent,
-            1,
-            Some(&model),
-        ) {
-            tracing::warn!(
-                "engine_model 永続失敗（claude default で spawn）: addr={} model={} err={}",
-                addr,
-                model,
-                e
-            );
+        if let Err(e) =
+            crate::lane::session_registry::apply_seed(&addr.repo, lane_label, &agent, 1, seed)
+        {
+            tracing::warn!("初期設定の永続失敗（engine の既定で起動）: addr={addr}: {e}");
         }
     }
 

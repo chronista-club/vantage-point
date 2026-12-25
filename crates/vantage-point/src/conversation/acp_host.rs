@@ -325,6 +325,10 @@ pub struct AcpAgentHost {
 }
 
 impl AcpAgentHost {
+    pub fn engine_name(&self) -> &'static str {
+        self.engine.name()
+    }
+
     pub fn spawn(config: AcpHostConfig) -> anyhow::Result<Self> {
         Self::spawn_with_title_notifier(config, None)
     }

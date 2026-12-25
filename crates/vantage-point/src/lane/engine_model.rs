@@ -1,43 +1,9 @@
 // model は引用符なしで shell に埋め込まれるため、空白・metacharacter・先頭の - を受け付けない。
 pub use agent_chat_protocol::is_valid_model;
 
-pub fn resolve_default(explicit: Option<&str>, config_default: Option<&str>) -> Option<String> {
-    explicit
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .or(config_default)
-        .map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolve_default_prefers_explicit_then_falls_back() {
-        assert_eq!(
-            resolve_default(Some("claude-sonnet-5"), Some("claude-opus-4-8")),
-            Some("claude-sonnet-5".to_string())
-        );
-        assert_eq!(
-            resolve_default(None, Some("claude-opus-4-8")),
-            Some("claude-opus-4-8".to_string())
-        );
-        assert_eq!(resolve_default(None, None), None);
-        assert_eq!(resolve_default(Some("   "), None), None);
-        assert_eq!(
-            resolve_default(Some("   "), Some("claude-opus-4-8")),
-            Some("claude-opus-4-8".to_string())
-        );
-        assert_eq!(
-            resolve_default(Some(""), Some("claude-opus-4-8")),
-            Some("claude-opus-4-8".to_string())
-        );
-        assert_eq!(
-            resolve_default(Some(" claude-fable-5-1 "), Some("claude-opus-4-8")),
-            Some("claude-fable-5-1".to_string())
-        );
-    }
 
     #[test]
     fn rejects_garbage() {

@@ -1267,6 +1267,26 @@ pub(crate) async fn handle_conversation_set_settings(
             .await
             .grok_config_handle(&addr, session)?;
         let result = handle.apply_grok(desired).await;
+        if result.is_ok() {
+            // Grok の選択は Grok が覚えるので、普段は台帳に残さない。既定プロファイルで始めた session だけは
+            // 台帳に最初の値があるので、休眠中に古い model を表示しないよう揃える。
+            let saved = crate::lane::session_registry::update_settings(
+                &addr.repo,
+                crate::repo::agent_spawner::lane_label(&addr),
+                "grok",
+                session,
+                |current| {
+                    let mut next = current.and_then(EngineSettings::grok).cloned()?;
+                    next.model = desired.model.clone().or(next.model);
+                    next.reasoning_effort =
+                        desired.reasoning_effort.clone().or(next.reasoning_effort);
+                    Some(EngineSettings::Grok(next))
+                },
+            );
+            if let Err(e) = saved {
+                tracing::warn!("grok の設定の永続失敗（lane={lane}, session={session}）: {e}");
+            }
+        }
         super::lane::lifecycle::emit_lane_update(state, &addr).await;
         return result.map(|()| serde_json::json!({"status":"ok", "lane":lane, "session":session}));
     }
@@ -1957,6 +1977,7 @@ mod tests {
                 session_key: 1,
                 resume_session_id: None,
                 settings: Default::default(),
+                permission_mode: None,
                 claude_cli_path: Some("/usr/bin/true".into()),
             })
             .unwrap();
@@ -4133,6 +4154,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().into_owned()),
         })
         .expect("spawn fake claude");
@@ -4418,6 +4440,7 @@ done
                 session_key: 1,
                 resume_session_id: None,
                 settings: Default::default(),
+                permission_mode: None,
                 claude_cli_path: Some(script.to_string_lossy().into_owned()),
             },
             None,
@@ -4537,6 +4560,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(exited_script.to_string_lossy().into_owned()),
         })
         .expect("spawn exited host");
@@ -4864,6 +4888,9 @@ done
             assert_eq!(pool.slot_sessions(&mixed_addr), vec![1]);
         }
 
+        crate::settings_file::set_for_test(
+            "engine-profiles {\n    profile engine=claude model=opus effort=high mode=plan\n}\n",
+        );
         // 3. `vp lane new --model` 相当で未起動の単一 #1 (claude, Tui, conversation=None, model 設定あり) が
         //    先に書かれていた軽量 worktree で `+` Chat を押した時、model 設定を保ったまま #1 も Gui に揃い TUI PTY を起こさない。
         session_registry::set_model(
@@ -4907,6 +4934,11 @@ done
                 .and_then(|c| c.model.as_deref()),
             Some("claude-sonnet-4-6"),
             "`vp lane new --model` の設定値が保持される"
+        );
+        assert_eq!(
+            model_reg.sessions[0].permission_mode.as_deref(),
+            Some("plan"),
+            "名指しされていない軸は既定プロファイルで補う"
         );
 
         // 4. 不正な agent・不正な session・自動 wire 配送（DeliveryActor 専用 nudge）は軽量 worktree を採用しない。

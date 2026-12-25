@@ -19,6 +19,7 @@ mod codex_interactions;
 pub mod codex_rpc_translate;
 pub mod codex_settings;
 pub mod engine;
+pub mod engine_profile;
 pub mod event;
 pub mod grok_settings;
 pub mod host;
@@ -40,6 +41,7 @@ pub(crate) use claude_shells::stopped_shell;
 pub use claude_translate::ClaudeTranslator;
 pub use codex_host::{CodexAgentHost, CodexRpcHostConfig};
 pub use engine::{ChatEngineSlot, ChatHost, EngineKind, SubmitOrigin};
+pub use engine_profile::SessionSeed;
 pub use event::{ConversationEvent, PlanEntry, QuestionOption, QuestionSpec};
 pub(crate) use host::ContextLink;
 pub use host::{

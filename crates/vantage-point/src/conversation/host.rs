@@ -96,6 +96,8 @@ pub struct ClaudeHostConfig {
     pub session_key: crate::lane::session_registry::SessionKey,
     pub resume_session_id: Option<String>,
     pub settings: super::claude_settings::ClaudeSettings,
+    /// `None` は VP の既定（`bypassPermissions`）。
+    pub permission_mode: Option<String>,
     pub claude_cli_path: Option<String>,
 }
 
@@ -595,6 +597,18 @@ impl ClaudeConfigHandle {
     }
 }
 
+/// 別の mode で始めた会話も、後から GUI で bypass に切り替えられるようにしておく（CLI は、
+/// 起動時に許していない会話の bypass への切替を拒否する）。
+fn permission_mode_args(mode: Option<&str>) -> Vec<&str> {
+    const BYPASS: &str = "bypassPermissions";
+    let mode = mode.unwrap_or(BYPASS);
+    let mut args = vec!["--permission-mode", mode];
+    if mode != BYPASS {
+        args.push("--allow-dangerously-skip-permissions");
+    }
+    args
+}
+
 // --help / --version は未知 option を黙殺するため probe に使わない。
 // 既知・未知とも非ゼロ終了するので stderr の unknown option で判定する。
 fn supports_forward_subagent_text(claude_path: &str) -> bool {
@@ -724,7 +738,7 @@ impl ClaudeHost {
             cmd.arg("--forward-subagent-text");
         }
 
-        cmd.arg("--permission-mode").arg("bypassPermissions");
+        cmd.args(permission_mode_args(config.permission_mode.as_deref()));
 
         cmd.arg("--permission-prompt-tool").arg("stdio");
 
@@ -1388,6 +1402,7 @@ fn handle_control_frame(
                 if let Ok(ref payload) = result
                     && let Some(parsed) = ClaudeCatalog::from_initialize_response(payload)
                 {
+                    super::engine_profile::observe_claude(&parsed);
                     *catalog.lock().expect("catalog lock") = Some(parsed.clone());
                     if let Some(sink) = catalog_sink {
                         *sink.lock().expect("catalog_sink lock") = Some(parsed);
@@ -1436,6 +1451,7 @@ mod tests {
                 session_key: 1,
                 resume_session_id: None,
                 settings: Default::default(),
+                permission_mode: None,
                 claude_cli_path: Some(script.to_string_lossy().into_owned()),
             })
             .unwrap(),
@@ -1589,6 +1605,22 @@ mod tests {
         assert_eq!(v["type"], "control_request");
         assert_eq!(v["request_id"], "interrupt-7");
         assert_eq!(v["request"]["subtype"], "interrupt");
+    }
+
+    #[test]
+    fn a_non_bypass_start_still_allows_switching_to_bypass() {
+        assert_eq!(
+            permission_mode_args(None),
+            ["--permission-mode", "bypassPermissions"]
+        );
+        assert_eq!(
+            permission_mode_args(Some("plan")),
+            [
+                "--permission-mode",
+                "plan",
+                "--allow-dangerously-skip-permissions"
+            ]
+        );
     }
 
     #[test]
@@ -1809,6 +1841,7 @@ mod tests {
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().to_string()),
         })
         .expect("spawn");
@@ -1948,6 +1981,7 @@ mod tests {
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().to_string()),
         })
         .expect("spawn");
@@ -1990,6 +2024,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
             cwd: tmp.path().to_string_lossy().to_string(),
             repo: "vp-test".to_string(),
             lane: "spike".to_string(),
@@ -2049,6 +2084,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
             cwd: tmp.path().to_string_lossy().to_string(),
             repo: "vp-test".to_string(),
             lane: "spike-q".to_string(),
@@ -2176,6 +2212,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().to_string()),
         })
         .expect("spawn");

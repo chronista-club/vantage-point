@@ -130,6 +130,7 @@ impl Rig {
                 session_key: 1,
                 resume_session_id: None,
                 settings,
+                permission_mode: None,
                 claude_cli_path: Some(self.dir.join("fake-claude").to_string_lossy().into()),
             },
             None,
@@ -1057,6 +1058,24 @@ async fn commands_follow_the_changes_the_cli_announces() {
 }
 
 #[tokio::test]
+async fn permission_mode_survives_the_engine_and_later_setting_changes() {
+    let rig = Rig::new("perm").await;
+    rig.start().await;
+    rig.call(
+        "conversation_set_permission_mode",
+        json!({"session": 1, "mode": "plan"}),
+    )
+    .await;
+    assert_eq!(rig.entry().permission_mode.as_deref(), Some("plan"));
+    rig.call(
+        "conversation_set_settings",
+        json!({"session": 1, "settings": {"claude": {"output_style": "Concise"}}}),
+    )
+    .await;
+    assert_eq!(rig.entry().permission_mode.as_deref(), Some("plan"));
+}
+
+#[tokio::test]
 async fn output_style_switches_live_and_returns_to_the_inherited_one() {
     let rig = Rig::new("style").await;
     rig.start().await;
@@ -1145,6 +1164,7 @@ async fn real_cli_answers_the_control_requests_we_depend_on() {
         r#"{"enableAllProjectMcpServers":true,"outputStyle":"Concise"}"#,
     );
     let host = ClaudeHost::spawn(ClaudeHostConfig {
+        permission_mode: None,
         cwd: dir.path().to_string_lossy().into_owned(),
         repo: "real-cli".into(),
         lane: "lead".into(),
@@ -1203,6 +1223,7 @@ async fn real_cli_background_bash_is_tracked_read_and_stopped() {
     let _state = crate::test_env::state_dir_async().await;
     let dir = tempfile::tempdir().unwrap();
     let host = ClaudeHost::spawn(ClaudeHostConfig {
+        permission_mode: None,
         cwd: dir.path().to_string_lossy().into_owned(),
         repo: "real-cli-shell".into(),
         lane: "lead".into(),
