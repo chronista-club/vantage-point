@@ -68,7 +68,7 @@ enum SessionError: Error, LocalizedError, Equatable {
         switch self {
         case .refused(let why): why
         case .unconfirmed(let why): "結果を確認できませんでした。会話の様子を見てから、もう一度お試しください（\(why)）"
-        case .notConnected: "World につながっていません。"
+        case .notConnected: "Machine につながっていません。"
         }
     }
 }

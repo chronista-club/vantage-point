@@ -43,7 +43,7 @@ struct CockpitView: View {
                 .background(theme.surfaceSurface, in: .capsule)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("World \(store.world?.name ?? "")。タップで一覧へ")
+            .accessibilityLabel("Machine \(store.world?.name ?? "")。タップで一覧へ")
             Spacer()
             Button { showsBoard = true } label: {
                 Label("Board (\(store.boardItems.count))", systemImage: "list.clipboard")

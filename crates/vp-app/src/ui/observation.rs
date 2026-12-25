@@ -311,7 +311,7 @@ pub(crate) fn summarize_target(target: &ObservationTarget, title: Option<&str>) 
     let repo = target.repo.trim();
     let lane = target.lane.trim();
     let heading = if repo == "world" && lane == "service" {
-        "World · service".to_string()
+        "Machine · service".to_string()
     } else if repo.is_empty() || repo == "unknown" {
         "Repo 不明".to_string()
     } else if lane.is_empty() || lane == "unknown" {
@@ -946,7 +946,7 @@ mod tests {
         assert!(!summary.readable);
 
         let service = summarize_target(&target("world", "service", 0, "readable"), None);
-        assert_eq!(service.heading, "World · service");
+        assert_eq!(service.heading, "Machine · service");
         assert_eq!(service.session, None);
 
         let orphan = summarize_target(

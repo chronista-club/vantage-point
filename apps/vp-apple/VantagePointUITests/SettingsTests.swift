@@ -33,7 +33,7 @@ final class SettingsTests: XCTestCase {
         flip(toggle, to: "0")
         XCTAssertTrue(app.navigationBars["設定"].exists, "World を離れても、設定は開いたまま")
         app.buttons["完了"].tap()
-        XCTAssertTrue(app.navigationBars["あなたの Worlds"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["あなたの Machines"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["open-demo"].exists)
         snap(app, "4-worlds-without-demo")
 

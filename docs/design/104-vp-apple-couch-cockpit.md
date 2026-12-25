@@ -212,9 +212,11 @@ script で描く Blueprint は、script が動く前の姿で見える。
 
 ## Demo World
 
+UI 表記は `Machine` / `Demo` に統一（Decision `mem_1CiNFuBxzWdqt95HPmEXhi`）、内部識別子・永続化キーは互換維持。
+
 端末の中だけで動く。本物と同じ wire の JSON を同じ reducer に流すので、審査で見る画面は本物と同じ経路を通る。
 
-設定の「Demo World を表示」で一覧から隠せる。既定は表示で、初めて開いた人と審査員には必ず見える。
+設定の「Demo を表示」で一覧から隠せる。既定は表示で、初めて開いた人と審査員には必ず見える。
 Demo World の中で隠すと一覧へ戻る。ほかの World の接続には触れない。
 
 ## App Store への備え
