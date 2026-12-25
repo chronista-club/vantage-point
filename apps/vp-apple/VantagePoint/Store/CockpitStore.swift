@@ -99,6 +99,20 @@ final class CockpitStore {
     /// つながるたびに進む番号と、届いたか分からない回答を送った時の番号。
     @ObservationIgnored private var connectionSerial = 0
     @ObservationIgnored private var unconfirmedSince: [ConversationTarget: Int] = [:]
+    /// 会話ごとの、最後に event が届いた時刻（停止を押した時も進める）。
+    @ObservationIgnored private var lastStreamEvent: [ConversationTarget: ContinuousClock.Instant] = [:]
+    /// 停止を押した後、まだ応答中の会話。
+    @ObservationIgnored private var stopping: Set<ConversationTarget> = []
+    /// 今の応答の出力を受け取った会話。daemon は最初の出力まで phase を working にしないので、
+    /// 受け取っていない間の waiting は、終わったのか、まだ黙って考えているのか分からない。
+    /// 一覧の working は証拠にしない。最長 5 秒遅れるので、前の応答のものかもしれない。
+    @ObservationIgnored private var sawOutput: Set<ConversationTarget> = []
+    /// 静かになるのを待って、応答中のままかを見直す予約。
+    @ObservationIgnored private var streamChecks: [ConversationTarget: Task<Void, Never>] = [:]
+    /// phase が届いたことのある会話。まだ開いていないものも含む。phase を知らない古い daemon の「無い」を、止まった印と取り違えない。
+    @ObservationIgnored private var phaseKnown: Set<ConversationTarget> = []
+    @ObservationIgnored private let quietLimit: Duration
+    @ObservationIgnored private let stopLimit: Duration
 
     static let demoWorld = World(id: "demo", name: "Demo World", endpoints: [], credential: .creoID)
     private static let savedWorldsKey = "saved-worlds"
@@ -108,10 +122,13 @@ final class CockpitStore {
 
     init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard, auth: CreoAuth? = nil,
          deletion: AccountDeletionService? = nil, replayLimit: Duration = .seconds(10),
+         quietLimit: Duration = .seconds(7), stopLimit: Duration = .seconds(2),
          discoverWorlds: @escaping Discover = { try await HubDirectory.discover(hub: $0, accessToken: $1) }) {
         self.secrets = secrets
         self.defaults = defaults
         self.replayLimit = replayLimit
+        self.quietLimit = quietLimit
+        self.stopLimit = stopLimit
         self.auth = auth ?? CreoAuth(config: .creoID, secrets: secrets)
         self.discoverWorlds = discoverWorlds
         let signInFlow = WebSignIn()
@@ -388,6 +405,8 @@ final class CockpitStore {
         (selectedLaneKey, target, banner) = (nil, nil, nil)
         (conversations, boards, lastSession, unconfirmedSince) = ([:], [:], [:], [:])
         (macSlots, scrolls, scrollRequest) = (FocusSlots(), [:], nil)
+        for check in streamChecks.values { check.cancel() }
+        (lastStreamEvent, stopping, sawOutput, streamChecks, phaseKnown) = ([:], [], [], [:], [])
     }
 
     private func closeSession() {
@@ -457,14 +476,31 @@ final class CockpitStore {
             lanes = lanes.filter { $0.repoPath != path } + list
             lanes.sort { ($0.repo, $0.name == "lead" ? 0 : 1) < ($1.repo, $1.name == "lead" ? 0 : 1) }
             freshRepos.insert(path)
-            for target in conversations.keys where target.repoPath == path { settlePrompts(target) }
+            for lane in list {
+                for session in lane.sessions where session.phase != nil {
+                    phaseKnown.insert(ConversationTarget(repoPath: path, laneKey: lane.key, session: session.key))
+                }
+            }
+            for target in conversations.keys where target.repoPath == path {
+                settlePrompts(target)
+                settleStreaming(target)
+            }
             settleSelection()
         case .conversation(let target, let event):
             fold(event, into: target)
+            lastStreamEvent[target] = .now
+            switch event["kind"]?.string {
+            // 履歴で応答中になっただけでは、この turn が何か出したか分からない。
+            case "replay_end", "codex_history": sawOutput.remove(target)
+            case "message_chunk", "thought_chunk", "codex_message", "tool_call":
+                if conversations[target]?.isReplaying == false { sawOutput.insert(target) }
+            default: break
+            }
             if event["kind"]?.string == "replay_end" { settlePrompts(target) }
             if event["kind"]?.string == "codex_interactions", canDecideUnconfirmed(target) {
                 conversations[target]?.reopenUndeliveredCodexAnswers()
             }
+            settleStreaming(target)
             if event["kind"]?.string == "turn_completed", target == self.target { Task { await refreshBoard() } }
         case .notChat(let target):
             if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
@@ -494,6 +530,7 @@ final class CockpitStore {
                   conversations[target]?.isReplaying == true else { return }
             swapHistory(target) { $0.finishStalledReplay() }
             settlePrompts(target)
+            settleStreaming(target)
         }
     }
 
@@ -515,6 +552,51 @@ final class CockpitStore {
               let session = lanes.first(where: { $0.key == target.laneKey })?.sessions.first(where: { $0.key == target.session }) else { return }
         conversations[target]?.settlePrompts(
             stillRequesting: session.phase == "requesting", decidesUnconfirmed: canDecideUnconfirmed(target))
+    }
+
+    private func phase(of target: ConversationTarget) -> String? {
+        lanes.first { $0.key == target.laneKey }?.sessions.first { $0.key == target.session }?.phase
+    }
+
+    /// turn の終わりの event を取りこぼすと、応答中のまま送れなくなる。daemon の状態が動いておらず、event も途絶えていれば閉じる。
+    /// daemon は phase の変化を 5 秒ごとにしか配らないので、`quietLimit` はそれより長くする
+    /// （短いと、始まったばかりの長い tool を、古い phase を見て終わったことにしてしまう）。
+    /// 一覧は変わった時しか届かないので、まだ静かでなければ、静かになる頃にもう一度見る。
+    private func settleStreaming(_ target: ConversationTarget) {
+        guard let conversation = conversations[target], conversation.isStreaming else {
+            stopping.remove(target)
+            sawOutput.remove(target)
+            streamChecks.removeValue(forKey: target)?.cancel()
+            return
+        }
+        // どちらも、終わった時にここへ戻ってくる。
+        guard !conversation.isReplaying, conversation.submission == nil else { return }
+        let limit = stopping.contains(target) ? stopLimit : quietLimit
+        let quiet = lastStreamEvent[target].map { $0.duration(to: .now) } ?? limit
+        guard quiet >= limit else {
+            guard streamChecks[target] == nil else { return }
+            let mine = epoch
+            streamChecks[target] = Task {
+                try? await Task.sleep(for: limit - quiet)
+                guard !Task.isCancelled, epoch == mine else { return }
+                streamChecks[target] = nil
+                settleStreaming(target)
+            }
+            return
+        }
+        guard hasStopped(target) else { return }
+        conversations[target]?.clearStreaming()
+        stopping.remove(target)
+        sawOutput.remove(target)
+    }
+
+    private func hasStopped(_ target: ConversationTarget) -> Bool {
+        let phase = phase(of: target)
+        // 本人が止めたなら、動いていると言われない限り終わりにする。
+        if stopping.contains(target) { return phase != "working" }
+        guard sawOutput.contains(target), freshRepos.contains(target.repoPath),
+              lanes.contains(where: { $0.key == target.laneKey && $0.sessions.contains { $0.key == target.session } }) else { return false }
+        return phase.map { $0 != "working" } ?? phaseKnown.contains(target)
     }
 
     /// 届いたか分からない回答は、それを送った接続より後の接続で得た状態だけで決める。
@@ -649,15 +731,22 @@ final class CockpitStore {
             do { try await session.submit(target, prompt: text, clientID: id) } catch { failure = error.localizedDescription }
             guard epoch == mine else { return }
             conversations[target]?.finishSubmission(id: id, error: failure)
+            settleStreaming(target)
             guard let failure, let failed = conversations[target]?.takeFailedSubmission() else { return }
             // 続きを書き始めていたら、その前に戻す。
             returnToDraft(failed.text, target)
+            settleStreaming(target)
             if self.target == target { banner = failure }
         }
     }
 
     func interrupt() {
         guard let target else { return }
+        // 止める相手がもう居なければ、終わりの event は来ない。結果を待たずに見直しを始める。
+        stopping.insert(target)
+        lastStreamEvent[target] = .now
+        streamChecks.removeValue(forKey: target)?.cancel()
+        settleStreaming(target)
         run { _, session in try await session.interrupt(target) }
     }
 

@@ -41,6 +41,10 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>同じネットワークにある、あなた自身の Mac の Vantage Point に直接つないで、会話と Board を表示するために使います。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>音声でエージェントに話しかけて、文字に変換して入力するためにマイクを使います。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>話した内容を文字に変換し、メッセージ入力欄へ入れるために音声認識を使います。対応する言語では端末内で処理します。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
