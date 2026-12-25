@@ -271,6 +271,7 @@ mod host_tests {
                 session_key: 1,
                 session_id: None,
                 config_intent: vec![],
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -524,6 +525,7 @@ mod host_tests {
             session_key: 1,
             session_id,
             config_intent: vec![],
+            additional_directories: Vec::new(),
         };
         let mut host = AcpAgentHost::spawn(config(None)).unwrap();
         host.take_replay_port()

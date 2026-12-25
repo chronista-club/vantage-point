@@ -37,6 +37,17 @@ pub(crate) fn interrupt_undelivered_event(reason: &str) -> serde_json::Value {
     })
 }
 
+/// `pane` envelope の event。外側に添えられた Context の内訳を event の中へ移す。
+fn pane_event(payload: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut event = payload.get("event")?.clone();
+    if let (Some(fields), Some(breakdown)) =
+        (event.as_object_mut(), payload.get("context_breakdown"))
+    {
+        fields.insert("context_breakdown".into(), breakdown.clone());
+    }
+    Some(event)
+}
+
 /// 失敗は新 daemon では Error frame（Err）、旧 daemon では成功 frame の `{"error": …}` で届く。
 /// GUI だけ先に更新した場合に備えて両方を失敗として読む。
 pub(crate) fn interrupt_failure<E: std::fmt::Display>(
@@ -149,7 +160,7 @@ async fn run_conversation_session(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                if let Some(event) = payload.get("event") {
+                if let Some(event) = pane_event(&payload) {
                     let session = payload
                         .get("session")
                         .and_then(|v| v.as_u64())
@@ -157,7 +168,7 @@ async fn run_conversation_session(
                     if proxy
                         .send_event(AppEvent::ConversationEvent {
                             lane: lane_key.to_string(),
-                            event: event.clone(),
+                            event,
                             session,
                         })
                         .is_err()
@@ -173,11 +184,9 @@ async fn run_conversation_session(
                         let result = channel
                             .request::<serde_json::Value, serde_json::Value>(
                                 "conversation_submit",
-                                &serde_json::json!({
-                                    "lane": lane_key, "prompt": prompt, "session": session,
-                                    "images": images,
-                                    "client_user_message_id": client_user_message_id,
-                                }),
+                                &crate::chat::attachments::submit_payload(
+                                    lane_key, session, &prompt, &client_user_message_id, images,
+                                ),
                             )
                             .await;
                         let _ = reply.send(result);
@@ -253,6 +262,23 @@ async fn run_conversation_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_event_carries_the_context_breakdown() {
+        let breakdown = serde_json::json!([{"id":"messages","tokens":7}]);
+        let event = pane_event(&serde_json::json!({
+            "event": {"kind":"context_usage","context_tokens":7}, "context_breakdown": breakdown,
+        }))
+        .unwrap();
+        assert_eq!(event["context_tokens"], 7);
+        assert_eq!(event["context_breakdown"], breakdown);
+        let plain = serde_json::json!({"kind":"replay_start"});
+        assert_eq!(
+            pane_event(&serde_json::json!({"event": plain.clone()})),
+            Some(plain)
+        );
+        assert_eq!(pane_event(&serde_json::json!({"session": 1})), None);
+    }
 
     #[test]
     fn interrupt_fallback_event_closes_the_turn() {

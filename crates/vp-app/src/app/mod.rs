@@ -520,6 +520,18 @@ pub(crate) fn dispatch_window_event(
         AppEvent::ConversationSessionRemove { lane, session } => {
             on_conversation::conversation_session_remove(ui, boot, lane, session)
         }
+        AppEvent::ConversationFork {
+            lane,
+            session,
+            message_id,
+            to_lane,
+        } => on_conversation::conversation_fork(ui, boot, lane, session, message_id, to_lane),
+        AppEvent::ConversationForkFinished {
+            lane,
+            session,
+            to_lane,
+            result,
+        } => on_conversation::conversation_fork_finished(ui, &lane, session, to_lane, result),
         AppEvent::AgentsFetch { lane, req } => {
             on_conversation::agents_fetch(ui, boot, &async_action_proxy, lane, req)
         }
@@ -529,7 +541,8 @@ pub(crate) fn dispatch_window_event(
         }
         AppEvent::BoardMutateFailed { .. }
         | AppEvent::BoardMutateDone { .. }
-        | AppEvent::BoardBrowserNavigated { .. } => {}
+        | AppEvent::BoardBrowserNavigated { .. }
+        | AppEvent::MidiPinsChanged(_) => {}
         AppEvent::BoardCreoOpen { memory_id } => {
             on_board::board_creo_open(ui, boot, &async_action_proxy, memory_id)
         }

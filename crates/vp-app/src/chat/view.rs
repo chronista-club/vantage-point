@@ -22,11 +22,12 @@ use creo_ui_gpui::{
 };
 use gpui::{
     AnyElement, App, AppContext, ClipboardEntry, ClipboardItem, Context, Entity,
-    EntityInputHandler, Focusable, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Window, div, img,
+    EntityInputHandler, ExternalPaths, Focusable, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, MouseButton, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
 };
 
+use super::attachments::{AttachCaps, chip_icon, join_errors, pending_label, sent_label};
 use super::guided_button::{GuidedButton, GuidedVariant};
 use super::interaction_cards::{
     ChoiceDisplay, ChoiceIndicator, card_action_bar, card_detail_surface, choice_list_col,
@@ -40,9 +41,9 @@ use super::model::{
     QuestionSpec, SubmitIntent, build_codex_queue_add_payload, build_codex_queue_refresh_payload,
     build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
     build_codex_queue_update_payload, clamp_display_text, decide_composer_dispatch,
-    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line, media_type_for_path,
-    read_attached_image, read_attached_image_from_bytes, resolve_answer, resolve_composer_mode,
-    segment_timeline, summarize_activity_group_with_max, tool_one_liner_with_max,
+    evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line,
+    read_attached_image_from_bytes, resolve_answer, resolve_composer_mode, segment_timeline,
+    summarize_activity_group_with_max, tool_one_liner_with_max,
 };
 use super::slash::{
     MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
@@ -238,18 +239,19 @@ fn is_external_paths_mirror_text(text: &str, external_paths: &[PathBuf]) -> bool
 
 /// Extract image attachments (and any non-mirror explicit text) from a GPUI [`ClipboardItem`].
 ///
-/// When the clipboard has no image entries and no image-extension `ExternalPaths`, returns
+/// When the clipboard has no image entries and no path the session can attach
+/// ([`AttachCaps::claims_path`]), returns
 /// `should_stop_propagation: false` so `CreoTextarea`'s standard text paste runs untouched.
 #[must_use]
 pub(crate) fn extract_clipboard_paste(
     item: &ClipboardItem,
     start_id: u64,
     existing_count: usize,
-    image_capable: bool,
+    caps: &AttachCaps,
 ) -> ClipboardPasteExtraction {
     let mut raw_images = Vec::new();
     let mut all_external_paths: Vec<PathBuf> = Vec::new();
-    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut has_attachable_path = false;
     let mut explicit_text = String::new();
 
     for entry in item.entries() {
@@ -258,9 +260,7 @@ pub(crate) fn extract_clipboard_paste(
             ClipboardEntry::ExternalPaths(paths) => {
                 for p in paths.paths() {
                     all_external_paths.push(p.clone());
-                    if media_type_for_path(p).is_some() {
-                        image_paths.push(p.clone());
-                    }
+                    has_attachable_path |= caps.claims_path(p);
                 }
             }
             ClipboardEntry::String(s) => {
@@ -269,7 +269,7 @@ pub(crate) fn extract_clipboard_paste(
         }
     }
 
-    let has_image_content = !raw_images.is_empty() || !image_paths.is_empty();
+    let has_image_content = !raw_images.is_empty() || has_attachable_path;
     if !has_image_content {
         return ClipboardPasteExtraction {
             has_image_content: false,
@@ -280,7 +280,7 @@ pub(crate) fn extract_clipboard_paste(
         };
     }
 
-    if !image_capable {
+    if !caps.any() {
         return ClipboardPasteExtraction {
             has_image_content: true,
             images: Vec::new(),
@@ -301,9 +301,7 @@ pub(crate) fn extract_clipboard_paste(
             continue;
         }
         if remaining == 0 {
-            error.get_or_insert_with(|| {
-                format!("画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます")
-            });
+            error.get_or_insert_with(|| format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
             break;
         }
         match img.format {
@@ -336,14 +334,13 @@ pub(crate) fn extract_clipboard_paste(
         }
     }
 
-    for path in &image_paths {
+    // 1 つでも添付できるなら全部を読み、受け付けないファイルの理由を出す（黙って落とさない）。
+    for path in &all_external_paths {
         if remaining == 0 {
-            error.get_or_insert_with(|| {
-                format!("画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます")
-            });
+            error.get_or_insert_with(|| format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
             break;
         }
-        match read_attached_image(next_id, path) {
+        match caps.read(next_id, path) {
             Ok(att) => {
                 images.push(att);
                 next_id += 1;
@@ -373,9 +370,11 @@ pub(crate) fn extract_clipboard_paste(
 }
 
 /// Per-frame scroll action computed by [`ChatAutoScrollState::sync_frame`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatScrollDecision {
     pub scroll_to_bottom: bool,
+    /// Put the handle back to this offset (a history replay just finished rebuilding the items).
+    pub restore_offset_y: Option<f32>,
     pub show_jump_to_bottom: bool,
 }
 
@@ -390,6 +389,9 @@ pub struct ChatAutoScrollState {
     last_max_offset_y: Option<f32>,
     force_scroll_next_frame: bool,
     just_scrolled_to_bottom: bool,
+    was_inactive: bool,
+    replaying: bool,
+    held_offset_y: Option<f32>,
 }
 
 impl Default for ChatAutoScrollState {
@@ -403,6 +405,9 @@ impl Default for ChatAutoScrollState {
             last_max_offset_y: None,
             force_scroll_next_frame: false,
             just_scrolled_to_bottom: false,
+            was_inactive: false,
+            replaying: false,
+            held_offset_y: None,
         }
     }
 }
@@ -415,29 +420,17 @@ impl ChatAutoScrollState {
         self.force_scroll_next_frame = true;
     }
 
-    /// Reconcile `active_scroll_target` on frames where `render_chat_view` does not run:
-    /// - `None`: no Chat timeline is active (e.g. TUI session or no active lane) -> clear target
-    ///   so returning to any Chat `(lane, session)` triggers a fresh scroll-to-bottom.
-    /// - `Some((lane, session_key))`: a Chat `(lane, session)` is still active but temporarily
-    ///   hidden (e.g. Board is maximized) -> preserve scroll state if it matches the existing
-    ///   target, or clear target if the user switched lane/session while hidden.
-    pub fn sync_inactive_target(&mut self, hidden_chat_target: Option<(&str, u32)>) {
-        match hidden_chat_target {
-            None => {
-                self.active_scroll_target = None;
-            }
-            Some((lane, session_key)) => {
-                if self
-                    .active_scroll_target
-                    .as_ref()
-                    .is_some_and(|(prev_lane, prev_sess)| {
-                        prev_lane != lane || *prev_sess != session_key
-                    })
-                {
-                    self.active_scroll_target = None;
-                }
-            }
-        }
+    /// Note that this pane was not rendered this frame. Its pin state and reading position are kept;
+    /// the next [`Self::sync_frame`] only learns that the metrics it sees are from before the gap.
+    pub fn mark_inactive(&mut self) {
+        self.was_inactive = true;
+    }
+
+    /// Tell the next [`Self::sync_frame`] whether a history replay is in progress. A replay clears the
+    /// items and re-adds them event by event, so frames drawn meanwhile have a short timeline on which
+    /// GPUI clamps the offset; the reading position is held until the replay ends.
+    pub fn set_replaying(&mut self, replaying: bool) {
+        self.replaying = replaying;
     }
 
     /// Evaluate the current frame's target, timeline fingerprint, history load sequence,
@@ -472,15 +465,33 @@ impl ChatAutoScrollState {
             !target_changed && prev_item_count == 0 && fingerprint.item_count > 0;
         let forced = std::mem::take(&mut self.force_scroll_next_frame);
         let was_just_scrolled = std::mem::take(&mut self.just_scrolled_to_bottom);
+        let returned = std::mem::take(&mut self.was_inactive);
 
         let fingerprint_changed = self.last_fingerprint.is_none_or(|prev| prev != fingerprint);
 
         let mut should_scroll = false;
+        let mut restore_offset_y = None;
 
-        if target_changed || history_loaded || populated_from_empty || forced {
+        if target_changed || forced {
+            self.held_offset_y = None;
+        } else if self.replaying && !self.pinned_to_bottom {
+            // The first replaying frame still sees the offset from before the items were cleared.
+            self.held_offset_y.get_or_insert(clamped_offset_y);
+        } else {
+            restore_offset_y = self.held_offset_y.take();
+        }
+        let holding = self.held_offset_y.is_some() || restore_offset_y.is_some();
+
+        if holding {
+            // Metrics describe a partially rebuilt timeline: neither a user scroll nor "at bottom".
+        } else if target_changed || populated_from_empty || forced {
             self.pinned_to_bottom = true;
             should_scroll = true;
-        } else {
+        } else if self.pinned_to_bottom && (history_loaded || returned) {
+            should_scroll = true;
+        } else if !returned {
+            // On the return frame the handle still holds metrics from before the pane was hidden,
+            // so they are only re-anchored below, never read as a user scroll.
             if was_just_scrolled {
                 // Previous frame's prepaint applied `scroll_offset.y = -scroll_max.y` (distance 0).
                 // If the viewport is now away from exact bottom on a scrollable list, the user
@@ -539,8 +550,8 @@ impl ChatAutoScrollState {
         // Treat `last_offset_y` as an anchor offset so repeated sub-epsilon ScrollEvents
         // (e.g. +0.4px/frame) accumulate past `CHAT_SCROLL_EPSILON_PX` instead of drifting
         // silently without tripping `user_scrolled_up` / `user_scrolled_down`.
-        if target_changed || history_loaded || populated_from_empty || forced || should_scroll {
-            self.last_offset_y = Some(clamped_offset_y);
+        if target_changed || history_loaded || returned || holding || should_scroll {
+            self.last_offset_y = Some(restore_offset_y.unwrap_or(clamped_offset_y));
         } else if was_just_scrolled {
             self.last_offset_y = Some(if distance_from_bottom <= CHAT_SCROLL_EPSILON_PX {
                 -clamped_max_offset_y
@@ -560,11 +571,15 @@ impl ChatAutoScrollState {
             self.just_scrolled_to_bottom = true;
         }
 
-        let show_jump_to_bottom =
-            !self.pinned_to_bottom && !near_bottom && !should_scroll && fingerprint.item_count > 0;
+        // `near_bottom` is not trustworthy on frames whose metrics predate the content being drawn.
+        let show_jump_to_bottom = !self.pinned_to_bottom
+            && (!near_bottom || returned || holding)
+            && !should_scroll
+            && (fingerprint.item_count > 0 || holding);
 
         ChatScrollDecision {
             scroll_to_bottom: should_scroll,
+            restore_offset_y,
             show_jump_to_bottom,
         }
     }
@@ -597,12 +612,12 @@ impl ChatPaneScrolls {
         self.state_mut(lane, session_key).request_scroll_to_bottom();
     }
 
-    /// このフレームで表示中（Board 最大化で一時的に隠れているものを含む）の Chat ペイン以外は
-    /// target を外し、次に表示されたとき最下部から始める。
-    pub fn sync_inactive(&mut self, keep: &[ChatPaneKey]) {
+    /// このフレームで描かない Chat ペインに印を付ける。読んでいた位置と最下部追従は保ち、
+    /// 追従中だったペインだけが次に表示されたとき最下部へ進む。
+    pub fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
         for (key, state) in &mut self.states {
-            if !keep.contains(key) {
-                state.sync_inactive_target(None);
+            if !rendered.contains(key) {
+                state.mark_inactive();
             }
         }
     }
@@ -649,9 +664,17 @@ pub struct ChatUiState {
     pub voice_phase: VoiceUiPhase,
     pub voice_error: Option<String>,
     pub new_pane_menu_open: bool,
+    /// 分岐先の選択を開いている所（lane・session・起点の応答。応答が無ければヘッダの Fork）。
+    pub fork_menu: Option<(String, u32, Option<String>)>,
     pub pending_codex_full_access: Option<(String, u32, String)>,
     /// Slash Commands 補完の選択行と Esc 閉鎖（ペインごと。並列表示で連動させない）。
     pub slash_panes: HashMap<ChatPaneKey, SlashPaneState>,
+    /// Claude の CLI が報告した command 一覧（ペインごと）。
+    pub engine_commands: HashMap<ChatPaneKey, Vec<SlashCommandCandidate>>,
+    pub at_mentions: HashMap<ChatPaneKey, super::at_mention::AtMentionState>,
+    pub mcp_panes: HashMap<ChatPaneKey, super::mcp_panel::McpPaneState>,
+    pub shell_docks: HashMap<ChatPaneKey, super::claude_tasks::ShellDockState>,
+    pub agy_quota_refusals: HashMap<ChatPaneKey, Vec<super::agy_quota::QuotaRefusal>>,
     /// live の候補が無い engine 向けの Skills スキャン結果（ペインごと）。
     pub slash_fallback: HashMap<ChatPaneKey, SlashFallbackCache>,
     /// 入力欄に直近で掛けた最大行数（ペインごと）。window の高さが変わった時だけ掛け直す。
@@ -675,6 +698,8 @@ pub struct ChatUiState {
     pub thumb_zoom: HashMap<String, super::media_view::ThumbZoom>,
     /// 送信した添付画像の元画像（タイルを拡大した時に使う。新しい順に件数・総容量上限付き）。
     pub original_images: super::media_view::OriginalImageStore,
+    /// agy の Artifact の `metadata.json` と、Board へ投影中の印。
+    pub(crate) agy_artifacts: super::agy_artifacts::ArtifactUiState,
 }
 
 impl Default for ChatUiState {
@@ -699,8 +724,14 @@ impl Default for ChatUiState {
             voice_phase: VoiceUiPhase::Idle,
             voice_error: None,
             new_pane_menu_open: false,
+            fork_menu: None,
             pending_codex_full_access: None,
             slash_panes: HashMap::new(),
+            engine_commands: HashMap::new(),
+            at_mentions: HashMap::new(),
+            mcp_panes: HashMap::new(),
+            shell_docks: HashMap::new(),
+            agy_quota_refusals: HashMap::new(),
             slash_fallback: HashMap::new(),
             composer_max_rows: HashMap::new(),
             pill_settle: PillSettleTracker::default(),
@@ -712,6 +743,7 @@ impl Default for ChatUiState {
             media_thumb_cache: super::media_view::MediaThumbCache::default(),
             thumb_zoom: HashMap::new(),
             original_images: super::media_view::OriginalImageStore::default(),
+            agy_artifacts: super::agy_artifacts::ArtifactUiState::default(),
         }
     }
 }
@@ -833,21 +865,58 @@ impl ChatUiState {
             .unwrap_or_default()
     }
 
-    pub fn push_attached_image(
+    /// Composer に添付を足す唯一の口。件数と合計の上限に収まるものだけを足し、足せなかったものがあれば
+    /// その理由を返す（1 件が収まらなくても、後ろの収まるものは足す）。
+    pub fn add_attachments(
         &mut self,
         lane: &str,
         session_key: u32,
+        caps: &AttachCaps,
+        attachments: impl IntoIterator<Item = AttachedImage>,
+    ) -> Option<String> {
+        let mut first_error = None;
+        let mut refused = 0;
+        for attached in attachments {
+            if let Err(err) = self.push_attached_image(lane, session_key, caps, attached) {
+                first_error.get_or_insert(err);
+                refused += 1;
+            }
+        }
+        first_error.map(|err| match refused {
+            1 => err,
+            n => format!("{err}（ほか {} 件も添付していません）", n - 1),
+        })
+    }
+
+    /// 失敗した発話を Composer へ戻してよいか。戻す側と今の Composer の両方に添付がある時は、上限で入りきらない
+    /// 分の行き場が無くなるので断り、案内を出す（失敗した発話は残るので、添付を外してから戻せる）。
+    fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
+        let ok = restoring == 0 || self.attached_images_for(lane, session_key).is_empty();
+        if !ok {
+            self.set_attachment_error(
+                lane,
+                session_key,
+                Some("入力欄の添付を外すと、送れなかった発話を戻せます".to_string()),
+            );
+        }
+        ok
+    }
+
+    fn push_attached_image(
+        &mut self,
+        lane: &str,
+        session_key: u32,
+        caps: &AttachCaps,
         mut img: AttachedImage,
     ) -> Result<(), String> {
+        caps.check_total(self.attached_images_for(lane, session_key), &img)?;
         let key = (lane.to_string(), session_key);
         let current_len = self
             .attached_images_by_session
             .get(&key)
             .map_or(0, Vec::len);
         if current_len >= MAX_ATTACHED_IMAGES {
-            return Err(format!(
-                "画像は最大 {MAX_ATTACHED_IMAGES} 枚まで添付できます"
-            ));
+            return Err(format!("添付は最大 {MAX_ATTACHED_IMAGES} 件までです"));
         }
         let id = self.next_image_id;
         self.next_image_id += 1;
@@ -901,7 +970,13 @@ impl ChatUiState {
         self.expanded_activity_groups
             .retain(|(l, s, _)| keep(l, *s));
         self.plan_collapsed.retain(|(l, s)| keep(l, *s));
+        self.fork_menu.take_if(|(l, s, _)| !keep(l, *s));
         self.slash_panes.retain(|(l, s), _| keep(l, *s));
+        self.engine_commands.retain(|(l, s), _| keep(l, *s));
+        self.at_mentions.retain(|(l, s), _| keep(l, *s));
+        self.mcp_panes.retain(|(l, s), _| keep(l, *s));
+        self.shell_docks.retain(|(l, s), _| keep(l, *s));
+        self.agy_quota_refusals.retain(|(l, s), _| keep(l, *s));
         self.slash_fallback.retain(|(l, s), _| keep(l, *s));
         self.composer_max_rows.retain(|(l, s), _| keep(l, *s));
     }
@@ -1022,27 +1097,29 @@ pub(crate) fn render_chat_view(
         .unwrap_or_default();
 
     let is_attached = shell.ui.sessions.conversation_sessions.contains_key(lane);
-    let image_capable = session_entry.is_none_or(|s| s.image_capable);
+    let attach_caps = AttachCaps::of(session_entry);
 
     let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
     let chat_scroll = shell.chat_scroll_for(lane, session_key);
-    let scroll_decision = shell
-        .chat_ui
-        .scrolls
-        .state_mut(lane, session_key)
-        .sync_frame(
-            lane,
-            session_key,
-            timeline_fp,
-            chat.history_load_seq,
-            f32::from(chat_scroll.offset().y),
-            f32::from(chat_scroll.max_offset().y),
-        );
+    let scroll_state = shell.chat_ui.scrolls.state_mut(lane, session_key);
+    scroll_state.set_replaying(chat.replaying);
+    let scroll_decision = scroll_state.sync_frame(
+        lane,
+        session_key,
+        timeline_fp,
+        chat.history_load_seq,
+        f32::from(chat_scroll.offset().y),
+        f32::from(chat_scroll.max_offset().y),
+    );
+    if let Some(y) = scroll_decision.restore_offset_y {
+        chat_scroll.set_offset(gpui::point(chat_scroll.offset().x, gpui::px(y)));
+    }
     if scroll_decision.scroll_to_bottom {
         chat_scroll.scroll_to_bottom();
     }
     let chat_input = shell.chat_input_for(lane, session_key, cx);
     sync_composer_max_rows(shell, lane, session_key, &chat_input, window, cx);
+    shell.sync_at_mention(lane, session_key, &chat_input, window, cx);
 
     // ピルの Settle: このペインの描画回を進める（見えていなかったピルの稼働中の記録はここで捨てる）
     let settle_now = crate::ui::ambient_path::ambient_elapsed_secs();
@@ -1068,7 +1145,7 @@ pub(crate) fn render_chat_view(
     let notices_el = render_notices(shell, lane, session_key, &chat, cx);
 
     // 3. PlanWidget
-    let plan_el = render_plan_widget(shell, lane, session_key, &chat, cx);
+    let plan_el = super::plan_checklist::render_plan_widget(shell, lane, session_key, &chat, cx);
 
     // 4. Conversation Timeline (`CreoScrollList`)
     let timeline_elements = render_timeline_items(shell, lane, session_key, &chat, cx);
@@ -1102,6 +1179,7 @@ pub(crate) fn render_chat_view(
 
     // 5. Subagent 連動チップ（Rsidebar の Subagents タブを見ていない時だけ）
     let subagent_dock = render_subagent_dock(shell, &chat, cx);
+    let shell_dock = super::claude_tasks::render_shell_dock(shell, lane, session_key, &chat, cx);
 
     // 6. Codex Interactions (unmatched requests) & CodexQueue
     shell
@@ -1133,7 +1211,7 @@ pub(crate) fn render_chat_view(
         session_key,
         session_entry,
         &chat,
-        image_capable,
+        &attach_caps,
         window,
         cx,
     );
@@ -1160,11 +1238,19 @@ pub(crate) fn render_chat_view(
     if let Some(sd) = subagent_dock {
         root = root.child(sd);
     }
+    if let Some(sh) = shell_dock {
+        root = root.child(sh);
+    }
     if let Some(cd) = codex_dock {
         root = root.child(cd);
     }
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
+    }
+    if let Some(advice) =
+        super::agy_quota::render_agy_advice(shell, lane, session_key, session_entry, &chat, cx)
+    {
+        root = root.child(advice);
     }
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
@@ -1433,7 +1519,7 @@ pub(crate) const fn tool_badge_pill(
 }
 
 /// いまの時刻と reduced motion で 1 つのピルを観測し、描く `u` を返す（Settle の状態を進める）。
-fn observe_pill(
+pub(super) fn observe_pill(
     shell: &mut VpShell,
     lane: &str,
     session_key: u32,
@@ -1461,6 +1547,82 @@ pub(crate) fn observe_status_pill(
     cx: &Context<VpShell>,
 ) -> f32 {
     observe_pill(shell, lane, session_key, PillId::Status, active, cx)
+}
+
+/// 会話の分岐の操作。閉じている時はチップ 1 つで、押すと分岐先（新タブ / 新 Sub-lane）を並べる。
+fn render_fork_chips(
+    shell: &VpShell,
+    lane: &str,
+    session_key: u32,
+    message_id: Option<&str>,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    use crate::ui::workspace::render_ground_chip;
+    use gpui::prelude::FluentBuilder as _;
+    let target = (
+        lane.to_string(),
+        session_key,
+        message_id.map(str::to_string),
+    );
+    let id = format!(
+        "chat-fork-{lane}-{session_key}-{}",
+        message_id.unwrap_or("latest")
+    );
+    let busy = shell
+        .ui
+        .forks_in_flight
+        .contains(&(lane.to_string(), session_key));
+    let open = !busy && shell.chat_ui.fork_menu.as_ref() == Some(&target);
+    let label = match (busy, message_id) {
+        (true, None) => "Fork 中…",
+        (_, None) => "Fork",
+        (_, Some(_)) => "ここから Fork",
+    };
+    let toggle_target = target.clone();
+    let mut row = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            render_ground_chip(
+                SharedString::from(id.clone()),
+                label,
+                Some(CreoIconName::GitBranch),
+                open,
+                busy,
+                theme,
+            )
+            .when(!busy, |chip| {
+                chip.on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    let menu = &mut shell.chat_ui.fork_menu;
+                    *menu = (menu.as_ref() != Some(&toggle_target)).then(|| toggle_target.clone());
+                    cx.notify();
+                }))
+            }),
+        );
+    if open {
+        for (suffix, label, to_lane) in
+            [("tab", "新タブへ", false), ("lane", "新 Sub-lane へ", true)]
+        {
+            let (lane, session, message_id) = target.clone();
+            row = row.child(
+                render_ground_chip(
+                    SharedString::from(format!("{id}-{suffix}")),
+                    label,
+                    None,
+                    true,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                    shell.fork_conversation(lane.clone(), session, message_id.clone(), to_lane, cx);
+                })),
+            );
+        }
+    }
+    row.into_any_element()
 }
 
 /// 軽量 1 行の Status Header: `[working / implementing / you / idle …]` + `$cost` + now line ｜ 右端 `Lead` の印 / `Lead に昇格` チップ（どちらも地側の `Compass` アイコン付き）。
@@ -1513,6 +1675,16 @@ fn render_status_header(
             ),
         );
     }
+    if let Some(line) = chat.claude_live.status_line() {
+        left_pills = left_pills.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(format_one_liner(&line, status_max))),
+        );
+    }
     if let Some(now) =
         crate::ui::workspace_panes::resolve_session_status_now(session_entry, Some(chat), None)
     {
@@ -1550,6 +1722,20 @@ fn render_status_header(
             short_addr,
             mono_font,
             &theme,
+        ));
+    }
+
+    if super::model::supports_fork(&shell.session_agent(lane, session_key))
+        && !chat.items.is_empty()
+        && !chat.is_streaming
+    {
+        right_row = right_row.child(render_fork_chips(
+            shell,
+            lane,
+            session_key,
+            None,
+            &theme,
+            cx,
         ));
     }
 
@@ -1634,23 +1820,23 @@ fn render_status_header(
 /// overflow 指定は x だけ（layout 上 y は Visible のまま。描画マスクは要素の範囲で掛かる）。
 /// `overflow_hidden()`（x/y 両方）にすると、flex item の自動最小高さが 0 になり、
 /// 高さが確定した `CreoScrollList` や root 列の中で縦に潰れてスクロールできなくなる。
-fn bounded_block(d: gpui::Div) -> gpui::Div {
+pub(super) fn bounded_block(d: gpui::Div) -> gpui::Div {
     d.w_full().min_w_0().overflow_x_hidden()
 }
 
 /// 横並びの行。子が縮めるよう幅を拘束し、長文が折り返して高さが揃わない時は上揃えにする。
 /// `flex_col()` 済みの面（`flat_figure` / `flat_quiet_band` 等）に重ねても横並びになるよう `flex_row()` を明示する。
-fn wrap_row(d: gpui::Div) -> gpui::Div {
+pub(super) fn wrap_row(d: gpui::Div) -> gpui::Div {
     d.w_full().min_w_0().flex().flex_row().items_start()
 }
 
 /// 行の中の長文。残り幅を取り、中身より狭くなれる（＝折り返す）。
-fn wrap_text_slot(d: gpui::Div) -> gpui::Div {
+pub(super) fn wrap_text_slot(d: gpui::Div) -> gpui::Div {
     d.flex_1().min_w_0()
 }
 
 /// 行の中で縮ませない部品（ボタン・短いバッジ）。長文に押し出されない。
-fn fixed_slot(d: gpui::Div) -> gpui::Div {
+pub(super) fn fixed_slot(d: gpui::Div) -> gpui::Div {
     d.flex_shrink_0()
 }
 
@@ -1812,7 +1998,7 @@ fn flat_quiet_band() -> gpui::Div {
 
 /// 折り返しバナーの色調。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BannerTone {
+pub(super) enum BannerTone {
     Info,
     Error,
 }
@@ -1834,7 +2020,7 @@ fn banner_colors(tone: BannerTone, theme: &CreoTheme) -> (gpui::Rgba, gpui::Rgba
 /// 長文メッセージ用の折り返しバナー。本文は折り返し、右端に足すボタンは
 /// 呼び出し側で `fixed_slot` に包んで `.child()` する（`CreoPill` は短いラベル向けで、
 /// 中身のテキストが 1 行幅より縮まないので長文に使わない）。
-fn wrapping_banner(
+pub(super) fn wrapping_banner(
     tone: BannerTone,
     text: impl Into<SharedString>,
     theme: &CreoTheme,
@@ -1855,7 +2041,7 @@ fn wrapping_banner(
 
 /// 長い選択肢用の折り返す選択ボタン。`CreoButton`（Secondary / S）と同じ配色・寸法で、
 /// 行幅を超えずにラベルを折り返す（`CreoButton` は単一行のまま横に溢れるため）。
-fn wrapping_choice_button(
+pub(super) fn wrapping_choice_button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
@@ -1958,125 +2144,6 @@ fn render_notices(
     Some(stack.into_any_element())
 }
 
-fn render_plan_widget(
-    shell: &mut VpShell,
-    lane: &str,
-    session_key: u32,
-    chat: &ChatState,
-    cx: &mut Context<VpShell>,
-) -> Option<AnyElement> {
-    if chat.plan.is_empty() {
-        return None;
-    }
-    let theme = shell.creo_theme(cx);
-    let done = chat
-        .plan
-        .iter()
-        .filter(|e| e.status == "completed" || e.status == "done")
-        .count();
-    let total = chat.plan.len();
-    let plan_u = observe_pill(shell, lane, session_key, PillId::Plan, done < total, cx);
-    let plan_key = (lane.to_string(), session_key);
-    let expanded = !shell.chat_ui.plan_collapsed.contains(&plan_key);
-
-    let mut card = bounded_block(div())
-        .px(logical_px(CHAT_CONTENT_PAD_X_PX))
-        .py(logical_px(tokens::SPACING_XS))
-        .bg(to_rgba(theme.surface_bg_subtle))
-        .border_b_1()
-        .border_color(to_rgba(theme.surface_border_subtle))
-        .flex()
-        .flex_col()
-        .gap(logical_px(4.0))
-        .child(
-            div()
-                .id("chat-plan-header")
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    if !shell.chat_ui.plan_collapsed.remove(&plan_key) {
-                        shell.chat_ui.plan_collapsed.insert(plan_key.clone());
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(logical_px(tokens::SPACING_XS))
-                        .child(
-                            CreoIcon::new(if expanded {
-                                CreoIconName::ChevronDown
-                            } else {
-                                CreoIconName::ChevronRight
-                            })
-                            .size(CreoIconSize::Xs)
-                            .rgb(theme.text_secondary),
-                        )
-                        .child(
-                            div()
-                                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(to_rgba(theme.text_primary))
-                                .child("Plan"),
-                        )
-                        .child(render_settle_pill(
-                            format!("{done}/{total}"),
-                            CreoIconName::List,
-                            PillTone::Neutral,
-                            plan_u,
-                            &theme,
-                        )),
-                ),
-        );
-
-    if expanded {
-        let mut list = bounded_block(div())
-            .pl(logical_px(tokens::SPACING_M))
-            .flex()
-            .flex_col()
-            .gap(logical_px(3.0));
-        for entry in &chat.plan {
-            let (glyph, color) = match entry.status.as_str() {
-                "completed" | "done" => ("✓", theme.semantic_success),
-                "in_progress" => ("●", theme.brand_primary),
-                "failed" => ("✗", theme.semantic_error),
-                _ => ("○", theme.text_tertiary),
-            };
-            let text = if entry.status == "in_progress" {
-                entry.active_form.as_deref().unwrap_or(&entry.content)
-            } else {
-                &entry.content
-            };
-            list = list.child(
-                wrap_row(div())
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        fixed_slot(div())
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(color))
-                            .child(glyph),
-                    )
-                    .child(
-                        wrap_text_slot(div())
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(if entry.status == "completed" {
-                                theme.text_secondary
-                            } else {
-                                theme.text_primary
-                            }))
-                            .child(SharedString::from(text.to_string())),
-                    ),
-            );
-        }
-        card = card.child(list);
-    }
-
-    Some(card.into_any_element())
-}
-
 fn render_timeline_items(
     shell: &mut VpShell,
     lane: &str,
@@ -2123,16 +2190,25 @@ fn render_timeline_items(
         newest_first_shelves.iter().map(|r| r.as_slice()),
         super::media_view::MAX_SHELF_THUMB_CACHE,
     );
+    let fork_points = if super::model::supports_fork(&shell.session_agent(lane, session_key)) {
+        chat.fork_points()
+    } else {
+        HashSet::new()
+    };
     let item_ctx = TimelineItemCtx {
         lane,
         session_key,
         chat,
         hydrated_images: &hydrated_images,
+        fork_points: &fork_points,
         editor_metrics,
     };
     let mut elements = Vec::with_capacity(segments.len() + 3);
+    let artifacts = super::agy_artifacts::artifact_writes(&chat.items);
+    let mut next_index = 0;
 
     for (seg_idx, segment) in segments.into_iter().enumerate() {
+        let segment_end = segment.last_index();
         match segment {
             ActivitySegment::Group { indices } => {
                 let tail_streaming =
@@ -2252,6 +2328,17 @@ fn render_timeline_items(
                 elements.push(render_single_item(shell, &item_ctx, &chat.items[idx], cx));
             }
         }
+        // 書き込みは Activity に畳まれるので、カードはその外（直後）に出す
+        let start = std::mem::replace(&mut next_index, segment_end + 1);
+        elements.extend(super::agy_artifacts::render_artifact_cards(
+            shell,
+            lane,
+            session_key,
+            artifacts
+                .iter()
+                .filter(|a| (start..=segment_end).contains(&a.index)),
+            cx,
+        ));
     }
 
     // Streaming indicator
@@ -2438,6 +2525,8 @@ struct TimelineItemCtx<'a> {
     session_key: u32,
     chat: &'a ChatState,
     hydrated_images: &'a HashSet<PathBuf>,
+    /// 「ここから Fork」を出す応答（[`ChatState::fork_points`]）。
+    fork_points: &'a HashSet<u64>,
     editor_metrics: crate::ui::editor_host::EditorMetrics,
 }
 
@@ -2452,6 +2541,7 @@ fn render_single_item(
         session_key,
         chat,
         hydrated_images,
+        fork_points,
         editor_metrics,
     } = *item_ctx;
     let theme = shell.creo_theme(cx);
@@ -2482,9 +2572,12 @@ fn render_single_item(
                 ));
             if *image_count > 0 {
                 header = header.child(
-                    CreoPill::new(SharedString::from(format!("画像 {image_count} 枚")))
-                        .variant(CreoPillVariant::Info)
-                        .size(CreoPillSize::S),
+                    CreoPill::new(SharedString::from(sent_label(
+                        *image_count,
+                        thumbnails.len(),
+                    )))
+                    .variant(CreoPillVariant::Info)
+                    .size(CreoPillSize::S),
                 );
             }
             if submission_id.is_some() {
@@ -2533,6 +2626,7 @@ fn render_single_item(
         ChatItem::Assistant {
             id,
             text,
+            anchor,
             codex_item_id,
             codex_questions,
             ..
@@ -2556,16 +2650,29 @@ fn render_single_item(
             let on_link = VpShell::markdown_link_handler(Some(lane.to_string()), cx);
 
             // Engine に連動した Agent バッジ（User バッジの対）。文字は添えずアイコンだけ
-            let header = div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(super::user_icon::render_agent_chat_badge(
-                    &agent,
-                    agent_model.as_deref(),
-                    super::user_icon::agent_chat_badge_id(lane, session_key, *id),
-                    &theme,
-                ));
+            let header =
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(logical_px(tokens::SPACING_XS))
+                    .child(super::user_icon::render_agent_chat_badge(
+                        &agent,
+                        agent_model.as_deref(),
+                        super::user_icon::agent_chat_badge_id(lane, session_key, *id),
+                        &theme,
+                    ))
+                    .children(anchor.as_deref().filter(|_| fork_points.contains(id)).map(
+                        |anchor| {
+                            div().ml_auto().child(render_fork_chips(
+                                shell,
+                                lane,
+                                session_key,
+                                Some(anchor),
+                                &theme,
+                                cx,
+                            ))
+                        },
+                    ));
 
             let shelf_refs = super::media_view::shelf_refs_for(
                 &mut shell.chat_ui.media_shelf_cache,
@@ -4509,7 +4616,7 @@ fn render_pending_followup_dock(
         if !item.images.is_empty() {
             summary = summary.child(
                 fixed_slot(div()).child(
-                    CreoPill::new(SharedString::from(format!("画像 {}枚", item.images.len())))
+                    CreoPill::new(SharedString::from(pending_label(&item.images)))
                         .variant(CreoPillVariant::Info)
                         .size(CreoPillSize::S),
                 ),
@@ -4654,6 +4761,17 @@ fn render_slash_popup(
                     .text_color(to_rgba(theme.text_primary))
                     .child(SharedString::from(format!("/{}", cand.name))),
             );
+        if let Some(hint) = &cand.argument_hint {
+            row = row.child(
+                div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .child(SharedString::from(hint.clone())),
+            );
+        }
         if let Some(desc) = &cand.description {
             row = row.child(
                 div()
@@ -4715,6 +4833,7 @@ impl SlashPopup {
 #[must_use]
 pub fn compute_slash_popup(
     text: &str,
+    engine_commands: &[SlashCommandCandidate],
     chat: Option<&ChatState>,
     pane: Option<&SlashPaneState>,
     fallback: Option<&crate::ui::agent_skills::AgentSkillsSnapshot>,
@@ -4724,7 +4843,12 @@ pub fn compute_slash_popup(
         return None;
     }
     let chat = chat?;
-    let all = resolve_composer_slash_candidates(&chat.slash_commands, &chat.command_docs, fallback);
+    let all = resolve_composer_slash_candidates(
+        engine_commands,
+        &chat.slash_commands,
+        &chat.command_docs,
+        fallback,
+    );
     let hits = filter_slash_commands(&all, query);
     if hits.is_empty() {
         return None;
@@ -4742,10 +4866,12 @@ fn render_composer(
     session_key: u32,
     session_entry: Option<&LaneSessionEntryWire>,
     chat: &ChatState,
-    image_capable: bool,
+    caps: &AttachCaps,
     window: &Window,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
+    use gpui::prelude::FluentBuilder as _;
+
     let theme = cx.creo_theme_for_window(window);
     let is_composing = chat_input.read(cx).is_composing();
     let prompt_empty = chat_input.read(cx).text().trim().is_empty();
@@ -4777,6 +4903,16 @@ fn render_composer(
     if let Some(popup) = shell.slash_popup(lane, session_key, cx) {
         wrapper = wrapper.child(render_slash_popup(&popup, lane, session_key, &theme, cx));
     }
+    if let Some(popup) = shell
+        .chat_ui
+        .at_mentions
+        .get(&(lane.to_string(), session_key))
+        .and_then(|st| {
+            super::claude_control::render_at_mention_popup(st, lane, session_key, &theme, cx)
+        })
+    {
+        wrapper = wrapper.child(popup);
+    }
 
     // Attachment chips row (scoped to the active `(lane, session)`).
     let session_images = shell.chat_ui.attached_images_for(lane, session_key);
@@ -4793,7 +4929,7 @@ fn render_composer(
                 render_thumbnail_tile(thumb, COMPOSER_THUMB_SIZE_PX, tokens::RADIUS_XS, &theme)
                     .into_any_element()
             } else {
-                CreoIcon::new(CreoIconName::File)
+                CreoIcon::new(chip_icon(&att.media_type))
                     .size(CreoIconSize::Xs)
                     .rgb(theme.brand_primary)
                     .into_any_element()
@@ -4862,21 +4998,22 @@ fn render_composer(
     // 入力を続ける操作なので、処理の後に入力欄へフォーカスを戻す（戻さないと、続けて押した
     // Enter / Space がボタンをキーボードで押し直し、録音停止やファイル選択の再表示が起きる）。
 
-    let attach_disabled = !image_capable || is_transcribing;
+    let (attach_label, attach_aria) = caps.button_label();
+    let attach_disabled = !caps.any() || is_transcribing;
     let lane_pick = lane.to_string();
     let attach_btn = GuidedButton::new(
         "chat-attach-image",
-        "画像を添付",
+        attach_aria,
         GuidedVariant::Secondary,
         &theme,
     )
     .icon(CreoIconName::Plus)
-    .label("画像")
+    .label(attach_label)
     .disabled(attach_disabled)
     .on_click({
         let input = chat_input.clone();
         cx.listener(move |shell, _ev, window, cx| {
-            shell.pick_chat_images(lane_pick.clone(), session_key, cx);
+            shell.pick_chat_attachments(lane_pick.clone(), session_key, cx);
             refocus_composer_input(&input, window, cx);
         })
     });
@@ -5038,7 +5175,10 @@ fn render_composer(
             if !guard_up(shell, cx) {
                 return;
             }
-            if let Some(popup) = shell.slash_popup(&lane_up, session_key, cx) {
+            if shell.at_mention_move(&lane_up, session_key, -1) {
+                cx.notify();
+                cx.stop_propagation();
+            } else if let Some(popup) = shell.slash_popup(&lane_up, session_key, cx) {
                 let len = popup.visible().len();
                 shell
                     .chat_ui
@@ -5051,7 +5191,10 @@ fn render_composer(
             if !guard_down(shell, cx) {
                 return;
             }
-            if let Some(popup) = shell.slash_popup(&lane_down, session_key, cx) {
+            if shell.at_mention_move(&lane_down, session_key, 1) {
+                cx.notify();
+                cx.stop_propagation();
+            } else if let Some(popup) = shell.slash_popup(&lane_down, session_key, cx) {
                 let len = popup.visible().len();
                 shell
                     .chat_ui
@@ -5066,7 +5209,9 @@ fn render_composer(
                     return;
                 }
                 // 確定したら on_submit（誤送信）へ流さない。
-                if shell.slash_accept(&lane_enter, session_key, None, window, cx) {
+                if shell.at_mention_accept(&lane_enter, session_key, None, window, cx)
+                    || shell.slash_accept(&lane_enter, session_key, None, window, cx)
+                {
                     cx.stop_propagation();
                 }
             },
@@ -5076,13 +5221,7 @@ fn render_composer(
                 if input_paste_action.read(cx).is_composing() {
                     return;
                 }
-                if shell.handle_composer_paste(
-                    &lane_paste_action,
-                    session_key,
-                    image_capable,
-                    window,
-                    cx,
-                ) {
+                if shell.handle_composer_paste(&lane_paste_action, session_key, window, cx) {
                     cx.stop_propagation();
                 }
             },
@@ -5092,6 +5231,20 @@ fn render_composer(
                 return;
             }
             // Tab / Esc は CreoTextarea に bind が無いので key_down で受ける（修飾キー無しのみ）。
+            if shell.chat_ui.voice_phase == VoiceUiPhase::Idle
+                && !ev.keystroke.modifiers.modified()
+                && match ev.keystroke.key.as_str() {
+                    "tab" => {
+                        shell.at_mention_accept(&lane_paste_key, session_key, None, window, cx)
+                    }
+                    "escape" => shell.at_mention_dismiss(&lane_paste_key, session_key),
+                    _ => false,
+                }
+            {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if shell.chat_ui.voice_phase == VoiceUiPhase::Idle
                 && !ev.keystroke.modifiers.modified()
                 && matches!(ev.keystroke.key.as_str(), "tab" | "escape")
@@ -5112,13 +5265,7 @@ fn render_composer(
                 return;
             }
             if is_paste_keystroke(&ev.keystroke, cfg!(target_os = "macos")) {
-                if shell.handle_composer_paste(
-                    &lane_paste_key,
-                    session_key,
-                    image_capable,
-                    window,
-                    cx,
-                ) {
+                if shell.handle_composer_paste(&lane_paste_key, session_key, window, cx) {
                     cx.stop_propagation();
                 }
                 return;
@@ -5165,6 +5312,16 @@ fn render_composer(
         .bg(to_rgba(theme.surface_bg_base))
         .border_1()
         .border_color(deck_border)
+        .when(caps.any() && !is_transcribing, |deck| {
+            let lane = lane.to_string();
+            let highlight = to_rgba(theme.focus_ring_color);
+            deck.drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(highlight))
+                .on_drop(
+                    cx.listener(move |shell, paths: &ExternalPaths, _window, cx| {
+                        shell.drop_chat_attachments(lane.clone(), session_key, paths, cx);
+                    }),
+                )
+        })
         .child(input_wrapper)
         .child(
             div()
@@ -5250,7 +5407,12 @@ impl VpShell {
         Some((lane, session))
     }
 
-    pub(crate) fn session_agent(&self, lane: &str, session: u32) -> String {
+    /// session が受け付ける添付（表示側の `AttachCaps::of(session_entry)` と同じ元から引く）。
+    fn session_attach_caps(&self, lane: &str, session: u32) -> AttachCaps {
+        AttachCaps::of(self.session_entry(lane, session))
+    }
+
+    fn session_entry(&self, lane: &str, session: u32) -> Option<&LaneSessionEntryWire> {
         self.ui
             .sidebar_state
             .lanes_by_repo
@@ -5259,6 +5421,10 @@ impl VpShell {
             .find(|l| l.address.key() == lane)
             .and_then(|l| l.sessions.as_ref())
             .and_then(|reg| reg.sessions.iter().find(|s| s.key == session))
+    }
+
+    pub(crate) fn session_agent(&self, lane: &str, session: u32) -> String {
+        self.session_entry(lane, session)
             .map(|s| s.agent.clone())
             .unwrap_or_default()
     }
@@ -5335,10 +5501,18 @@ impl VpShell {
         let agent = self.session_display_agent(lane, session);
         // live が空なら候補そのもの、live があれば説明の補助として使う（候補は増やさない）。
         let fallback = self.slash_fallback_snapshot(lane, session, &agent);
+        let key = (lane.to_string(), session);
+        let engine_commands = self
+            .chat_ui
+            .engine_commands
+            .get(&key)
+            .filter(|_| agent == "claude")
+            .map_or(&[][..], Vec::as_slice);
         compute_slash_popup(
             &text,
+            engine_commands,
             chat,
-            self.chat_ui.slash_panes.get(&(lane.to_string(), session)),
+            self.chat_ui.slash_panes.get(&key),
             fallback,
         )
     }
@@ -5352,14 +5526,27 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         self.chat_ui.slash_query_changed(lane, session, query);
-        if query.is_some() {
-            self.ensure_slash_fallback_scan(lane, session, cx);
+        match query {
+            None => {}
+            // 開いた時に取り直す。続きの打鍵では、まだ取れていない時だけ。
+            Some(q) if self.session_display_agent(lane, session) == "claude" => {
+                let key = (lane.to_string(), session);
+                if q.is_empty() || !self.chat_ui.engine_commands.contains_key(&key) {
+                    self.refresh_engine_commands(lane, session, cx);
+                }
+            }
+            Some(_) => self.ensure_slash_fallback_scan(lane, session, cx),
         }
     }
 
     /// live の slash 候補が無い engine のために、Skills スキャンを 1 回だけ裏で起こす。
     /// `discover_agent_skills` は同期 FS スキャンなので UI スレッドでは呼ばない（spawn_blocking）。
-    fn ensure_slash_fallback_scan(&mut self, lane: &str, session: u32, cx: &mut Context<Self>) {
+    pub(super) fn ensure_slash_fallback_scan(
+        &mut self,
+        lane: &str,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) {
         let live = self
             .ui
             .chat_models
@@ -5468,30 +5655,23 @@ impl VpShell {
         &mut self,
         lane: &str,
         session: u32,
-        image_capable: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        let caps = self.session_attach_caps(lane, session);
         let existing_count = self.chat_ui.attached_images_for(lane, session).len();
-        let extraction = extract_clipboard_paste(
-            &item,
-            self.chat_ui.next_image_id,
-            existing_count,
-            image_capable,
-        );
+        let extraction =
+            extract_clipboard_paste(&item, self.chat_ui.next_image_id, existing_count, &caps);
         if !extraction.should_stop_propagation {
             return false;
         }
-        let mut final_error = extraction.error;
-        for img in extraction.images {
-            if let Err(err) = self.chat_ui.push_attached_image(lane, session, img) {
-                final_error.get_or_insert(err);
-                break;
-            }
-        }
+        let refused = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, extraction.images);
+        let final_error = join_errors(extraction.error, refused);
         self.chat_ui
             .set_attachment_error(lane, session, final_error);
         if let Some(text) = extraction.text_to_insert {
@@ -5522,7 +5702,7 @@ impl VpShell {
                 self.chat_ui.set_attachment_error(
                     &lane,
                     session,
-                    Some("画像とあわせてメッセージを入力してください".to_string()),
+                    Some("添付とあわせてメッセージを入力してください".to_string()),
                 );
                 cx.notify();
             }
@@ -5821,21 +6001,48 @@ impl VpShell {
         cx.notify();
     }
 
-    pub(crate) fn pick_chat_images(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
+    pub(crate) fn pick_chat_attachments(
+        &mut self,
+        lane: String,
+        session: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let caps = self.session_attach_caps(&lane, session);
+        let picker = caps.clone();
+        self.load_attachments(lane, session, caps, cx, move || {
+            rfd::FileDialog::new()
+                .set_title(picker.picker_title())
+                .add_filter("Attachments", &picker.picker_extensions())
+                .pick_files()
+                .unwrap_or_default()
+        });
+    }
+
+    /// Composer に落としたファイルを添付する。
+    fn drop_chat_attachments(
+        &mut self,
+        lane: String,
+        session: u32,
+        paths: &ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        let caps = self.session_attach_caps(&lane, session);
+        let paths = paths.paths().to_vec();
+        self.load_attachments(lane, session, caps, cx, move || paths);
+    }
+
+    /// `paths` を blocking スレッドで求めて読み、Composer に足す。
+    fn load_attachments(
+        &self,
+        lane: String,
+        session: u32,
+        caps: AttachCaps,
+        cx: &Context<Self>,
+        paths: impl FnOnce() -> Vec<PathBuf> + Send + 'static,
+    ) {
         let (tx, rx) = async_channel::bounded::<Vec<Result<AttachedImage, String>>>(1);
         self.runtime.rt_handle.spawn_blocking(move || {
-            let picked = rfd::FileDialog::new()
-                .set_title("添付する画像を選択（PNG / JPEG / WebP / GIF、各 5MB まで）")
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                .pick_files();
-            let Some(paths) = picked else {
-                let _ = tx.send_blocking(Vec::new());
-                return;
-            };
-            let mut results = Vec::with_capacity(paths.len());
-            for path in paths {
-                results.push(super::model::read_attached_image(0, &path));
-            }
+            let results = caps.read_all(&paths(), MAX_ATTACHED_IMAGES);
             let _ = tx.send_blocking(results);
         });
         cx.spawn(async move |this, cx| {
@@ -5858,20 +6065,14 @@ impl VpShell {
         if results.is_empty() {
             return;
         }
-        let mut last_error: Option<String> = None;
-        for res in results {
-            match res {
-                Ok(img) => {
-                    if let Err(err) = self.chat_ui.push_attached_image(lane, session, img) {
-                        last_error = Some(err);
-                        break;
-                    }
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
+        let caps = self.session_attach_caps(lane, session);
+        let mut read_error = None;
+        let readable: Vec<_> = results
+            .into_iter()
+            .filter_map(|result| result.map_err(|err| read_error = Some(err)).ok())
+            .collect();
+        let refused = self.chat_ui.add_attachments(lane, session, &caps, readable);
+        let last_error = join_errors(read_error, refused);
         self.chat_ui.set_attachment_error(lane, session, last_error);
         cx.notify();
     }
@@ -6265,6 +6466,28 @@ impl VpShell {
         cx.notify();
     }
 
+    pub(crate) fn fork_conversation(
+        &mut self,
+        lane: String,
+        session: u32,
+        message_id: Option<String>,
+        to_lane: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.chat_ui.fork_menu = None;
+        crate::app::dispatch_window_event(
+            crate::events::AppEvent::ConversationFork {
+                lane,
+                session,
+                message_id,
+                to_lane,
+            },
+            &mut self.ui,
+            &self.runtime,
+        );
+        cx.notify();
+    }
+
     pub(crate) fn toggle_new_pane_menu(&mut self, lane: String, cx: &mut Context<Self>) {
         self.chat_ui.new_pane_menu_open = !self.chat_ui.new_pane_menu_open;
         if self.chat_ui.new_pane_menu_open {
@@ -6317,6 +6540,17 @@ impl VpShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let restoring = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|m| m.get(&session))
+            .and_then(|st| st.submission.as_ref().map(|s| s.images.len()))
+            .unwrap_or(0);
+        if !self.chat_ui.may_restore(lane, session, restoring) {
+            cx.notify();
+            return;
+        }
         let Some(failed) = self
             .ui
             .chat_models
@@ -6330,14 +6564,14 @@ impl VpShell {
             .update(cx, |textarea, cx| {
                 textarea.set_text(failed.text, window, cx);
             });
-        for img in failed.images {
-            let preview_id = self.chat_ui.next_image_id;
-            let _ = self.chat_ui.push_attached_image(
-                lane,
-                session,
-                AttachedImage::from_wire_image(preview_id, format!("image-{preview_id}"), img),
-            );
-        }
+        let caps = self.session_attach_caps(lane, session);
+        let images = failed
+            .images
+            .into_iter()
+            .zip(self.chat_ui.next_image_id..)
+            .map(|(img, id)| AttachedImage::from_wire_image(id, format!("image-{id}"), img));
+        let error = self.chat_ui.add_attachments(lane, session, &caps, images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         cx.notify();
     }
 
@@ -6367,10 +6601,11 @@ impl VpShell {
         input.update(cx, |textarea, cx| {
             textarea.set_text(item.text, window, cx);
         });
-        for img in item.images {
-            let _ = self.chat_ui.push_attached_image(lane, session, img);
-        }
-        self.chat_ui.set_attachment_error(lane, session, None);
+        let caps = self.session_attach_caps(lane, session);
+        let error = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, item.images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -6461,6 +6696,17 @@ impl VpShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let restoring = self
+            .ui
+            .chat_models
+            .get(lane)
+            .and_then(|m| m.get(&session))
+            .and_then(|st| st.failed_codex_input.as_ref().map(|s| s.images.len()))
+            .unwrap_or(0);
+        if !self.chat_ui.may_restore(lane, session, restoring) {
+            cx.notify();
+            return;
+        }
         let Some(failed) = self
             .ui
             .chat_models
@@ -6474,10 +6720,11 @@ impl VpShell {
         input.update(cx, |textarea, cx| {
             textarea.set_text(failed.text, window, cx);
         });
-        for img in failed.images {
-            let _ = self.chat_ui.push_attached_image(lane, session, img);
-        }
-        self.chat_ui.set_attachment_error(lane, session, None);
+        let caps = self.session_attach_caps(lane, session);
+        let error = self
+            .chat_ui
+            .add_attachments(lane, session, &caps, failed.images);
+        self.chat_ui.set_attachment_error(lane, session, error);
         let focus_handle = input.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         cx.notify();
@@ -6898,6 +7145,77 @@ mod tests {
         assert!(st.scroll_states_are_empty_for_test());
     }
 
+    /// 貼り付け・選択・ドロップ・復元のどの経路も、同じ上限を通る。
+    #[test]
+    fn add_attachments_enforces_total_and_count_and_reports_what_was_left_out() {
+        const MIB: usize = 1024 * 1024;
+        let caps = AttachCaps {
+            images: true,
+            files: Some(crate::daemon_wire::AttachmentSupportWire {
+                media_types: vec!["application/pdf".into()],
+                max_bytes: 20 * MIB as u64,
+                max_total_bytes: 30 * MIB as u64,
+            }),
+        };
+        let pdf = |name: &str, mib: usize| {
+            super::super::attachments::file_attachment(
+                0,
+                &PathBuf::from("/").join(name),
+                "application/pdf".into(),
+                mib * MIB,
+            )
+        };
+        let mut st = ChatUiState::default();
+        assert!(
+            st.add_attachments("a", 1, &caps, [pdf("a.pdf", 18)])
+                .is_none()
+        );
+        // 収まらない b を飛ばして、後ろの c は付く。
+        let error = st
+            .add_attachments("a", 1, &caps, [pdf("b.pdf", 15), pdf("c.pdf", 1)])
+            .unwrap();
+        assert!(
+            error.contains("b.pdf") && !error.contains("ほか"),
+            "{error}"
+        );
+        let names: Vec<_> = st
+            .attached_images_for("a", 1)
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(names, ["a.pdf", "c.pdf"]);
+
+        let many = (0..MAX_ATTACHED_IMAGES).map(|_| pdf("s.pdf", 0));
+        let error = st.add_attachments("a", 1, &caps, many).unwrap();
+        assert!(error.contains("ほか 1 件"), "{error}");
+        assert_eq!(st.attached_images_for("a", 1).len(), MAX_ATTACHED_IMAGES);
+    }
+
+    /// 送れなかった発話は、添付の残る Composer へは戻さない（入りきらない添付を失わない）。
+    #[test]
+    fn restore_waits_until_the_composer_has_no_attachments() {
+        let mut st = ChatUiState::default();
+        let image = AttachedImage::new(
+            0,
+            "a.png".into(),
+            "image/png".into(),
+            "AAAA".into(),
+            3,
+            None,
+        );
+        assert!(st.may_restore("a", 1, 2));
+        st.add_attachments("a", 1, &AttachCaps::images_only(), [image]);
+        assert!(!st.may_restore("a", 1, 2));
+        assert!(st.attachment_error_for("a", 1).is_some());
+        assert!(
+            st.may_restore("a", 1, 0),
+            "本文だけの発話は今までどおり戻せる"
+        );
+        let id = st.attached_images_for("a", 1)[0].id;
+        st.remove_attached_image_for("a", 1, id);
+        assert!(st.may_restore("a", 1, 2));
+    }
+
     #[test]
     fn chat_ui_state_isolates_attachments_and_errors_per_lane_and_session() {
         let mut st = ChatUiState::default();
@@ -6905,8 +7223,10 @@ mod tests {
             AttachedImage::new(0, name.into(), "image/png".into(), "AAAA".into(), 3, None)
         };
 
-        st.push_attached_image("lane-a", 1, make_img("a.png"))
-            .unwrap();
+        assert!(
+            st.add_attachments("lane-a", 1, &AttachCaps::images_only(), [make_img("a.png")])
+                .is_none()
+        );
         st.set_attachment_error("lane-a", 1, Some("err-a".into()));
 
         assert_eq!(st.attached_images_for("lane-a", 1).len(), 1);
@@ -6916,8 +7236,10 @@ mod tests {
         assert!(st.attached_images_for("lane-a", 2).is_empty());
 
         // Pushing another image allocates a strictly distinct ID even if input id was 0.
-        st.push_attached_image("lane-b", 1, make_img("b.png"))
-            .unwrap();
+        assert!(
+            st.add_attachments("lane-b", 1, &AttachCaps::images_only(), [make_img("b.png")])
+                .is_none()
+        );
         assert_ne!(
             st.attached_images_for("lane-a", 1)[0].id,
             st.attached_images_for("lane-b", 1)[0].id
@@ -7055,41 +7377,145 @@ mod tests {
     }
 
     #[test]
-    fn autoscroll_inactive_target_invalidation_across_tui_no_lane_and_maximized_board() {
+    fn autoscroll_return_while_pinned_scrolls_to_bottom_even_without_new_items() {
         let mut sc = ChatAutoScrollState::default();
         let fp = make_fp(50, 50, false);
-
-        // User is scrolled up on Chat (lane-a, 1).
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 2400.0);
         let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
-        let d_up = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!sc.pinned_to_bottom);
-        assert!(d_up.show_jump_to_bottom);
-
-        // Maximizing & un-maximizing Board on the SAME Chat (lane-a, 1) preserves scroll state.
-        sc.sync_inactive_target(Some(("lane-a", 1)));
-        let d_same = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!sc.pinned_to_bottom);
-        assert!(!d_same.scroll_to_bottom);
-        assert!(d_same.show_jump_to_bottom);
-
-        // Switching to a TUI lane/session or no-active-lane clears target so returning re-pins.
-        sc.sync_inactive_target(None);
-        let d_return_tui = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
         assert!(sc.pinned_to_bottom);
-        assert!(d_return_tui.scroll_to_bottom);
-        assert!(!d_return_tui.show_jump_to_bottom);
 
-        // Scroll up again, maximize Board, switch to (lane-b, 1) and back to (lane-a, 1) while
-        // maximized, then un-maximize -> must re-pin and scroll to bottom!
+        // 離席中は handle の値が更新されないので、復帰フレームの値だけでは伸びたと分からない。
+        sc.mark_inactive();
+        let back = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        assert!(back.scroll_to_bottom);
+        assert!(!back.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+
+        // 復帰の印は 1 度だけ効く。
+        let next = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        assert!(!next.scroll_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_return_while_reading_history_keeps_the_position() {
+        let mut sc = ChatAutoScrollState::default();
+        let _ = sc.sync_frame("lane-a", 1, make_fp(50, 50, false), 1, -2400.0, 2400.0);
+        let _ = sc.sync_frame("lane-a", 1, make_fp(50, 50, false), 1, -900.0, 2400.0);
+        assert!(!sc.pinned_to_bottom);
+
+        // 離席中に新着と履歴の再読込が来ても、読んでいた位置のまま「最新へ」を出す。
+        sc.mark_inactive();
+        sc.mark_inactive();
+        let fp = make_fp(60, 60, false);
+        let back = sc.sync_frame("lane-a", 1, fp, 2, -900.0, 2400.0);
+        assert!(!back.scroll_to_bottom);
+        assert!(back.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // 次のフレームで実寸（伸びた後の max）に変わっても引き戻さない。
+        let settled = sc.sync_frame("lane-a", 1, fp, 2, -900.0, 3600.0);
+        assert!(!settled.scroll_to_bottom);
+        assert!(settled.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // 自分で最下部まで戻れば追従を再開する。
+        let _ = sc.sync_frame("lane-a", 1, fp, 2, -3600.0, 3600.0);
+        assert!(sc.pinned_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_return_reanchors_so_remount_metrics_are_not_read_as_user_scroll() {
+        // 復帰フレームの値が離席前と違っても、下スクロール（48px 帯での再 pin）と読まない。
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(50, 50, false);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -900.0, 1000.0);
+        assert!(!sc.pinned_to_bottom);
+        sc.mark_inactive();
+        let back = sc.sync_frame("lane-a", 1, fp, 1, -970.0, 1000.0);
+        assert!(!back.scroll_to_bottom);
+        assert!(
+            back.show_jump_to_bottom,
+            "離席中に伸びていても古い寸法では最下部付近に見えるので、復帰フレームでは必ず出す"
+        );
+        assert!(!sc.pinned_to_bottom);
+        let next = sc.sync_frame("lane-a", 1, fp, 1, -970.0, 1000.0);
+        assert!(!next.scroll_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // max が一時的に 0 でも「スクロール不要」と読んで追従へ戻さない。
+        sc.mark_inactive();
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 0.0);
+        assert!(!sc.pinned_to_bottom);
+    }
+
+    /// タブを戻すと daemon が履歴を 1 件ずつ送り直す。途中のフレームが描かれても読んでいた位置へ戻る。
+    #[test]
+    fn autoscroll_replay_drawn_midway_restores_the_reading_position() {
+        // 途中のフレーム: 空のまま / 数件で収まる / 数件で少しはみ出す（offset は GPUI が切り詰める）
+        for midway in [
+            vec![(0, -900.0, 2400.0), (0, 0.0, 0.0)],
+            vec![(5, -900.0, 2400.0), (5, 0.0, 0.0), (9, -120.0, 120.0)],
+        ] {
+            let mut sc = ChatAutoScrollState::default();
+            let fp = make_fp(50, 50, false);
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -900.0, 2400.0);
+            sc.mark_inactive();
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -900.0, 2400.0);
+
+            sc.set_replaying(true);
+            let mut last = (0.0, 0.0);
+            for &(items, offset, max) in &midway {
+                let d = sc.sync_frame("lane-a", 1, make_fp(items, 1, false), 1, offset, max);
+                assert!(!d.scroll_to_bottom && d.restore_offset_y.is_none());
+                assert!(d.show_jump_to_bottom, "再送中も最下部へ戻る操作を残す");
+                last = (offset, max);
+            }
+            sc.set_replaying(false);
+            let end = sc.sync_frame("lane-a", 1, fp, 2, last.0, last.1);
+            assert_eq!(end.restore_offset_y, Some(-900.0));
+            assert!(!end.scroll_to_bottom && end.show_jump_to_bottom);
+
+            let settled = sc.sync_frame("lane-a", 1, fp, 2, -900.0, 2400.0);
+            assert!(!settled.scroll_to_bottom && settled.show_jump_to_bottom);
+            assert_eq!(settled.restore_offset_y, None, "戻すのは 1 度だけ");
+            assert!(!sc.pinned_to_bottom);
+        }
+    }
+
+    #[test]
+    fn autoscroll_replay_while_pinned_or_with_a_jump_request_ends_at_bottom() {
+        let fp = make_fp(50, 50, false);
+        for reading in [false, true] {
+            let mut sc = ChatAutoScrollState::default();
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+            let offset = if reading { -900.0 } else { -2400.0 };
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, offset, 2400.0);
+            sc.set_replaying(true);
+            let _ = sc.sync_frame("lane-a", 1, make_fp(0, 0, false), 1, offset, 2400.0);
+            if reading {
+                sc.request_scroll_to_bottom();
+            }
+            let _ = sc.sync_frame("lane-a", 1, make_fp(3, 3, false), 1, 0.0, 0.0);
+            sc.set_replaying(false);
+            let end = sc.sync_frame("lane-a", 1, fp, 2, 0.0, 0.0);
+            assert!(end.scroll_to_bottom && end.restore_offset_y.is_none());
+            assert!(sc.pinned_to_bottom);
+        }
+    }
+
+    #[test]
+    fn autoscroll_request_while_hidden_wins_over_the_kept_position() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(50, 50, false);
         let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
         let _ = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!sc.pinned_to_bottom);
-        sc.sync_inactive_target(Some(("lane-b", 1)));
-        sc.sync_inactive_target(Some(("lane-a", 1)));
-        let d_return_board = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        sc.mark_inactive();
+        sc.request_scroll_to_bottom();
+        let back = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(back.scroll_to_bottom);
         assert!(sc.pinned_to_bottom);
-        assert!(d_return_board.scroll_to_bottom);
-        assert!(!d_return_board.show_jump_to_bottom);
     }
 
     #[test]
@@ -7114,11 +7540,18 @@ mod tests {
         assert!(d2.show_jump_to_bottom);
         assert!(!sc.pinned_to_bottom);
 
-        // A subsequent replay_end / codex_history reload re-pins and scrolls to bottom.
+        // A replay_end / codex_history reload must not yank a user who is reading history.
         let fp510 = make_fp(510, 510, false);
         let d3 = sc.sync_frame("lane-a", 1, fp510, 1, -1000.0, 5000.0);
-        assert!(d3.scroll_to_bottom);
-        assert!(!d3.show_jump_to_bottom);
+        assert!(!d3.scroll_to_bottom);
+        assert!(d3.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // The same reload while pinned scrolls to bottom.
+        let _ = sc.sync_frame("lane-a", 1, fp510, 1, -5000.0, 5000.0);
+        assert!(sc.pinned_to_bottom);
+        let d4 = sc.sync_frame("lane-a", 1, fp510, 2, -5000.0, 5000.0);
+        assert!(d4.scroll_to_bottom);
         assert!(sc.pinned_to_bottom);
     }
 
@@ -7477,12 +7910,12 @@ mod tests {
     #[test]
     fn slash_popup_opens_only_on_leading_slash_with_hits() {
         let chat = chat_with_commands(&["compact", "clear"]);
-        let popup = compute_slash_popup("/co", Some(&chat), None, None).expect("open");
+        let popup = compute_slash_popup("/co", &[], Some(&chat), None, None).expect("open");
         assert_eq!(popup.hits[0].name, "compact");
         assert_eq!(popup.selected, 0);
-        assert!(compute_slash_popup("co", Some(&chat), None, None).is_none());
-        assert!(compute_slash_popup("/zzz", Some(&chat), None, None).is_none());
-        assert!(compute_slash_popup("/co", None, None, None).is_none());
+        assert!(compute_slash_popup("co", &[], Some(&chat), None, None).is_none());
+        assert!(compute_slash_popup("/zzz", &[], Some(&chat), None, None).is_none());
+        assert!(compute_slash_popup("/co", &[], None, None, None).is_none());
     }
 
     #[test]
@@ -7492,8 +7925,8 @@ mod tests {
             selected: 0,
             dismissed_query: Some("co".to_string()),
         };
-        assert!(compute_slash_popup("/co", Some(&chat), Some(&st), None).is_none());
-        assert!(compute_slash_popup("/com", Some(&chat), Some(&st), None).is_some());
+        assert!(compute_slash_popup("/co", &[], Some(&chat), Some(&st), None).is_none());
+        assert!(compute_slash_popup("/com", &[], Some(&chat), Some(&st), None).is_some());
     }
 
     #[test]
@@ -7505,7 +7938,7 @@ mod tests {
             selected: 15,
             dismissed_query: None,
         };
-        let popup = compute_slash_popup("/", Some(&chat), Some(&st), None).expect("open");
+        let popup = compute_slash_popup("/", &[], Some(&chat), Some(&st), None).expect("open");
         // engine の 20 件 + VP 組み込みの `/rename`
         assert_eq!(popup.hits.len(), 21);
         assert_eq!(popup.hits[0].name, "rename");
@@ -7576,27 +8009,31 @@ mod tests {
     }
 
     #[test]
-    fn chat_pane_scrolls_sync_inactive_preserves_kept_panes_and_resets_hidden_ones() {
+    fn chat_pane_scrolls_sync_inactive_keeps_each_hidden_pane_as_it_was_left() {
         let fp = ChatTimelineFingerprint {
             item_count: 10,
             ..ChatTimelineFingerprint::default()
         };
         let mut scrolls = ChatPaneScrolls::default();
-        for key in [1, 2] {
+        for key in [1, 2, 3] {
             let st = scrolls.state_mut("lane-a", key);
             let _ = st.sync_frame("lane-a", key, fp, 1, -2400.0, 2400.0);
-            let _ = st.sync_frame("lane-a", key, fp, 1, -200.0, 2400.0);
+            // pane 3 だけ最下部に留まる
+            let offset = if key == 3 { -2400.0 } else { -200.0 };
+            let _ = st.sync_frame("lane-a", key, fp, 1, offset, 2400.0);
         }
-        // pane 1 は表示中（Board 最大化で一時的に隠れているだけ）、pane 2 は隠した
         scrolls.sync_inactive(&[("lane-a".to_string(), 1)]);
-        let kept = scrolls
-            .state_mut("lane-a", 1)
-            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!kept.scroll_to_bottom);
-        let returned = scrolls
-            .state_mut("lane-a", 2)
-            .sync_frame("lane-a", 2, fp, 1, -200.0, 2400.0);
-        assert!(returned.scroll_to_bottom);
+        let mut frame = |key: u32, offset: f32| {
+            scrolls
+                .state_mut("lane-a", key)
+                .sync_frame("lane-a", key, fp, 1, offset, 2400.0)
+        };
+        let visible = frame(1, -200.0);
+        assert!(!visible.scroll_to_bottom && visible.show_jump_to_bottom);
+        let reading = frame(2, -200.0);
+        assert!(!reading.scroll_to_bottom && reading.show_jump_to_bottom);
+        let following = frame(3, -2400.0);
+        assert!(following.scroll_to_bottom && !following.show_jump_to_bottom);
     }
 
     #[test]
@@ -7609,6 +8046,29 @@ mod tests {
         assert!(scrolls.get("lane-a", 1).is_some());
         assert!(scrolls.get("lane-a", 2).is_none());
         assert!(scrolls.get("lane-b", 2).is_some());
+    }
+
+    #[test]
+    fn chat_pane_scrolls_a_lane_recreated_under_the_same_name_opens_at_the_bottom() {
+        let fp = ChatTimelineFingerprint {
+            item_count: 10,
+            ..ChatTimelineFingerprint::default()
+        };
+        let mut scrolls = ChatPaneScrolls::default();
+        for lane in ["lane-a", "lane-b"] {
+            let st = scrolls.state_mut(lane, 1);
+            let _ = st.sync_frame(lane, 1, fp, 1, -2400.0, 2400.0);
+            let _ = st.sync_frame(lane, 1, fp, 1, -900.0, 2400.0);
+        }
+        scrolls.sync_inactive(&[]);
+        scrolls.retain_sessions("lane-a", &[]);
+        let mut open = |lane: &str| {
+            scrolls
+                .state_mut(lane, 1)
+                .sync_frame(lane, 1, fp, 1, -900.0, 2400.0)
+        };
+        assert!(open("lane-a").scroll_to_bottom);
+        assert!(!open("lane-b").scroll_to_bottom, "他の lane の位置は保つ");
     }
 
     #[test]
@@ -7700,7 +8160,7 @@ mod tests {
                 bytes: vec![1, 2, 3, 4],
                 id: 100,
             });
-            let out = extract_clipboard_paste(&item, 1, 0, true);
+            let out = extract_clipboard_paste(&item, 1, 0, &AttachCaps::images_only());
             assert!(out.has_image_content);
             assert!(out.should_stop_propagation);
             assert!(out.error.is_none());
@@ -7720,7 +8180,7 @@ mod tests {
             bytes: vec![1, 2, 3],
             id: 200,
         });
-        let tiff_out = extract_clipboard_paste(&tiff_item, 1, 0, true);
+        let tiff_out = extract_clipboard_paste(&tiff_item, 1, 0, &AttachCaps::images_only());
         assert!(tiff_out.has_image_content);
         assert!(tiff_out.should_stop_propagation);
         assert!(tiff_out.images.is_empty());
@@ -7737,7 +8197,7 @@ mod tests {
             bytes: vec![0u8; super::super::model::MAX_IMAGE_BYTES + 1],
             id: 300,
         });
-        let big_out = extract_clipboard_paste(&big_item, 1, 0, true);
+        let big_out = extract_clipboard_paste(&big_item, 1, 0, &AttachCaps::images_only());
         assert!(big_out.should_stop_propagation);
         assert!(big_out.images.is_empty());
         assert!(big_out.error.as_deref().is_some_and(|e| e.contains("5 MB")));
@@ -7748,7 +8208,7 @@ mod tests {
             bytes: vec![0x89, b'P', b'N', b'G'],
             id: 400,
         });
-        let no_cap = extract_clipboard_paste(&png_item, 1, 0, false);
+        let no_cap = extract_clipboard_paste(&png_item, 1, 0, &AttachCaps::default());
         assert!(no_cap.has_image_content);
         assert!(no_cap.should_stop_propagation);
         assert!(no_cap.images.is_empty());
@@ -7758,7 +8218,12 @@ mod tests {
         );
 
         // Exceeding MAX_ATTACHED_IMAGES rejects cleanly.
-        let full_out = extract_clipboard_paste(&png_item, 1, MAX_ATTACHED_IMAGES, true);
+        let full_out = extract_clipboard_paste(
+            &png_item,
+            1,
+            MAX_ATTACHED_IMAGES,
+            &AttachCaps::images_only(),
+        );
         assert!(full_out.should_stop_propagation);
         assert!(full_out.images.is_empty());
         assert!(
@@ -7784,7 +8249,7 @@ mod tests {
                 ClipboardEntry::String(gpui::ClipboardString::new("screenshot.png".to_string())),
             ],
         };
-        let out = extract_clipboard_paste(&finder_item, 10, 0, true);
+        let out = extract_clipboard_paste(&finder_item, 10, 0, &AttachCaps::images_only());
         assert!(out.has_image_content);
         assert!(out.should_stop_propagation);
         assert!(out.error.is_none());
@@ -7805,7 +8270,8 @@ mod tests {
                 ClipboardEntry::String(gpui::ClipboardString::new(png_path.display().to_string())),
             ],
         };
-        let out_full = extract_clipboard_paste(&full_path_mirror, 10, 0, true);
+        let out_full =
+            extract_clipboard_paste(&full_path_mirror, 10, 0, &AttachCaps::images_only());
         assert!(out_full.should_stop_propagation);
         assert!(out_full.text_to_insert.is_none());
 
@@ -7822,18 +8288,37 @@ mod tests {
                 )),
             ],
         };
-        let mixed = extract_clipboard_paste(&mixed_item, 20, 0, true);
+        let mixed = extract_clipboard_paste(&mixed_item, 20, 0, &AttachCaps::images_only());
         assert!(mixed.should_stop_propagation);
         assert_eq!(mixed.images.len(), 1);
         assert_eq!(mixed.text_to_insert.as_deref(), Some("この画面を確認して"));
 
         // Plain text clipboard passes straight through untouched.
         let plain = ClipboardItem::new_string("hello world".to_string());
-        let plain_out = extract_clipboard_paste(&plain, 1, 0, true);
+        let plain_out = extract_clipboard_paste(&plain, 1, 0, &AttachCaps::images_only());
         assert!(!plain_out.has_image_content);
         assert!(!plain_out.should_stop_propagation);
         assert!(plain_out.images.is_empty());
         assert!(plain_out.text_to_insert.is_none());
+
+        // 添付できるものと一緒に貼った、受け付けないファイルは、黙って落とさずに知らせる。
+        let zip_path = dir.path().join("b.zip");
+        std::fs::write(&zip_path, b"PK").unwrap();
+        let partly = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [zip_path, png_path.clone()].into_iter().collect(),
+            ))],
+        };
+        let partly_out = extract_clipboard_paste(&partly, 1, 0, &AttachCaps::images_only());
+        assert_eq!(partly_out.images.len(), 1);
+        assert!(
+            partly_out
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("b.zip")),
+            "{:?}",
+            partly_out.error
+        );
 
         // Non-image ExternalPaths also passes through untouched.
         let txt_path = dir.path().join("readme.txt");
@@ -7843,7 +8328,7 @@ mod tests {
                 [txt_path].into_iter().collect(),
             ))],
         };
-        let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, true);
+        let non_img_out = extract_clipboard_paste(&non_img_paths, 1, 0, &AttachCaps::images_only());
         assert!(!non_img_out.has_image_content);
         assert!(!non_img_out.should_stop_propagation);
     }
@@ -8015,7 +8500,7 @@ mod tests {
             bytes: png_bytes,
             id: 901,
         });
-        let extracted = extract_clipboard_paste(&item, 1, 0, true);
+        let extracted = extract_clipboard_paste(&item, 1, 0, &AttachCaps::images_only());
         assert_eq!(extracted.images.len(), 1);
         let thumb = extracted.images[0]
             .thumbnail()

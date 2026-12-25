@@ -591,6 +591,13 @@ impl LanePool {
         }
     }
 
+    /// registry の session 名を稼働中の Claude へ渡す。居なければ何もしない（次の起動時に host が渡す）。
+    pub(crate) fn sync_claude_title(&self, addr: &LaneAddress, session: SessionKey) {
+        if let Some(handle) = self.claude_live_config_handle(addr, session) {
+            handle.spawn_title_sync();
+        }
+    }
+
     pub fn intent_config_handle(
         &self,
         kind: EngineKind,
@@ -887,6 +894,36 @@ impl LanePool {
         Ok(key)
     }
 
+    /// 分岐した会話を開く chat session を作り、注視を移す。設定は分岐元から引き継ぐ。
+    pub(crate) fn create_forked_session(
+        &self,
+        addr: &LaneAddress,
+        source: &ResolvedSession,
+        conversation: &str,
+    ) -> anyhow::Result<SessionKey> {
+        let info = self
+            .lanes
+            .get(addr)
+            .ok_or_else(|| anyhow::anyhow!("Lane not found: {}", addr))?;
+        let key = session_registry::create_with_conversation_in(
+            &crate::config::vp_state_dir(),
+            &addr.repo,
+            crate::repo::agent_spawner::lane_label(addr),
+            &info.agent,
+            &source.agent,
+            SessionMode::Gui,
+            true,
+            Some(conversation),
+            source.settings.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("分岐した session の作成に失敗（addr={addr}）: {e}"))?;
+        tracing::info!(
+            "chat session fork: addr={addr} source={} session={key}",
+            source.key
+        );
+        Ok(key)
+    }
+
     pub fn create_root_session(
         &self,
         addr: &LaneAddress,
@@ -950,7 +987,7 @@ impl LanePool {
         Ok(())
     }
 
-    /// session 名を registry に書く。`key` 省略時は focused。engine には触らない（表示名だけ）。
+    /// session 名を registry に書く。`key` 省略時は focused。engine へは呼び手が [`Self::sync_claude_title`] で渡す。
     pub fn set_session_title(
         &self,
         addr: &LaneAddress,
@@ -1086,6 +1123,57 @@ impl LanePool {
             .session_init()
     }
 
+    /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。engine が居なければ空。
+    pub(crate) fn chat_pending_interactions(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+    ) -> Vec<crate::conversation::ConversationEvent> {
+        self.chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .map(|slot| slot.host.pending_interaction_events())
+            .unwrap_or_default()
+    }
+
+    /// 走っている shell（始まった順）。engine が居なければ空。
+    pub(crate) fn chat_running_shells(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+    ) -> Vec<crate::conversation::ConversationEvent> {
+        self.chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .map(|slot| slot.host.running_shell_events())
+            .unwrap_or_default()
+    }
+
+    /// engine のある session ごとの、走っている shell。
+    pub(crate) fn lane_running_shells(
+        &self,
+        addr: &LaneAddress,
+    ) -> Vec<(SessionKey, Vec<crate::conversation::ConversationEvent>)> {
+        self.chat_engines
+            .get(addr)
+            .into_iter()
+            .flatten()
+            .map(|(key, slot)| (*key, slot.host.running_shell_events()))
+            .collect()
+    }
+
+    /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
+    pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
+        if let Some(link) = self
+            .chat_engines
+            .get(addr)
+            .and_then(|slots| slots.get(&session))
+            .and_then(|slot| slot.host.context_link())
+        {
+            link.request_refresh();
+        }
+    }
+
     pub fn chat_commit_seq(&self, addr: &LaneAddress, session: Option<SessionKey>) -> Option<u64> {
         let resolved = self.resolve_chat_session(addr, session).ok()?;
         self.chat_engines
@@ -1177,6 +1265,7 @@ impl LanePool {
                     event: crate::conversation::ConversationEvent::Error {
                         message: error.to_string(),
                     },
+                    context_breakdown: Vec::new(),
                 })
                 .await;
         }
@@ -1234,6 +1323,18 @@ impl LanePool {
             None => {}
         }
 
+        // `.vp.kdl` は本体の checkout のものを読む（worktree からの相対 path にしない）。
+        let additional_directories = if resolved.agent == EngineKind::Agy.agent_name() {
+            self.lanes
+                .iter()
+                .find(|(a, _)| a.is_root() && a.repo == addr.repo)
+                .map(|(_, root)| {
+                    crate::lane::config::additional_directories(std::path::Path::new(&root.cwd))
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let lane_label = crate::repo::agent_spawner::lane_label(addr).to_string();
         let label = session_registry::session_label(&lane_label, resolved.key);
         let spawn_error = |error| ChatEngineSpawnError {
@@ -1265,6 +1366,7 @@ impl LanePool {
                     session_key: resolved.key,
                     session_id: resolved.conversation.clone(),
                     config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1278,25 +1380,30 @@ impl LanePool {
                     session_key: resolved.key,
                     session_id: resolved.conversation.clone(),
                     config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
             Some(EngineKind::Agy) => ChatHost::Agy(
-                crate::conversation::AcpAgentHost::spawn(crate::conversation::AcpHostConfig {
-                    engine: crate::conversation::AcpEngine::Agy,
-                    cwd: cwd.clone(),
-                    repo: addr.repo.clone(),
-                    lane: label.clone(),
-                    lane_label: lane_label.clone(),
-                    session_key: resolved.key,
-                    session_id: resolved.conversation.clone(),
-                    config_intent: resolved
-                        .settings
-                        .as_ref()
-                        .and_then(crate::conversation::EngineSettings::agy)
-                        .map(crate::conversation::agy_settings::AgySettings::config_pairs)
-                        .unwrap_or_default(),
-                })
+                crate::conversation::AcpAgentHost::spawn_with_title_notifier(
+                    crate::conversation::AcpHostConfig {
+                        engine: crate::conversation::AcpEngine::Agy,
+                        cwd: cwd.clone(),
+                        repo: addr.repo.clone(),
+                        lane: label.clone(),
+                        lane_label: lane_label.clone(),
+                        session_key: resolved.key,
+                        session_id: resolved.conversation.clone(),
+                        config_intent: resolved
+                            .settings
+                            .as_ref()
+                            .and_then(crate::conversation::EngineSettings::agy)
+                            .map(crate::conversation::agy_settings::AgySettings::config_pairs)
+                            .unwrap_or_default(),
+                        additional_directories,
+                    },
+                    self.projection_notify.clone(),
+                )
                 .map_err(spawn_error)?,
             ),
             Some(EngineKind::Muse) => ChatHost::Muse(
@@ -1314,6 +1421,7 @@ impl LanePool {
                         .and_then(crate::conversation::EngineSettings::muse)
                         .map(crate::conversation::muse_settings::MuseSettings::config_pairs)
                         .unwrap_or_default(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1332,6 +1440,7 @@ impl LanePool {
                         .and_then(crate::conversation::EngineSettings::bokka)
                         .map(crate::conversation::bokka_settings::BokkaSettings::config_pairs)
                         .unwrap_or_default(),
+                    additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1364,7 +1473,7 @@ impl LanePool {
                     .cloned()
                     .unwrap_or_default();
                 ChatHost::Claude(
-                    crate::conversation::ClaudeHost::spawn_with_catalog_observer(
+                    crate::conversation::ClaudeHost::spawn_with_projection_observer(
                         crate::conversation::ClaudeHostConfig {
                             cwd: cwd.clone(),
                             repo: addr.repo.clone(),
@@ -1428,6 +1537,9 @@ impl LanePool {
                     ),
                 )
             });
+        if let ChatHost::Claude(host) = &host {
+            title_watcher.bind_engine(host.config_handle());
+        }
         let pump =
             crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
                 addr.to_string(),
@@ -1440,6 +1552,7 @@ impl LanePool {
                 history_recovery,
                 host.take_replay_port(),
                 Some(std::sync::Arc::clone(&title_watcher)),
+                host.context_link(),
             );
         // lane の代表 pid は focused session に紐づける（非 focused の spawn は sidebar を動かさない）。
         let pid = host.pid();
@@ -1573,8 +1686,14 @@ impl LanePool {
         prompt: &str,
         images: &[crate::conversation::ImageInput],
     ) -> anyhow::Result<()> {
-        self.submit_identified_chat(addr, session, prompt, images, None)
-            .await
+        self.submit_identified_chat(
+            addr,
+            session,
+            prompt,
+            crate::conversation::SubmitMedia::images(images),
+            crate::conversation::SubmitOrigin::HUMAN,
+        )
+        .await
     }
 
     pub async fn submit_identified_chat(
@@ -1582,8 +1701,8 @@ impl LanePool {
         addr: &LaneAddress,
         session: Option<SessionKey>,
         prompt: &str,
-        images: &[crate::conversation::ImageInput],
-        client_id: Option<&str>,
+        media: crate::conversation::SubmitMedia<'_>,
+        origin: crate::conversation::SubmitOrigin<'_>,
     ) -> anyhow::Result<()> {
         let resolved = self.resolve_chat_session(addr, session)?;
         let slot = self
@@ -1604,13 +1723,22 @@ impl LanePool {
         }
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
-                host.submit_images_with_activity(prompt, images, client_id, Some(&slot.turn_active))
-                    .await
+                anyhow::ensure!(
+                    media.files.is_empty(),
+                    "このエンジンはファイルの添付に対応していません"
+                );
+                host.submit_images_with_activity(
+                    prompt,
+                    media.images,
+                    origin.client_id(),
+                    Some(&slot.turn_active),
+                )
+                .await
             }
             _ => {
                 slot.turn_active
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                slot.host.submit_with_images(prompt, images).await
+                slot.host.submit_from(origin, prompt, media).await
             }
         }
     }
@@ -1702,6 +1830,10 @@ impl LanePool {
             .filter(|(_, slot)| {
                 // 活動時刻だけで判定すると無音の長い tool 実行中の engine を殺すので turn を先に見る。
                 if slot.turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                // 背景の shell は turn の外で無音のまま走る。engine を落とすと結果を受け取る相手が居なくなる。
+                if slot.host.has_background_shell() {
                     return false;
                 }
                 // 活動未観測（0）はまだ暇と決めない（u64 の 0 を「大昔」に化けさせない）。
@@ -1864,6 +1996,7 @@ mod tests {
                 session_key: session,
                 session_id: None,
                 config_intent: vec![],
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -3330,6 +3463,7 @@ mod tests {
                 session_key: 1,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )

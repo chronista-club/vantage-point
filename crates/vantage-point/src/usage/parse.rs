@@ -114,16 +114,32 @@ fn claude_windows(util: &Value) -> Vec<UsageWindow> {
     windows
 }
 
-// rate_limit_event の utilization は 0–1 の割合であり、usage cache の 0–100 と単位が異なる。
-pub fn claude_rate_limit_window(event: &Value) -> Option<UsageWindow> {
+/// `rate_limit_event` の窓。2.1.355 は `unifiedWindows` に全体枠をまとめて載せ、トップレベルの
+/// `utilization` は付かないことがある。旧版はトップレベルに 1 窓だけ載せる。
+pub fn claude_rate_limit_windows(event: &Value) -> Vec<UsageWindow> {
     if event["type"] != "rate_limit_event" {
-        return None;
+        return Vec::new();
     }
     let info = &event["rate_limit_info"];
+    // 知らない窓は意味が分からないので出さない。
+    let mut windows: Vec<UsageWindow> = CLAUDE_NAMED_WINDOWS
+        .iter()
+        .filter_map(|(key, ..)| claude_event_window(key, &info["unifiedWindows"][*key]))
+        .collect();
+    let kind = info["rateLimitType"].as_str().unwrap_or("unknown");
+    if let Some(window) = claude_event_window(kind, info)
+        && !windows.iter().any(|w| w.id == window.id)
+    {
+        windows.push(window);
+    }
+    windows
+}
+
+// rate_limit_event の utilization は 0–1 の割合であり、usage cache の 0–100 と単位が異なる。
+fn claude_event_window(kind: &str, info: &Value) -> Option<UsageWindow> {
     let raw = info["utilization"].as_f64()?;
     // 実測は 0–1。将来 0–100 に揃えられた時に 1% 未満へ潰さないための保険（1 を超えたら % とみなす）。
     let pct = if raw <= 1.0 { raw * 100.0 } else { raw };
-    let kind = info["rateLimitType"].as_str().unwrap_or("unknown");
     let resets = epoch_secs_to_ms(&info["resetsAt"]);
     let window = match CLAUDE_NAMED_WINDOWS.iter().find(|(key, ..)| *key == kind) {
         Some((_, id, label, scope)) => {
@@ -235,7 +251,7 @@ pub fn agy_from_usage(output: &Value) -> EngineUsage {
     let Some(groups) = output["command"]["data"]["groups"].as_array() else {
         let status = output["status"].as_str().unwrap_or("不明");
         usage.error = Some(format!(
-            "agy /usage の応答に usage がありません（status: {status}）"
+            "agy usage の応答に usage がありません（status: {status}）"
         ));
         return usage;
     };
@@ -272,6 +288,14 @@ pub fn agy_from_usage(output: &Value) -> EngineUsage {
     usage
 }
 
+/// ACP の `session/new` / `session/load` 応答の `_meta` から `(プラン名, tier id)` を読む。
+/// `agy usage --json` には契約の情報が無い（agy 1.6.4 の実測）。どちらも無ければ None。
+pub fn agy_tier_from_session_meta(meta: &Value) -> Option<(Option<String>, Option<String>)> {
+    let tier = meta.pointer("/antigravity/tier")?;
+    let (name, id) = (str_field(tier, "name"), str_field(tier, "id"));
+    (name.is_some() || id.is_some()).then_some((name, id))
+}
+
 fn grok_period_name(period_type: Option<&str>) -> String {
     match period_type {
         Some(t) => t
@@ -300,20 +324,14 @@ pub fn grok_from_billing(result: &Value) -> EngineUsage {
     usage
 }
 
-pub fn claude_from_get_usage(response: &Value, config: Option<&Value>) -> EngineUsage {
+/// `body` は `get_usage` の成功応答の中身（`control_response` の `response.response`）。
+pub fn claude_from_get_usage(body: &Value, config: Option<&Value>) -> EngineUsage {
     let mut usage = EngineUsage::empty(UsageEngine::Claude);
-    let envelope = &response["response"];
-    let body = &envelope["response"];
     let account = config.map(|c| &c["oauthAccount"]).unwrap_or(&Value::Null);
     usage.plan =
         str_field(account, "planDisplayName").or_else(|| str_field(body, "subscription_type"));
     usage.tier = str_field(account, "organizationRateLimitTier");
-    if envelope["subtype"] == "error" {
-        usage.error =
-            Some(str_field(envelope, "error").unwrap_or_else(|| "get_usage に失敗しました".into()));
-        return usage;
-    }
-    if envelope["subtype"] != "success" || !body["rate_limits"].is_object() {
+    if !body["rate_limits"].is_object() {
         usage.error = Some("get_usage の応答に rate_limits がありません".into());
         return usage;
     }
@@ -381,12 +399,10 @@ mod tests {
     #[test]
     fn claude_get_usage_reads_limits_and_supplements_account_metadata() {
         let config = fixture("claude_config.json");
-        let response = serde_json::json!({"type":"control_response","response":{
-            "subtype":"success","request_id":"usage-1","response":{
-                "subscription_type":"max", "rate_limits_available":true,
-                "rate_limits": config["cachedUsageUtilization"]["utilization"].clone()
-            }
-        }});
+        let response = serde_json::json!({
+            "subscription_type":"max", "rate_limits_available":true,
+            "rate_limits": config["cachedUsageUtilization"]["utilization"].clone()
+        });
         let usage = claude_from_get_usage(&response, Some(&config));
         assert_eq!(usage.source, UsageSource::Poll);
         assert_eq!(usage.plan.as_deref(), Some("Ultra"));
@@ -401,17 +417,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_get_usage_reports_protocol_errors_and_unavailable_limits() {
-        let response = serde_json::json!({"type":"control_response","response":{
-            "subtype":"error","error":"not logged in"
-        }});
-        assert_eq!(
-            claude_from_get_usage(&response, None).error.as_deref(),
-            Some("not logged in")
-        );
-        let unavailable = serde_json::json!({"response":{"subtype":"success","response":{
+    fn claude_get_usage_reports_unavailable_limits() {
+        let unavailable = serde_json::json!({
             "subscription_type":"pro", "rate_limits_available":false
-        }}});
+        });
         assert!(claude_from_get_usage(&unavailable, None).error.is_some());
         assert!(claude_from_get_usage(&Value::Null, None).error.is_some());
     }
@@ -573,7 +582,10 @@ mod tests {
             "uuid": "u-1",
             "session_id": "s-1"
         });
-        let w = claude_rate_limit_window(&event).expect("window");
+        let windows = claude_rate_limit_windows(&event);
+        let [w] = windows.as_slice() else {
+            panic!("1 窓のはず: {windows:?}");
+        };
         assert_eq!(w.id, "weekly");
         assert_eq!(w.used_pct, 90.0, "0–1 の割合を % に直す");
         assert_eq!(
@@ -587,7 +599,7 @@ mod tests {
             "type": "rate_limit_event",
             "rate_limit_info": { "rateLimitType": "five_hour", "utilization": 0.12, "resetsAt": 1 }
         });
-        assert_eq!(claude_rate_limit_window(&five).unwrap().id, "5h");
+        assert_eq!(claude_rate_limit_windows(&five)[0].id, "5h");
     }
 
     #[test]
@@ -596,11 +608,37 @@ mod tests {
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1783546200,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false},"uuid":"ad6d04cc","session_id":"2f2020bf"}"#,
         )
         .unwrap();
-        assert_eq!(claude_rate_limit_window(&event), None);
+        assert_eq!(claude_rate_limit_windows(&event), []);
         assert_eq!(
-            claude_rate_limit_window(&serde_json::json!({"type":"assistant"})),
-            None
+            claude_rate_limit_windows(&serde_json::json!({"type":"assistant"})),
+            []
         );
+    }
+
+    /// claude 2.1.355 の実出力（uuid / session_id は伏せた）。トップレベルに `utilization` が無い。
+    #[test]
+    fn claude_rate_limit_event_reads_unified_windows() {
+        let mut event: Value = serde_json::from_str(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798109400,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.29,"resetsAt":1798109400,"status":"allowed"},"seven_day":{"utilization":0.02,"resetsAt":1798678800,"status":"allowed"}},"usageScopes":{"others":{"000000000000":{"utilization":0,"resets_at":1798678800,"at_limit":false}}}},"uuid":"u","session_id":"s"}"#,
+        )
+        .unwrap();
+        let read = |event: &Value| {
+            claude_rate_limit_windows(event)
+                .into_iter()
+                .map(|w| (w.id, w.used_pct, w.resets_at_ms))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("5h".to_string(), 29.0, Some(1_798_109_400_000)),
+            ("weekly".to_string(), 2.0, Some(1_798_678_800_000)),
+        ];
+        assert_eq!(read(&event), expected);
+
+        // 警告時に付くトップレベルの値は同じ窓なので重ねない。知らない窓は出さない。
+        event["rate_limit_info"]["utilization"] = 0.29.into();
+        event["rate_limit_info"]["unifiedWindows"]["mystery"] =
+            serde_json::json!({"utilization": 0.5});
+        assert_eq!(read(&event), expected);
     }
 
     #[test]
@@ -689,7 +727,10 @@ mod tests {
         let usage = agy_from_usage(&fixture("agy_usage.json"));
         assert_eq!(usage.engine, "agy");
         assert_eq!(usage.source, UsageSource::Poll);
-        assert_eq!(usage.plan, None, "agy は tier 名を出さない");
+        assert_eq!(
+            usage.plan, None,
+            "agy usage は tier 名を出さない（ACP の `_meta` から補う）"
+        );
         assert_eq!(usage.windows.len(), 4);
 
         let weekly = window(&usage, "gemini-weekly");
@@ -705,6 +746,22 @@ mod tests {
         assert_eq!(third_party.scope.as_deref(), Some("Claude/GPT"));
         assert_eq!(third_party.label, "Claude/GPT · 5h");
         assert_no_pii(&usage, &["conv-redacted-0000"]);
+    }
+
+    #[test]
+    fn agy_tier_is_read_from_the_session_meta_only_when_present() {
+        let read =
+            |tier| agy_tier_from_session_meta(&serde_json::json!({"antigravity": {"tier": tier}}));
+        assert_eq!(
+            read(
+                serde_json::json!({"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""})
+            ),
+            Some((Some("Google AI Ultra".into()), Some("g1-ultra-tier".into())))
+        );
+        // `initialize` の側は能力の宣言（true）で、名前ではない。
+        assert_eq!(read(serde_json::json!(true)), None);
+        assert_eq!(read(serde_json::json!({"id": "", "name": ""})), None);
+        assert_eq!(agy_tier_from_session_meta(&serde_json::json!({})), None);
     }
 
     #[test]

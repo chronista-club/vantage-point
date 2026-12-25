@@ -6,6 +6,11 @@
 > `agent-chat-acp` の `AcpClientHost`（公式 SDK）に切り替えた（§8）。§1〜§6 の実測は当時の記録として
 > 残す。実装の置き場が変わった所（§0 の翻訳、§6.2 の表の当て直しの行と細部、§6.3）と、履歴の扱いが
 > 変わった所（§1-5、§5 の見出し）には、§8 への案内か今の置き場を書いてある
+> **2026-12-24 更新**: 題の採用・使用量の途中経過・tier を足した（§11、agy 1.6.4 の実測）
+> **2026-12-24 更新**: 会話の分岐・身元の追記・追加の作業 root・会話ごとの MCP を足した（§12、agy 1.6.4 の実測）
+> **2026-12-24 更新**: PDF・音声・動画の添付を足した（§13、agy 1.6.4 の実測）
+> **2026-12-24 更新**: Artifact のカードと Board・常駐ステップの整理・再開する subagent を足した（§14、agy 1.6.4 の実測）
+> **2026-12-25 更新**: 枠切れの時のモデル切り替えと、未ログインの案内を足した（§15）
 > **関連 memory**: `mem_1Ch7Ka5RWFt8kdRtvyqprD`（指示書）/ `mem_1Ch7JP6WKoFk7BprEUzqrM`（事前調査）
 
 ## 0. 一言で
@@ -28,7 +33,7 @@ context usage / edit diff** を `AcpAgentHost`・`AcpTranslator` で接続する
    `agentInfo`: `{"name": "Antigravity ACP Server", "version": "1.5.9"}`。
 2. **capabilities**:
    - `loadSession: true`、`sessionCapabilities: {resume, close, load, list, additionalDirectories}`
-   - `promptCapabilities: {image: true, audio: false, embeddedContext: true}`
+   - `promptCapabilities: {image: true, audio: false, embeddedContext: true}`（1.6.4 では `audio` も true → §13）
 3. **`session/new` / `session/load` 応答**:
    - `sessionId`: UUID v4 形式（例: `"29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"`）
    - `models`: `currentModelId`（例: `"gemini-4-argon-medium"`）+ `availableModels`
@@ -71,7 +76,7 @@ context usage / edit diff** を `AcpAgentHost`・`AcpTranslator` で接続する
    - `session/new`・`session/load` の `result` から `models.currentModelId`（fallback: `configOptions[id=="model"].currentValue`）と `modes.currentModeId` を抽出し、`SessionInit { model, permission_mode, .. }` に載せる。
    - `available_commands_update` 到着時に `slash_commands` と `command_docs` を更新して `SessionInit` を再送し（turn 中は終わりまで保留 — §6.3）、`AcpAgentHost::session_init()` に保持する（GUI 再接続時の `splice_session_init` で `/` 補完と実測 model 表示が復元される）。
 2. **Context ゲージ**:
-   - `usage_update` の `{used, size}` を `AcpState` に記録し、turn 完了時の `TurnCompleted { context_tokens, context_window, .. }` に渡す。
+   - `usage_update` の `{used, size}` を `AcpState` に記録し、turn 完了時の `TurnCompleted { context_tokens, context_window, .. }` に渡す（**2026-12-24 から**は turn の途中と load の直後にも届く → §11）。
    - 実測（Gemini 3.8 Flash、2026-11-17）: その turn の `usage_update`（`used: 9264`）は prompt の応答の
      **前**に届く → `TurnCompleted` にはその turn の値が載る。prompt の応答の result にも
      `usage`（inputTokens / outputTokens / thoughtTokens / totalTokens …）が入るが、VP は使っていない
@@ -549,3 +554,309 @@ VP は `conversation::acp_host::tests::steer_is_enabled_only_for_engines_that_ac
 grok は今伝えた後に停止も押す — 2 本が走っている時に `session/cancel` 1 回で両方が答えるかは未測定で、
 答えなければ 3 秒で engine が止まり「engine が中断に答えないため止めました」が出る。実測した version
 （`agy --version` / `grok --version`）も書き添える（このマシンの agy は 2026-11-28 の 17 時に 1.5.19 へ上がった）。
+
+## 11. Status log — 題・使用量の途中経過・tier（2026-12-24）
+
+Todo `mem_1Ci6437RRDetdHqQYvDsdR`、事前調査 `mem_1Ci63DVthAtf6kdCwBTuFA`。共有 host の設計の正本は
+agent-chat の `docs/design/01-acp-client-host.md`（「使用量の途中経過」「会話の題と tier」）。
+
+### 実測（agy 1.6.4、model は呼ばずに測った）
+
+- `session/load` は、応答の**後**に `available_commands_update` → `usage_update` → `session_info_update` を
+  1 件ずつ流す（3 つの会話で同じ）。`session/new` の後は前の 2 つだけ（`used: 0`）で、題は来ない
+- 契約の tier は `session/new` / `session/load` の**応答**の `_meta.antigravity.tier` にある（どちらも同じ形）:
+  `{"id": "g1-ultra-tier", "name": "Google AI Ultra", "upgradeUri": ""}`。`initialize` の
+  `agentCapabilities._meta.antigravity` は `{"tier": true, "turnUsage": true, …}` で、能力の宣言だけ
+- ACP の `/usage`（model を呼ばない）の `usage_update` に内訳は付かず、応答は `{"stopReason": "end_turn"}` だけ
+- `turnUsage` の形は binary の struct tag から取った: `usage_update` の `_meta.antigravity.turnUsage` に
+  `inputTokens` / `outputTokens` / `thoughtTokens` / `cachedReadTokens`（ほかに total と cachedWrite）。
+  **実際の turn の通知は見ていない**
+
+### VP の接続
+
+| 届くもの | 通り道 | 行き先 |
+|---|---|---|
+| 題 | `HostOptions::on_session_title` → `session_registry::set_engine_title_in` | session の自動タイトル。変わったら `LanesProjectionChanged` で GUI へ |
+| 使用量と内訳 | `ContextUsage` event（`HostOptions::live_usage`、ACP の全 engine で true） | `ChatState` → Context メーター。内訳は hover に、報告された項目だけ |
+| tier | `HostOptions::on_session_meta` → `usage::passive::observe_agy_session_meta` | usage meter の plan / tier（[design 89](89-engine-usage-meter.md)） |
+
+- **題を採用するのは agy だけ**。opencode も `session_info_update` を流すが、題の中身を確かめていない
+- **人が付けた名前（`Manual`）は上書きしない**。自動タイトルの枠は local SLM の命名（話題追従）と共用で、
+  後から来た方が入る。ただし agy は会話を開くたびに同じ題を送り直すので、最後に届いた題を
+  （手動名で採用しなかった分も）`SessionEntry::engine_title` に残し、同じ題では話題追従の名前を巻き戻さない
+  （無題に戻した時は採用する）。この欄の無い更新前からの session は、自動の名前が最初の 1 度だけ agy の題に替わる
+- GUI への知らせは `emit_lane_update` ではなく、話題追従の命名と同じ通知口（`projection_notify`）。どちらも
+  `server.rs` の同じ購読で `publish_lanes`（lane 一覧の再配信）になる。pool が通知口を agy の host に渡す
+  1 行（`repo/lane/pool.rs`）は、実 CLI を起動する経路なのでテストで固定していない。外れた時は 5 秒ごとの
+  再配信まで表示が遅れる
+- **開き直し**: 使用量は履歴の控えに入らないので、`AcpReplaySource::attach` が最新の 1 件を履歴の末尾
+  （`ReplayEnd` の直前）に足す
+- `ContextUsage` は会話の中身ではない。GUI は `content_rev`（自動スクロール）も「応答中」も動かさない
+
+**未確認（実機）**: 手順 — (1) agy の chat を開き直し、1 turn も送らないうちにメーターが出るか。
+(2) tool を何度も使う依頼を送り、turn の途中で % が動くか。(3) turn の後にメーターへ hover して内訳が
+出るか（出なければ `turnUsage` の形が上の推定と違う）。値が turn の累計として自然かも見る。
+(4) 新しい会話で、最初の turn の後にタブと sidebar の名前が付くか。手で付けた名前が残るか。
+(5) usage meter の agy の hover に `Google AI Ultra` 等が出るか（agy の chat を 1 度開いた後）。
+
+## 12. Status log — 会話の分岐・身元の追記・追加の作業 root・会話ごとの MCP（2026-12-24）
+
+Todo `mem_1Ci643BppxAnuEECunmb9X`。wire の形の実測表と共有 host の口の設計は、agent-chat の
+`docs/design/01-acp-client-host.md`（「会話の分岐と、会話ごとの文脈」）が正本。ここには VP の接続と、
+実測から決めたことを書く。
+
+### 会話の分岐（Fork）
+
+入口は daemon の repo method `conversation_session_fork`
+（`{lane, session?, message_id?, target?: "session" | "lane", name?}`。`repo-proxy` の公開 schema には載せて
+いない）。GUI は agy の chat にだけ、2 か所に操作を出す。押すと「新タブへ」「新 Sub-lane へ」が並ぶ。
+
+- ヘッダの「Fork」: 最新の位置から
+- 応答の見出しの右の「ここから Fork」: その応答を含む turn の直後から。同じ turn の応答はどれを選んでも
+  同じ場所で分岐するので、**turn の最後の応答にだけ**出す。turn の最中は出さない。画面は発話ごとに turn を
+  区切るので、途中で steer した turn では、前の応答から分岐しても steer の後まで写る可能性がある（未確認）
+
+| 分岐先 | 手順 |
+|---|---|
+| 同じ lane の新しい session（`#N`） | 生きている host で `session/fork` → 会話 id と設定を持った session を **1 回の保存**で作る → 注視を移す |
+| 新しい Sub-lane | worktree を作る（branch は `wip/<slug>`）→ **その中で起動した使い捨ての process** で `session/fork` → root session に会話 id と設定を記録 → lane を公開する |
+
+- **Sub-lane へは、生きている process で分岐しない**。別の `cwd` への分岐を頼むと、元の会話と新しい会話の
+  両方の prompt に、相手の worktree が作業 root として残る（実測。`session/close` でも、load し直しても消えない）。
+  分岐先の agent が元の worktree を編集する事故につながる
+- **Sub-lane へは、押した時点の最後の応答の id に固定して分岐する**。worktree の用意（fetch・submodule・
+  post-setup）の間も元の chat には発言できる。「最新」のまま頼むと、その間の往復や、答えの途中の発話まで写る。
+  id を指定した分岐は、応答の途中でも位置がずれない（実測）。最後の発話に本文の応答が無い時（途中で止めた等）は
+  断り、前の応答の「ここから Fork」を案内する
+- **会話 id を記録してから公開する**。逆だと、GUI が会話 id の無い session の engine を起こし、新規の会話で
+  上書きし得る
+- **新しい lane の台帳は作り直してから記録する**。`git worktree remove` で畳んだ lane の台帳は残るので、同じ
+  名前で分岐すると、前の lane の root session が開いてしまう
+- 分岐に失敗したら、作った worktree と lane を取り消す（`wip/<slug>` の branch は残る。自動の名前は、
+  残った branch を避けて次の番号になる）
+- 名前を省くと `<元の lane>-fork`、使われていれば `-fork-2` から。lead からは `chat-fork`
+- 押した時に応答の途中の会話、console（tui）で開いている会話、agy 以外の会話は断る。止まっていた engine を
+  起こしたら元の会話を開けず、新規の会話に替わっていた時も断る
+- 分岐先の engine が、分岐した会話を load できなかった時は、ほかの agy の session と同じ扱いになる
+  （新規の会話に替わり、chat に `Notice` が出る。§8.3）。元の会話は残っているので、もう一度分岐できる
+- **写らないもの**: 元の worktree の未 commit の変更。Sub-lane の起点は通常の作成と同じ（`base-ref`）
+
+応答の id は、共有 host の `MessageAnchor`（本文の前に 1 件）で届く。履歴の控えにも入るので、chat を
+開き直しても「ここから Fork」が出る。
+
+### 身元の追記（`systemPrompt.append`）
+
+`acp_host.rs` の `identity_prompt`。repo / lane / session_key と wire の読み方だけの短い英文で、利用者の
+発話には何も足さない。
+
+agy は `session/new` で受けた文を会話に**保存**し、分岐した会話も引き継ぐ。`session/load` で渡した文は、
+置き換えではなく**足される**。そのため、分岐した会話の prompt には元の lane の身元と今の身元の両方が載る。
+文の中で「複数あれば環境変数 `VP_REPO` / `VP_LANE` / `VP_SESSION_KEY` が正」と断っておく（環境変数は
+process ごとに渡すので、常に今の session を指す）。この更新より前からの会話には、load の分だけが載る。
+
+### 追加の作業 root（`.vp.kdl` の `additional-directory`）
+
+```kdl
+additional-directory "../creo-ui"     // repo root からの相対
+additional-directory "~/repos/other"  // home からも、絶対 path も書ける
+```
+
+本体の checkout の `.vp.kdl` を engine の起動のたびに読む（`lane::config::additional_directories`）。lane の
+worktree からも同じ場所を指す。無い directory は warn を出して落とす（agy は無い path もエラーにせず、
+作業 root として prompt に載せる）。ほかの path の項目と違って repo の外を指せるが、VP の agy は
+`--dangerously-skip-permissions` で動いていて、触れる範囲がこれで広がるわけではない。
+
+### 会話ごとの MCP
+
+`session/new` と `session/load` に、`vp mcp`（daemon と同じ `vp`、身元は env）を `vantage-point` の名前で渡す。
+agy の plugin が入っていない環境でも、VP の tool が使える。
+
+⚠️ agy 用の vantage-point plugin が入っている環境では、**`vp mcp` が 2 つ動く**（plugin のものと、ここで渡した
+もの。実測）。plugin 側は `vantage-point_vantage-point` という別の名前になり、衝突はしない。どちらも同じ身元で
+同じ daemon につながる。1 つにするなら plugin 側から外す（この repo の外の判断）。
+
+### 検証
+
+- 偽の agent: `agy_session_carries_identity_directories_and_vp_mcp` /
+  `conversation_session_fork_opens_the_branch_in_a_new_session`
+- 本物の git repo と偽の分岐: `forked_sub_starts_from_the_branch_and_rolls_back_when_it_fails`
+- 実機の agy（model は呼ばない）: agent-chat の `fork_in_place_and_into_another_directory`（`#[ignore]`）
+
+**未確認（実機の GUI）**: 手順 — (1) agy の chat で 2 往復し、1 往復目の応答の「ここから Fork」→「新タブへ」。
+`#N` が開いて注視が移り、1 往復目までの会話が出るか。元のタブが続けられるか。
+(2) ヘッダの「Fork」→「新 Sub-lane へ」。知らせが出て、sidebar に `…-fork` の lane が増え、開くと会話が
+続くか。「今の作業 directory は？」と聞いて新しい worktree だけを答えるか。
+(3) 分岐したタブで「VP の lane と session_key は？」と聞き、分岐元ではなく今の値を答えるか。
+(4) chat を閉じて開き直しても「ここから Fork」が出るか。(5) 狭い幅で、チップが見出しを崩さないか。
+
+## 13. Status log — PDF・音声・動画の添付（2026-12-24）
+
+Memory `mem_1Ci643GAmhXt1E4g72ZkJv`。wire の形と実測表の正本は、agent-chat の
+`docs/design/01-acp-client-host.md`（「添付」）。ここには VP の接続と、実測から決めたことを書く。
+
+### 実測から決めたこと（agy 1.6.4）
+
+| 実測 | VP の扱い |
+|---|---|
+| 1 件は復号後 20 MiB まで、1 発話の合計は 30 MiB まで（画像も数える）。どちらも超えると `-32602` | 同じ値を roster で広告し、GUI と daemon の両方で送る前に見る。指示書にあった 24 MiB は agy に断られる |
+| 知らない MIME は、エラーにならず黙って落ちる | 読めることを確かめた MIME だけを通す（`AttachmentSupport::agy`） |
+| 音声は `audio` block、PDF と動画は `resource`（blob）で中身を読めた | 共有 host の `submit_with_attachments` が MIME で分ける |
+| ファイル名（`uri`）は model に見えない | 発話に名前を足すことはしない。名前で指したい時は利用者が本文に書く |
+| load し直した会話では、発話の text だけが戻る。添付の中身は会話に残っていて、続けて聞ける | 開き直した chat には「添付 N 件」の数だけが戻る（画像のサムネイルと同じ控え） |
+
+### 流れ
+
+1. daemon が session roster に `attachment_support`（`{media_types, max_bytes, max_total_bytes}`）を載せる。
+   出すのは agy だけ（`EngineKind::attachment_support`）。ほかの engine は今までどおり画像だけ
+2. GUI の「添付」ボタン・貼り付け・Composer へのドロップは、この広告だけを見て選ぶ（`chat/attachments.rs`）。
+   engine の名前では分けない
+3. **GUI はファイルの中身ではなく path を送る**（`conversation_submit` の `files: [{path, media_type}]`）。
+   GUI と daemon の間の 1 message は 8 MiB まで（unison の `MAX_MESSAGE_SIZE`）で、base64 では運べない。
+   画像は今までどおり `images` に中身を載せる（貼り付けた画像には path が無い）
+4. daemon が送信の時に、種類・大きさ・合計を確かめて読む（`conversation/attachments.rs`）。1 つでも送れなければ
+   発話ごと断り、GUI は本文と添付を入力欄へ戻せる
+5. 動いている agy の `promptCapabilities` を見る。古い agy（1.5.9 は音声なし）なら、CLI の更新を促して断る。
+   送ってから失敗すると engine の作り直しになり、走っている turn を巻き込むので、送る前に見る
+
+VP はファイルを保存も複製もしない。読むのは送信の時なので、添付した後にファイルを書き換えると新しい中身が
+送られ、消すと送信が失敗する。path は daemon の動いている Mac のもの。ほかの Mac や iPhone から
+（Remote World）は、この口ではファイルを送れない。
+
+### 知っておくこと
+
+- **agy で Claude 系の model を選んでいると、音声は黙って落ちる**（実測。PDF と動画は読めた）。
+  `promptCapabilities` は model によらず `audio: true` なので、VP は事前に見分けられない
+- 画像は 1 枚 5 MiB のまま。画像は inline なので、合計が 8 MiB の message に収まらない枚数は送れない
+  （この更新の前からの制約。`docs/spec/chat-image-input.md`）
+
+- **読むのは daemon なので、macOS の保護フォルダ（Downloads / Desktop / Documents）のファイルは、GUI で選べても
+  daemon に許可が無ければ読めない可能性がある（未確認）**。その時は発話ごと断り、理由を出す
+
+- **既知の制約**: 添付した後、送信までにファイルが大きくなって合計 30 MiB を超えると、送信は断られる。その発話を
+  「入力欄に戻す」と、入りきらない分が外れ、もう一度戻すことはできない。理由は画面に出て、元のファイルは変わらないので
+  付け直せる
+- 送れなかった発話に添付がある時、入力欄にも添付が残っていると戻せない（案内が出る。発話は残る）。以前は画像を
+  10 枚まで合流させ、あふれた分は黙って消えていた。全 engine で同じ
+
+### レビューの経緯（Santa、5 巡）
+
+moody-blues は 5 巡とも PASS、codex（Sticky Fingers）は 5 巡とも FAIL（各巡 1〜2 件）で、上限の 5 巡で止めた。
+4 巡目までの指摘は、範囲外にした 1 件（画像の貼り付けを UI スレッドで読む。以前からの経路で、1 枚 5 MiB まで）を除いて
+直した。3 巡の後に前提を点検し、添付が Composer に入る 5 つの経路のうち、復元の 3 つが合計の検査を通っていなかったので、
+入口を `add_attachments` の 1 つにまとめた。5 巡目に残った 1 件が上の「既知の制約」で、lead が受け入れた（2026-12-24）。
+
+### 検証
+
+- 偽の agent: `conversation_submit_reads_files_and_sends_them_as_acp_blocks` /
+  `conversation_submit_refuses_bad_files_without_touching_the_engine`
+- 実機の agy（model を呼ぶ）: agent-chat の `e2e_pdf_audio_and_video_attachments`（`#[ignore]`）
+
+**未確認（実機の GUI）**: 手順 — (1) agy の chat で「添付」から PDF・mp3・mp4 を選び、チップに名前と大きさが出て、
+送ると中身について答えるか。**ファイルは `~/Downloads` に置いて試す**（daemon が読めるか）。(2) Finder から Composer へドロップし、重ねている間に枠が光るか。Finder でコピーして
+⌘V でも付くか。(3) 20 MB を超えるファイルと zip で、理由が入力欄の上に出るか。(4) 応答の途中の「今すぐ送信」と
+「応答後に送信」で、添付が一緒に届くか。(5) 添付した後にファイルを消して送り、失敗の表示から本文と添付を戻せるか。
+(6) codex / claude の chat ではボタンが「画像」のままで、PDF を断るか。
+
+## 14. Status log — Artifact と Board・常駐ステップ・再開する subagent（2026-12-24）
+
+### 実測から決めたこと（agy 1.6.4 まで）
+
+- **Artifact の付帯情報は tool の引数に載る**。手元の transcript で、会話の置き場
+  （`~/.gemini/antigravity-cli/brain/<会話 id>/`）の `scratch/` 以外へ書いた 12 回（`write_file` 6、`edit_file` 6）は、
+  すべて引数に `ArtifactMetadata`（`Summary` / `RequestFeedback` / `UserFacing`）があった。同じ内容が
+  `<file>.metadata.json`（`summary` / `requestFeedback` / `userFacing` / `updatedAt`、false の欄は省かれる）にも書かれる
+- **閉じた子への `send_message` は同じ会話を動かす**。手元に 180 件。親の transcript に
+  `Message sent to "<子の会話 id>".` の結果の行が残り、子に親の指示の `SYSTEM_MESSAGE` が届いて次の作業が始まる
+- **`run_workflow` の子は、走っている間は見えない**。2 agent の workflow を 1 本だけ動かして採った。ACP に出るのは
+  `tool_call`（`name` = `run_workflow`、`title` = `Run run_workflow`、`rawInput` = `Description` / `Script` /
+  `WaitMsBeforeAsync`）と、`content` の無い `tool_call_update`（completed）の 2 つ。子の会話 id は、全部終わった後の
+  親の transcript の行に `- [agent:self] Probe alpha: done (<id>): "alpha"` という log として並ぶだけ
+- `update_steps` の状態は `pending` / `in_progress` / `done` / `skipped` / `failed` の 5 つ（transcript の 3155 回）
+
+### Artifact のカードと Board（`crates/vp-app/src/chat/agy_artifacts.rs`）
+
+- 終わった書き込みを timeline から集め、`userFacing` の `.md` / `.html` を、書いた所の直後にカードで出す。同じ path を
+  何度書いても、カードは最後の書き込みの所に 1 枚。集めるのは引数だけを見る計算で、file を読まない
+- `metadata.json` は UI スレッドの外で書き込みごとに 1 回読み、更新時刻と、引数に付帯情報が無い時の補完に使う
+- **「Board で開く」** は、その Chat の lane の Board へ `markdown` / `html` で出す。Board の markdown / html の item は
+  元の path を持てないので、title を `<相対 path> · <会話 id>` にして鍵を兼ねる。押すたびに `read_board` で
+  同じ title・種別の item を探し、あれば `board_update`、無ければ `show`。鍵が Board の中にあるので、app を
+  再起動しても増えない。会話 id を添えるのは、別の会話の同名 file（`plan.md`）を上書きしないため
+- 出した後は `board_set_cursor` で cursor もその item へ動かす。Board は古い item を見ている間、新着に流されないので
+  （`board_cursor_follow_and_freshness`）、`show` だけでは押した Artifact が表示されない
+- **返事の導線**（`requestFeedback`）: カードに「確認待ち」を付け、「Board で開く」を主ボタンにする。自動では開かない
+  （Board で見ているものを奪わない）。「承認して進める」は承認の文を送る。入力欄に書きかけや添付があれば混ぜて送らず、
+  文を足すだけにする。「フィードバックを書く」は対象の path を入れてフォーカスする。その後にユーザーが何か発言したら
+  返事は済んだとみなし、導線を消す。書き直されたら、また出す
+- 読むのは `.gemini/antigravity-cli/brain/<会話 id>/` の下だけ。`..` と、symlink で外や別の会話へ抜ける
+  path は、本文も `metadata.json` も断る。上限は本文 4 MiB、`metadata.json` 64 KiB
+
+### 常駐ステップ（`crates/vp-app/src/chat/plan_checklist.rs`）
+
+agy の `update_steps` と Claude の `TodoWrite` は、どちらも `ConversationEvent::Plan` で届く。語彙の違いは表示の側で畳む。
+
+- 見出しは `完了/全件`。失敗・見送りがあれば件数を添える。畳んでいる間は、今のステップを同じ行に出す
+- 見送りは取り消し線、失敗は赤。どちらも完了には数えないが、残りが無ければ計画は終わったものとして扱う
+  （以前は見送りが 1 つでもあると、ピルが稼働中のままだった）
+
+### 再開する subagent と workflow（共有 crate `agent-chat-acp`、`ec755e1`）
+
+- `SubagentFollower` は閉じた子を控え、親の `Message sent to` を読んだら同じ `parent_tool_use_id` の task を running に
+  戻して続きから読む。送った指示が子に届くまでは閉じない（1 回目の締めの 1 行を、2 回目の終わりと取り違えないため）。
+  届かないまま 60 秒止まっていれば閉じる
+- `run_workflow` は、tool の開始〜終了を `subagent_type` = `workflow` の task 1 つにする。log の行は人が読むための形なので
+  解釈しない
+- app 側の `SubagentDock` は変更なしで追従する（`chat/model.rs` のテストで固定）
+
+### 知っておくこと
+
+- Board の item を見分ける鍵は title（会話 id の全桁を含む）と種別だけ。人や別の agent が、まったく同じ title の item を
+  手で作っていれば、それを更新する。完全に防ぐには、markdown / html の item が元の path を持つ必要がある（daemon の変更）
+- `metadata.json` は 1 回読んで失敗したら読み直さない。引数に付帯情報があればカードは出るが、更新時刻は出ない
+- `.html` の Artifact が読み込む外部の script（agy の雛形が使う gstatic の Tailwind）と、agy の色の変数は、Board の CSP と
+  テーマには無い。Board では見た目が崩れることがある
+- `WaitMsBeforeAsync`（上限 10 秒）を過ぎて background に回る workflow は測っていない。tool が先に終わるなら、Dock の
+  表示もそこで終わる
+- 前の接続で起動した子（load した会話の子）への `send_message` は追わない
+- ACP の `write_file` の `rawInput` に `ArtifactMetadata` が載ることは、transcript の `args` と `run_workflow` の
+  `rawInput` の形からの見立てで、wire では見ていない。載らなくても `metadata.json` の補完でカードは出る
+
+## 15. Status log — 枠切れと未ログインの案内（2026-12-25）
+
+agy の chat で送信が断られた時に、次に何をすればよいかを Composer の上に出す（`crates/vp-app/src/chat/agy_quota.rs`）。
+
+### 実測から決めたこと（agy 1.6.4）
+
+| 実測 | VP の扱い |
+|---|---|
+| 使用枠は 2 系統（`gemini-5h` / `gemini-weekly` と `3p-5h` / `3p-weekly`） | 選択中のモデルの系統を見て、もう一方へ切り替えるボタンを出す |
+| モデルの候補は ACP の config options（`model`）で届く。session の `model_choices` は agy では空 | config options の候補から選ぶ。モデル名の表は持たない |
+| 枠切れの文は `Individual quota reached. … Resets in 42m10s.`（会話の記録と log で確認）。ACP では応答の本文で届き、turn は普通に終わる（§6.4、agy 1.5.9 の実測。1.6.4 の ACP では測り直していない） | 応答の最後の行と chat のエラーの両方を、文言で見分ける。文を引用した行は数えない |
+| 未ログインの `agy login --status` は exit 1 と `not signed in; run 'agy login' to sign in` | 同じ文言と `Authentication required` を chat のエラーから拾う（ACP でこの形で届くかは未確認）。GUI から `--status` は呼ばない |
+
+### 出す条件
+
+- **枠切れ**: 選択中のモデルの系統で、使用量が 100% の窓がある（リセットの時刻を過ぎた窓は数えない）か、直近の発話が枠切れで断られた時。
+  もう一方の系統も切れていれば、ボタンは出さず、両方切れていることを伝える。使用量をまだ取れていない時は「残りは未確認」と添える
+- **未ログイン**: 直近の発話への chat のエラーが、未ログインの文言の時。`agy login` をコピーするボタンを付ける
+
+ボタンは Engine Control Strip の Model チップと同じ経路（`apply_engine_chip`）で model を変える。断られた発話は自動では送り直さない。
+
+系統は model の id の頭（`gemini` / `claude` / `gpt`）で決める。当てはまらないモデルでは案内を出さず、切り替え先にも並べない。
+
+断られた事実は、最初に見た時のモデルの系統と一緒に、系統ごとに覚える。切り替えても枠切れの文は会話に残るので、今のモデルで
+判定すると切り替えた先が切れたように見えるため。使用量の表示が古い間や、まだ無い間に両方で断られた時も、先に断られた方を勧めない。
+
+案内が消える時: 断られたことによる案内は、別の系統に切り替えるか、次の発話を送るか、断られた後に取り直した使用量で枠が残っていれば消える。
+使用量が 100% であることによる案内は、別の系統に切り替えるか、リセットの時刻を過ぎるまで出続ける。
+
+既知の制限: 覚えているのは app の起動中だけ。枠切れの文で終わっている会話を開き直すと、その時のモデルの系統の
+枠切れに見え、使用量を取り直すまで（定期の取得は 10 分ごと）案内が出ることがある。また、系統は断られた文が届いた時のモデルで決めるので、
+応答の途中でモデルを切り替えると、切り替えた先の枠切れとして扱うことがある。
+
+### 検証
+
+- 単体テスト: `chat::agy_quota::tests`（判定と文）
+
+**未確認（実機の GUI）**: 手順 — (1) 使用枠を使い切った系統のモデルで、帯とボタンが出るか。(2) ボタンで Model チップの表示が変わり、
+帯が消え、送り直すと返るか。(3) 枠切れの文が本文とエラーのどちらで届くか。(4) `agy logout` の後に送り、ログインの案内が出るか（断られた時の実際の文も確かめる）。

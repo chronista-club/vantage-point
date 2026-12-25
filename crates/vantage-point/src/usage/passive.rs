@@ -26,8 +26,18 @@ pub fn observe_claude_line(line: &str) {
     let Ok(event) = serde_json::from_str::<Value>(line) else {
         return;
     };
-    if let Some(window) = parse::claude_rate_limit_window(&event) {
-        service.apply_partial(UsageEngine::Claude, vec![window], None);
+    let windows = parse::claude_rate_limit_windows(&event);
+    if !windows.is_empty() {
+        service.apply_partial(UsageEngine::Claude, windows, None);
+    }
+}
+
+/// agy の契約は chat の session の応答にだけ載る。残枠には触らず、プラン名だけを足す。
+pub fn observe_agy_session_meta(meta: &Value) {
+    if let Some((plan, tier)) = parse::agy_tier_from_session_meta(meta)
+        && let Some(service) = sink()
+    {
+        service.apply_plan(UsageEngine::Agy, plan, tier);
     }
 }
 

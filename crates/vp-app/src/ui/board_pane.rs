@@ -874,17 +874,20 @@ pub fn short_memory_id(id: &str) -> String {
     format!("{head}…")
 }
 
+/// daemon の経路情報（`repo dispatch 失敗 (key=…): `）を剥がした理由。
+#[must_use]
+pub(crate) fn dispatch_reason(error: &str) -> &str {
+    error
+        .find("repo dispatch 失敗 (key=")
+        .and_then(|at| error[at..].split_once("): "))
+        .map_or(error, |(_, reason)| reason)
+}
+
 /// Board 操作の失敗を通知の 1 行に（calculation）。Creo 操作は何をしようとしたかを言い、
-/// daemon の経路情報（`repo dispatch 失敗 (key=…): `）は剥がして理由だけを見せる。
+/// daemon の経路情報は剥がして理由だけを見せる。
 #[must_use]
 pub fn board_failure_notice(method: &str, error: &str) -> String {
-    const DISPATCH_PREFIX: &str = "repo dispatch 失敗 (key=";
-    let reason = match error.find(DISPATCH_PREFIX) {
-        Some(at) => error[at..]
-            .split_once("): ")
-            .map_or(error, |(_, rest)| rest),
-        None => error,
-    };
+    let reason = dispatch_reason(error);
     match method {
         METHOD_CREORIZE => format!("Creorize できませんでした: {reason}"),
         METHOD_CREO_PUSH => format!("Creo へ同期できませんでした: {reason}"),

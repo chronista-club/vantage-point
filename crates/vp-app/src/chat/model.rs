@@ -5,7 +5,7 @@
 //! timeline, interactive request queue, subagent dock, step plan, and engine config view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -34,6 +34,12 @@ pub fn supports_steer(agent: &str) -> bool {
     STEER_AGENTS.contains(&agent)
 }
 
+/// 会話の分岐（`conversation_session_fork`）に対応する engine。daemon 側の判定と揃える。
+#[must_use]
+pub fn supports_fork(agent: &str) -> bool {
+    agent == "agy"
+}
+
 /// Event kinds that close a turn and allow flushing the next queued follow-up message.
 /// Intentionally excludes `question`, `permission_request`, `replay_start`, and `error`.
 #[must_use]
@@ -57,10 +63,15 @@ pub const AGENT_TOOL_NAMES: &[&str] = &["Agent", "Task", "invoke_subagent", "Run
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireImage {
     pub media_type: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data: String,
+    /// 画像以外のファイル。中身（`data`）は空で、送信の時に daemon が読む。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
-/// Composer image attachment awaiting submission.
+/// Composer attachment awaiting submission. Images carry their bytes; other files carry `path`
+/// (see [`super::attachments`]).
 #[derive(Debug, Clone)]
 pub struct AttachedImage {
     pub id: u64,
@@ -69,6 +80,7 @@ pub struct AttachedImage {
     pub data_base64: String,
     pub bytes: usize,
     pub thumb_png: Option<Arc<[u8]>>,
+    pub path: Option<PathBuf>,
     thumb_image: Option<Arc<gpui::Image>>,
 }
 
@@ -79,6 +91,7 @@ impl PartialEq for AttachedImage {
             && self.media_type == other.media_type
             && self.data_base64 == other.data_base64
             && self.bytes == other.bytes
+            && self.path == other.path
     }
 }
 
@@ -102,12 +115,17 @@ impl AttachedImage {
             data_base64,
             bytes,
             thumb_png,
+            path: None,
             thumb_image,
         }
     }
 
     #[must_use]
     pub fn from_wire_image(id: u64, filename: String, wire: WireImage) -> Self {
+        if let Some(path) = wire.path {
+            let bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len() as usize);
+            return super::attachments::file_attachment(id, &path, wire.media_type, bytes);
+        }
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(&wire.data)
             .ok();
@@ -128,15 +146,13 @@ impl AttachedImage {
         WireImage {
             media_type: self.media_type.clone(),
             data: self.data_base64.clone(),
+            path: self.path.clone(),
         }
     }
 
     #[must_use]
     pub fn to_wire_json(&self) -> Value {
-        serde_json::json!({
-            "media_type": self.media_type,
-            "data": self.data_base64,
-        })
+        serde_json::to_value(self.to_wire()).unwrap_or_default()
     }
 }
 
@@ -977,6 +993,8 @@ pub enum ChatItem {
         id: u64,
         text: String,
         sealed: bool,
+        /// engine 側の応答の id（`message_anchor`）。会話を分岐する起点に使う。
+        anchor: Option<String>,
         codex_item_id: Option<String>,
         codex_questions: Vec<CodexQuestion>,
     },
@@ -1036,6 +1054,17 @@ impl ChatItem {
 pub enum ActivitySegment {
     Single(usize),
     Group { indices: Vec<usize> },
+}
+
+impl ActivitySegment {
+    /// この区切りの最後の item の位置。
+    #[must_use]
+    pub fn last_index(&self) -> usize {
+        match self {
+            Self::Single(idx) => *idx,
+            Self::Group { indices } => indices.last().copied().unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1338,6 +1367,27 @@ struct PendingClientThumbnails {
     thumbnails: Vec<Arc<gpui::Image>>,
 }
 
+/// turn の token の内訳。engine が報告した項目だけを持つ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub thought_tokens: Option<u64>,
+    pub cached_read_tokens: Option<u64>,
+}
+
+/// Context の内訳の 1 行（daemon の `ContextCategory`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct ContextCategory {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub tokens: u64,
+    #[serde(default)]
+    pub kind: String,
+}
+
 #[derive(Debug, Clone)]
 struct QueuedCodexSubmission {
     client_id: String,
@@ -1352,6 +1402,8 @@ struct QueuedCodexSubmission {
 pub struct ChatState {
     pub items: Vec<ChatItem>,
     next_item_id: u64,
+    /// 次に来る応答の id（`message_anchor` は本文の前に届く）。
+    pending_anchor: Option<String>,
     /// 前のターンで結果が届かなかったツールを、新しい活動として拾わないための境界。
     last_closed_item: u64,
     pub header_model: Option<String>,
@@ -1364,10 +1416,17 @@ pub struct ChatState {
     pub cost_usd: Option<f64>,
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
+    /// 直近の turn の token の内訳（engine が報告した時だけ）。
+    pub turn_usage: Option<TurnUsage>,
+    /// Context の内訳（engine が報告した時だけ）。
+    pub context_breakdown: Vec<ContextCategory>,
     pub now_line: Option<String>,
+    /// Claude の今だけの状態（状態行・背景の shell）。
+    pub claude_live: super::claude_tasks::ClaudeLive,
     pub replaying: bool,
     /// Monotonic counter incremented each time a bulk history load completes
-    /// (`replay_end` or `codex_history`), used by the UI to snap to bottom.
+    /// (`replay_end` or `codex_history`), used by the UI to snap to bottom
+    /// unless the user is reading history.
     pub history_load_seq: u64,
     /// Monotonic counter incremented on every timeline/dock content mutation
     /// (messages, chunks, parallel tool updates, merged subagent text, Codex
@@ -2038,6 +2097,30 @@ impl ChatState {
         }
     }
 
+    /// 分岐の起点にできる応答の `item_id`。turn（次の発話まで）ごとに、id を持つ最後の応答 1 つ。
+    /// engine は「その応答を含む turn の直後」で分岐するので、同じ turn の途中の応答には出さない。
+    #[must_use]
+    pub fn fork_points(&self) -> HashSet<u64> {
+        let mut points = HashSet::new();
+        if self.is_streaming || self.replaying {
+            return points;
+        }
+        let mut last = None;
+        for item in &self.items {
+            match item {
+                ChatItem::User { .. } => points.extend(last.take()),
+                ChatItem::Assistant {
+                    id,
+                    anchor: Some(_),
+                    ..
+                } => last = Some(*id),
+                _ => {}
+            }
+        }
+        points.extend(last);
+        points
+    }
+
     /// Context window usage percentage (`0..=100`) if both tokens and window are known.
     #[must_use]
     pub fn context_pct(&self) -> Option<u8> {
@@ -2054,6 +2137,9 @@ impl ChatState {
             return;
         }
 
+        if self.claude_live.fold(kind, ev) {
+            return;
+        }
         if matches!(
             kind,
             "turn_completed" | "error" | "engine_exited" | "replay_start"
@@ -2117,6 +2203,25 @@ impl ChatState {
                 }
                 return;
             }
+            // ゲージだけの状態。会話の中身ではないので、content_rev（自動スクロール）も
+            // 応答中の表示も動かさない。
+            "context_usage" => {
+                if let (Some(tokens), Some(window)) = (
+                    ev.get("context_tokens").and_then(Value::as_u64),
+                    ev.get("context_window").and_then(Value::as_u64),
+                ) {
+                    self.context_tokens = Some(tokens);
+                    self.context_window = Some(window);
+                    self.turn_usage = ev
+                        .get("turn_usage")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    self.context_breakdown = ev
+                        .get("context_breakdown")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                }
+                return;
+            }
             "mcp_status" => {
                 if let (Some(server), Some(status)) = (
                     ev.get("server").and_then(Value::as_str),
@@ -2153,6 +2258,7 @@ impl ChatState {
             }
             "replay_start" => {
                 self.items.clear();
+                self.pending_anchor = None;
                 self.history_truncated = false;
                 self.replay_notices.clear();
                 self.notice_replay_active = true;
@@ -2160,6 +2266,8 @@ impl ChatState {
                 self.is_streaming = false;
                 self.followup_flush_armed = false;
                 self.cost_usd = None;
+                self.turn_usage = None;
+                self.context_breakdown.clear();
                 self.replaying = true;
                 self.replay_thumb_cursor = self
                     .thumb_cache
@@ -2302,6 +2410,7 @@ impl ChatState {
                         id,
                         text: text.to_string(),
                         sealed: !append,
+                        anchor: None,
                         codex_item_id: Some(item_id),
                         codex_questions: questions,
                     });
@@ -2314,13 +2423,18 @@ impl ChatState {
                 let is_complete_msg = kind == "assistant_message";
                 self.is_streaming = !is_complete_msg || self.is_streaming;
                 self.followup_flush_armed = false;
+                let next_anchor = self.pending_anchor.take();
                 if let Some(ChatItem::Assistant {
                     text: existing,
                     sealed: false,
+                    anchor,
                     ..
                 }) = self.items.last_mut()
                 {
                     existing.push_str(&text);
+                    if next_anchor.is_some() {
+                        *anchor = next_anchor;
+                    }
                     if is_complete_msg {
                         self.seal_last_assistant();
                     }
@@ -2330,10 +2444,18 @@ impl ChatState {
                         id,
                         text,
                         sealed: is_complete_msg,
+                        anchor: next_anchor,
                         codex_item_id: None,
                         codex_questions: Vec::new(),
                     });
                 }
+            }
+            "message_anchor" => {
+                self.pending_anchor = ev
+                    .get("message_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
             }
             "thought_chunk" | "thinking" | "thinking_delta" => {
                 let Some(text) = pick_text_raw(ev, &["text", "delta", "content"]) else {
@@ -2545,6 +2667,10 @@ impl ChatState {
                     self.cost_usd = Some(cost);
                 }
                 if let Some(tok) = ev.get("context_tokens").and_then(Value::as_u64) {
+                    // 合計だけが進むと内訳と食い違う。次の `context_usage` が新しい内訳を運ぶ。
+                    if self.context_tokens != Some(tok) {
+                        self.context_breakdown.clear();
+                    }
                     self.context_tokens = Some(tok);
                 }
                 if let Some(win) = ev.get("context_window").and_then(Value::as_u64) {
@@ -2559,6 +2685,7 @@ impl ChatState {
                         id,
                         text: "_停止しました_".to_string(),
                         sealed: true,
+                        anchor: None,
                         codex_item_id: None,
                         codex_questions: Vec::new(),
                     });
@@ -2604,6 +2731,7 @@ impl ChatState {
                         id,
                         text: "_停止しました_".to_string(),
                         sealed: true,
+                        anchor: None,
                         codex_item_id: None,
                         codex_questions: Vec::new(),
                     });
@@ -3140,38 +3268,25 @@ pub fn build_acp_settings_payload(
     Some(serde_json::json!({ key: Value::Object(map) }))
 }
 
-/// Build `EngineSettings::Claude` JSON payload preserving the other field.
+/// Build `EngineSettings::Claude` JSON payload: `key` だけを変え、保存済みの他の項目は残す。
+/// 空文字はその項目を既定に戻す。
 #[must_use]
 pub fn build_claude_settings_payload(
     current_settings: Option<&Value>,
-    model: Option<Option<&str>>,
-    effort: Option<Option<&str>>,
+    key: &str,
+    value: &str,
 ) -> Value {
-    let prev = current_settings
+    let mut next = current_settings
         .and_then(|v| v.get("claude"))
-        .and_then(Value::as_object);
-    let mut next_model = prev
-        .and_then(|o| o.get("model"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let mut next_effort = prev
-        .and_then(|o| o.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some(m) = model {
-        next_model = m.filter(|s| !s.is_empty()).map(str::to_string);
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if value.is_empty() {
+        next.remove(key);
+    } else {
+        next.insert(key.into(), value.into());
     }
-    if let Some(e) = effort {
-        next_effort = e.filter(|s| !s.is_empty()).map(str::to_string);
-    }
-    let mut obj = serde_json::Map::new();
-    if let Some(m) = next_model {
-        obj.insert("model".into(), Value::String(m));
-    }
-    if let Some(e) = next_effort {
-        obj.insert("effort".into(), Value::String(e));
-    }
-    serde_json::json!({ "claude": Value::Object(obj) })
+    serde_json::json!({ "claude": next })
 }
 
 /// Build `EngineSettings::Codex` JSON payload (`{"codex": {"model": ..., "effort": ...}}`).
@@ -3859,6 +3974,137 @@ mod tests {
         assert!(matches!(segments[1], ActivitySegment::Single(2)));
     }
 
+    /// agy: 完了した子に親が続きを頼むと、共有 chat が同じ call に `running` を出し直す。
+    /// 中断で止めた子でも、再び動き出したら Dock に戻る。
+    #[test]
+    fn resumed_agy_subagent_returns_to_the_dock() {
+        let mut state = ChatState::new();
+        let task = |status: &str, summary: Value| {
+            json!({"kind": "subagent_task", "parent_tool_use_id": "s1", "task_id": "s1", "status": status,
+                "description": "Reviewer", "subagent_type": "research", "backgrounded": true, "summary": summary})
+        };
+        state.fold_event(
+            &json!({"kind": "tool_call", "id": "s1", "name": "Run invoke_subagent",
+            "input": {"Role": "Reviewer", "TypeName": "research", "Prompt": "見て"}}),
+        );
+        state.fold_event(&task("running", Value::Null));
+        state.fold_event(
+            &json!({"kind": "tool_call_update", "tool_use_id": "s1", "content": "completed"}),
+        );
+        state.fold_event(&json!({"kind": "turn_completed"}));
+        assert_eq!(state.running_subagents().len(), 1, "親の turn を跨いで動く");
+        state.fold_event(&task("completed", json!("1 回目")));
+        assert!(state.running_subagents().is_empty());
+
+        state.fold_event(&task("running", Value::Null));
+        let running = state.running_subagents();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].title, "Reviewer");
+        state.close_open_subagents();
+        assert!(state.running_subagents().is_empty());
+        state.fold_event(&task("running", Value::Null));
+        assert_eq!(state.running_subagents().len(), 1);
+        state.fold_event(&task("completed", json!("2 回目")));
+        let all = state.subagent_overviews(SubagentListFilter::History);
+        assert_eq!(all.len(), 1, "同じ子は 1 件のまま");
+        assert_eq!(all[0].status, SubagentRunStatus::Completed);
+        assert_eq!(
+            all[0].task.as_ref().unwrap().summary.as_deref(),
+            Some("2 回目")
+        );
+    }
+
+    /// agy の `run_workflow`: tool の開始〜終了と一緒に動く 1 つの task。終わりが来なくても turn の終わりで消える。
+    #[test]
+    fn run_workflow_is_one_task_in_the_dock() {
+        let start = |state: &mut ChatState, id: &str| {
+            state.fold_event(
+                &json!({"kind": "tool_call", "id": id, "name": "Run run_workflow",
+                "input": {"Description": "監査", "Script": "phase('x')"}}),
+            );
+            state.fold_event(&json!({"kind": "subagent_task", "parent_tool_use_id": id, "task_id": id,
+                "status": "running", "description": "監査", "subagent_type": "workflow", "backgrounded": false}));
+        };
+        let mut state = ChatState::new();
+        start(&mut state, "w1");
+        let running = state.running_subagents();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].title, "監査");
+        state.fold_event(
+            &json!({"kind": "tool_call_update", "tool_use_id": "w1", "content": "completed"}),
+        );
+        assert!(state.running_subagents().is_empty());
+
+        start(&mut state, "w2");
+        assert_eq!(state.running_subagents().len(), 1);
+        state.fold_event(&json!({"kind": "turn_completed"}));
+        assert!(state.running_subagents().is_empty());
+    }
+
+    #[test]
+    fn context_usage_moves_the_gauge_without_touching_the_conversation() {
+        let mut state = ChatState::new();
+        state.fold_event(&json!({"kind": "message_chunk", "text": "作業中"}));
+        let (rev, last) = (state.content_rev, state.last_event.clone());
+
+        state.fold_event(&json!({
+            "kind": "context_usage",
+            "context_tokens": 262_144,
+            "context_window": 1_048_576,
+            "turn_usage": {"input_tokens": 11_000, "cached_read_tokens": 8_000}
+        }));
+        assert_eq!(state.context_pct(), Some(25));
+        assert_eq!(
+            state.turn_usage,
+            Some(TurnUsage {
+                input_tokens: Some(11_000),
+                cached_read_tokens: Some(8_000),
+                ..TurnUsage::default()
+            })
+        );
+        assert!(state.is_streaming, "turn はまだ続いている");
+        assert_eq!((state.content_rev, state.last_event.clone()), (rev, last));
+
+        // turn の終わりは内訳を残し、内訳の無い次の通知で消える。
+        state.fold_event(&json!({"kind": "turn_completed", "context_tokens": 262_144, "context_window": 1_048_576}));
+        assert!(state.turn_usage.is_some());
+        state.fold_event(&json!({"kind": "replay_start"}));
+        assert_eq!(
+            state.turn_usage, None,
+            "内訳を出さない engine に替わっても残さない"
+        );
+        state.fold_event(&json!({"kind": "context_usage", "context_tokens": 524_288, "context_window": 1_048_576}));
+        state.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        assert_eq!(state.context_pct(), Some(50));
+        assert_eq!(state.turn_usage, None);
+        assert!(!state.is_streaming);
+    }
+
+    #[test]
+    fn context_breakdown_never_outlives_its_total() {
+        let usage = |tokens: u64| {
+            json!({
+                "kind": "context_usage", "context_tokens": tokens, "context_window": 1_000,
+                "context_breakdown": [{"id": "messages", "name": "Messages", "tokens": tokens, "kind": "used"}]
+            })
+        };
+        let mut state = ChatState::new();
+        state.fold_event(&usage(100));
+        assert_eq!(state.context_breakdown[0].tokens, 100);
+        state.fold_event(&json!({"kind": "turn_completed", "context_tokens": 100}));
+        assert_eq!(state.context_breakdown.len(), 1, "合計が同じなら残す");
+        state.fold_event(&json!({"kind": "turn_completed", "context_tokens": 200}));
+        assert!(state.context_breakdown.is_empty());
+        state.fold_event(&usage(200));
+        state.fold_event(&json!({"kind": "replay_start"}));
+        assert!(state.context_breakdown.is_empty());
+        state.fold_event(&usage(200));
+        state.fold_event(
+            &json!({"kind": "context_usage", "context_tokens": 1, "context_window": 2}),
+        );
+        assert!(state.context_breakdown.is_empty(), "内訳の無い通知で消える");
+    }
+
     #[test]
     fn replay_resets_state_and_sets_streaming_from_in_flight() {
         let mut state = ChatState::new();
@@ -3950,11 +4196,21 @@ mod tests {
         );
         assert_eq!(
             build_claude_settings_payload(
-                Some(&json!({"claude": {"model": "opus", "effort": "low"}})),
-                None,
-                Some(Some("high")),
+                Some(
+                    &json!({"claude": {"model": "opus", "effort": "low", "output_style": "Concise"}})
+                ),
+                "effort",
+                "high",
             ),
-            json!({"claude": {"model": "opus", "effort": "high"}})
+            json!({"claude": {"model": "opus", "effort": "high", "output_style": "Concise"}})
+        );
+        assert_eq!(
+            build_claude_settings_payload(
+                Some(&json!({"claude": {"model": "opus", "output_style": "Concise"}})),
+                "output_style",
+                "",
+            ),
+            json!({"claude": {"model": "opus"}})
         );
         assert_eq!(
             build_codex_settings_payload("gpt-5", "medium"),
@@ -5246,5 +5502,57 @@ mod tests {
                 &**att_q1.thumb_png.as_ref().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn message_anchor_marks_the_reply_and_only_the_last_reply_of_a_turn_is_a_fork_point() {
+        let mut st = ChatState::new();
+        for ev in [
+            serde_json::json!({"kind": "replay_start"}),
+            serde_json::json!({"kind": "user_message", "text": "q1"}),
+            serde_json::json!({"kind": "message_anchor", "message_id": "step-1"}),
+            serde_json::json!({"kind": "message_chunk", "text": "a"}),
+            serde_json::json!({"kind": "tool_call", "id": "t", "name": "Bash", "input": {}}),
+            serde_json::json!({"kind": "message_anchor", "message_id": "step-3"}),
+            serde_json::json!({"kind": "message_chunk", "text": "b"}),
+            serde_json::json!({"kind": "message_chunk", "text": "c"}),
+            serde_json::json!({"kind": "user_message", "text": "q2"}),
+            serde_json::json!({"kind": "message_chunk", "text": "id なし"}),
+            serde_json::json!({"kind": "replay_end", "in_flight": false}),
+        ] {
+            st.fold_event(&ev);
+        }
+        let anchors: Vec<_> = st
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ChatItem::Assistant { text, anchor, .. } => {
+                    Some((text.as_str(), anchor.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            anchors,
+            [
+                ("a", Some("step-1")),
+                ("bc", Some("step-3")),
+                ("id なし", None)
+            ]
+        );
+        let id_of = |wanted: &str| {
+            st.items
+                .iter()
+                .find(|i| matches!(i, ChatItem::Assistant { text, .. } if text == wanted))
+                .map(ChatItem::item_id)
+                .unwrap()
+        };
+        assert_eq!(st.fork_points(), HashSet::from([id_of("bc")]));
+
+        // 応答の途中は、どこからも分岐させない。
+        st.fold_event(&serde_json::json!({"kind": "message_chunk", "text": "続き"}));
+        assert!(st.is_streaming);
+        assert!(st.fork_points().is_empty());
+        assert!(supports_fork("agy") && !supports_fork("claude"));
     }
 }

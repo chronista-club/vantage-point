@@ -166,6 +166,7 @@ mod tests {
         let s = EngineSettings::Claude(ClaudeSettings {
             model: Some("claude-sonnet-5".into()),
             effort: None,
+            ..Default::default()
         });
         assert_eq!(
             serde_json::to_value(&s).unwrap(),
@@ -224,6 +225,7 @@ mod tests {
         let bad = EngineSettings::Claude(ClaudeSettings {
             model: Some("opus --dangerous".into()),
             effort: None,
+            ..Default::default()
         });
         assert!(bad.validate_shape().is_err());
         let ok = EngineSettings::Claude(ClaudeSettings::default());

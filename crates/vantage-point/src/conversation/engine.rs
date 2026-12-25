@@ -106,6 +106,14 @@ impl EngineKind {
         )
     }
 
+    /// 画像のほかに受け付けるファイル（PDF・音声・動画）。None なら画像だけ、または添付なし。
+    ///
+    /// roster で広告するための静的な表。動いている agy が古くて受け付けない時は、送る直前に
+    /// `promptCapabilities` を見て断る（[`super::AcpConfigHandle::check_media`]）。
+    pub fn attachment_support(self) -> Option<super::AttachmentSupport> {
+        (self == Self::Agy).then(super::AttachmentSupport::agy)
+    }
+
     // Codex の model は effort と組で扱い、Grok / OpenCode / Bokka の model は engine 側で選ぶ。
     pub fn takes_model_intent(self) -> bool {
         matches!(self, Self::Claude | Self::Vpcode | Self::Agy | Self::Muse)
@@ -191,6 +199,31 @@ impl Drop for ChatEngineSlot {
     }
 }
 
+/// chat engine へ渡す発話の出どころ。呼び手に必ず選ばせ、自動注入が人の発話に紛れるのを防ぐ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitOrigin<'a> {
+    /// 人が Composer から送った発話。`client_id` は Codex が履歴との突き合わせに使う。
+    Human { client_id: Option<&'a str> },
+    /// wire 配送・nudge など、VP が代理で流し込む発話。
+    Synthetic,
+}
+
+impl<'a> SubmitOrigin<'a> {
+    #[cfg(test)]
+    pub(crate) const HUMAN: Self = Self::Human { client_id: None };
+
+    pub fn is_synthetic(self) -> bool {
+        matches!(self, Self::Synthetic)
+    }
+
+    pub fn client_id(self) -> Option<&'a str> {
+        match self {
+            Self::Human { client_id } => client_id,
+            Self::Synthetic => None,
+        }
+    }
+}
+
 pub enum ChatHost {
     Claude(ClaudeHost),
     Codex(CodexAgentHost),
@@ -229,6 +262,14 @@ impl ChatHost {
         }
     }
 
+    /// Context の内訳を持つのは Claude だけ。
+    pub(crate) fn context_link(&self) -> Option<super::ContextLink> {
+        match self {
+            ChatHost::Claude(h) => Some(h.context_link()),
+            _ => None,
+        }
+    }
+
     pub fn session_init(&self) -> Option<ConversationEvent> {
         match self {
             ChatHost::Claude(h) => h.session_init(),
@@ -239,6 +280,26 @@ impl ChatHost {
             | ChatHost::Bokka(h) => h.session_init(),
             ChatHost::Codex(_) | ChatHost::Vpcode(_) => None,
         }
+    }
+
+    /// replay の後に配り直す未回答の要求。ACP は pump が控えから配り直すので、ここには出ない。
+    pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
+        match self {
+            ChatHost::Claude(h) => h.pending_interaction_events(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// replay の後に配り直す、走っている shell。
+    pub fn running_shell_events(&self) -> Vec<ConversationEvent> {
+        match self {
+            ChatHost::Claude(h) => h.shells().events(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn has_background_shell(&self) -> bool {
+        matches!(self, ChatHost::Claude(h) if h.shells().any_in_background())
     }
 
     pub fn acp_config(&self) -> Option<super::acp_config::AcpConfigView> {
@@ -324,17 +385,43 @@ impl ChatHost {
         }
     }
 
+    #[cfg(test)]
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
         self.submit_with_images(prompt, &[]).await
     }
 
+    #[cfg(test)]
     pub async fn submit_with_images(
         &self,
         prompt: &str,
         images: &[super::host::ImageInput],
     ) -> anyhow::Result<()> {
+        self.submit_from(
+            SubmitOrigin::HUMAN,
+            prompt,
+            super::SubmitMedia::images(images),
+        )
+        .await
+    }
+
+    pub async fn submit_from(
+        &self,
+        origin: SubmitOrigin<'_>,
+        prompt: &str,
+        media: super::SubmitMedia<'_>,
+    ) -> anyhow::Result<()> {
+        let super::SubmitMedia { images, files } = media;
+        // 画像と違い、捨てて text だけを送ることはしない（利用者には届いたように見える）。
+        anyhow::ensure!(
+            files.is_empty() || matches!(self, ChatHost::Agy(_)),
+            "このエンジンはファイルの添付に対応していません"
+        );
         match self {
-            ChatHost::Claude(h) => h.submit_with_images(prompt, images).await,
+            ChatHost::Agy(h) if !files.is_empty() => h.submit_with_files(prompt, images, files),
+            ChatHost::Claude(h) => {
+                h.submit_with_images(prompt, images, origin.is_synthetic())
+                    .await
+            }
             ChatHost::Codex(h) => {
                 h.submit_images_with_activity(prompt, images, None, None)
                     .await
@@ -447,6 +534,18 @@ mod tests {
             serde_json::to_value(settings).unwrap(),
             serde_json::json!({"muse": {"model": "muse-wonder-1.0"}})
         );
+    }
+    #[test]
+    fn only_agy_advertises_file_attachments() {
+        for engine in EngineKind::ALL {
+            let support = engine.attachment_support();
+            assert_eq!(support.is_some(), engine == EngineKind::Agy, "{engine:?}");
+        }
+        // agy 1.6.4 の実測。24 MiB は断られる。
+        let agy = EngineKind::Agy.attachment_support().unwrap();
+        assert_eq!(agy.max_bytes, 20 * 1024 * 1024);
+        assert_eq!(agy.max_total_bytes, 30 * 1024 * 1024);
+        assert!(!agy.media_types.iter().any(|m| m.starts_with("image/")));
     }
     #[test]
     fn image_input_capability_table() {

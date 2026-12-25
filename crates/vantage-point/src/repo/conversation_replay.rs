@@ -232,6 +232,14 @@ async fn replay_once(
                 .chat_session_init(addr, Some(resolved.key)),
         );
         route_conversation(state, lane, resolved.key, events).await;
+        route_pending_interactions(state, addr, lane, resolved.key).await;
+        route_running_shells(state, addr, lane, resolved.key).await;
+        // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
+        state
+            .lane_pool
+            .read()
+            .await
+            .refresh_claude_context(addr, resolved.key);
         tracing::info!(
             "conversation replay-log: {count} events を配送 (lane={lane}, session={})",
             resolved.key
@@ -264,6 +272,14 @@ async fn replay_once(
 
     let count = events.len();
     route_conversation(state, lane, resolved.key, events).await;
+    route_pending_interactions(state, addr, lane, resolved.key).await;
+    route_running_shells(state, addr, lane, resolved.key).await;
+    // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
+    state
+        .lane_pool
+        .read()
+        .await
+        .refresh_claude_context(addr, resolved.key);
     tracing::info!(
         "conversation transcript replay: {count} events を配送 (lane={lane}, session={}, in-flight tail={tail_len})",
         resolved.key
@@ -372,6 +388,72 @@ pub(crate) async fn handle_conversation_demand_stop(
     Ok(serde_json::json!({"status": "slept", "lane": lane, "sessions": dropped}))
 }
 
+/// 未回答の要求は transcript に載らないので、`ReplayStart` でカードを消した client に配り直す。
+///
+/// live の event は pump が並行に流す。一覧は replay を流し終えてから取る（先に取ると、その間に来て
+/// `ReplayStart` に消された要求を落とす）。流している間に閉じた要求は、pump の `PermissionCancelled` が
+/// 先に届いていることがあるので、流し終えてから閉じ直す。
+/// replay の途中に来た要求は live と合わせて 2 度届き得る（同じ `request_id` なので一緒に閉じる）。
+async fn route_pending_interactions(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+) {
+    let pending = || async {
+        state
+            .lane_pool
+            .read()
+            .await
+            .chat_pending_interactions(addr, session)
+    };
+    let sent = pending().await;
+    if sent.is_empty() {
+        return;
+    }
+    route_conversation(state, lane, session, sent.clone()).await;
+    let closed = closed_since(&sent, &pending().await);
+    route_conversation(state, lane, session, closed).await;
+}
+
+/// 走っている shell は transcript に載らないので、`ReplayStart` で一覧を消した client に配り直す。
+///
+/// 配る間に終わった shell は、終わりの event が先に届き得る。順序は client が見分ける
+/// （終わった task を `running` に戻さない）。
+async fn route_running_shells(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+) {
+    let shells = state
+        .lane_pool
+        .read()
+        .await
+        .chat_running_shells(addr, session);
+    route_conversation(state, lane, session, shells).await;
+}
+
+/// `sent` のうち、もう待っていない要求を閉じる event。
+fn closed_since(
+    sent: &[crate::conversation::ConversationEvent],
+    still: &[crate::conversation::ConversationEvent],
+) -> Vec<crate::conversation::ConversationEvent> {
+    use crate::conversation::ConversationEvent;
+    sent.iter()
+        .filter(|event| !still.contains(event))
+        .filter_map(|event| match event {
+            ConversationEvent::Question { request_id, .. }
+            | ConversationEvent::PermissionRequest { request_id, .. } => {
+                Some(ConversationEvent::PermissionCancelled {
+                    request_id: request_id.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 async fn route_conversation(
     state: &RepoState,
     lane: &str,
@@ -388,6 +470,7 @@ async fn route_conversation(
                 lane: lane.to_string(),
                 session,
                 event,
+                context_breakdown: Vec::new(),
             })
             .await;
     }
@@ -467,6 +550,7 @@ mod tests {
                     lane,
                     session,
                     event,
+                    ..
                 },
             )) = rx.try_recv()
             {
@@ -607,6 +691,22 @@ mod tests {
         assert_eq!(
             error,
             "Codex を起動できません: codex app-server の起動に失敗（codex）: program not found"
+        );
+    }
+
+    #[test]
+    fn cards_closed_while_redelivering_are_closed_again() {
+        let ask = |id: &str| ConversationEvent::Question {
+            request_id: id.into(),
+            questions: Vec::new(),
+        };
+        let sent = [ask("q1"), ask("q2")];
+        assert_eq!(super::closed_since(&sent, &sent), []);
+        assert_eq!(
+            super::closed_since(&sent, &[ask("q2"), ask("q3")]),
+            [ConversationEvent::PermissionCancelled {
+                request_id: "q1".into()
+            }]
         );
     }
 
@@ -954,6 +1054,7 @@ mod tests {
                 session_key: k2,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )

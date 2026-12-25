@@ -71,6 +71,23 @@ pub(crate) fn known_lane_addrs(
         .collect()
 }
 
+/// `repo_path` の一覧が `next` に変わると消える lane の address。
+pub(crate) fn removed_lane_addrs(
+    state: &crate::pane::SidebarState,
+    repo_path: &str,
+    next: &[crate::daemon_wire::LaneInfo],
+) -> Vec<String> {
+    let live: std::collections::HashSet<String> = next.iter().map(|l| l.address.key()).collect();
+    state
+        .lanes_by_repo
+        .get(repo_path)
+        .into_iter()
+        .flatten()
+        .map(|lane| lane.address.key())
+        .filter(|addr| !live.contains(addr))
+        .collect()
+}
+
 /// lane への熱イベント（チャット送信・コンソール入力・needs_you の発生）を、その lane の
 /// Repo の熱量へ足して保存する。select_lane（チラ見）からは呼ばない。
 pub(crate) fn note_lane_heat(
@@ -243,19 +260,7 @@ pub(super) fn lanes_loaded(
         None
     };
     let path_key = repo_path.clone();
-    let removed_addrs: Vec<String> = ui
-        .sidebar_state
-        .lanes_by_repo
-        .get(&path_key)
-        .map(|prev| {
-            let new_set: std::collections::HashSet<String> =
-                lanes.iter().map(|l| l.address.key()).collect();
-            prev.iter()
-                .map(|l| l.address.key())
-                .filter(|addr| !new_set.contains(addr))
-                .collect()
-        })
-        .unwrap_or_default();
+    let removed_addrs = removed_lane_addrs(&ui.sidebar_state, &path_key, &lanes);
     for addr in &removed_addrs {
         tracing::info!("Lane removed (LanesLoaded diff): {}", addr);
         ui.sessions.terminal_sessions.remove(addr);
@@ -451,12 +456,36 @@ pub(crate) fn prune_terminal_emulators_for_lanes(
 
 #[cfg(test)]
 mod tests {
-    use super::{prune_terminal_emulators_for_lanes, wants_auto_select};
+    use super::{prune_terminal_emulators_for_lanes, removed_lane_addrs, wants_auto_select};
     use crate::app::persist::Persist;
     use crate::app::state::UiState;
     use crate::pane::SidebarState;
     use crate::session_state::SessionState;
     use crate::settings::Settings;
+
+    #[test]
+    fn removed_lane_addrs_lists_only_lanes_missing_from_the_same_repo() {
+        let lane = |repo: &str, name: &str| -> crate::daemon_wire::LaneInfo {
+            serde_json::from_value(serde_json::json!({
+                "address": {"repo": repo, "name": name, "key": format!("{repo}/lane/{name}")}
+            }))
+            .unwrap()
+        };
+        let mut state = SidebarState::default();
+        state.lanes_by_repo.insert(
+            "/repos/vp".into(),
+            vec![lane("vp", "lead"), lane("vp", "foo")],
+        );
+        state
+            .lanes_by_repo
+            .insert("/repos/creo".into(), vec![lane("creo", "lead")]);
+        let next = [lane("vp", "lead"), lane("vp", "new")];
+        assert_eq!(
+            removed_lane_addrs(&state, "/repos/vp", &next),
+            ["vp/lane/foo"]
+        );
+        assert!(removed_lane_addrs(&state, "/repos/unknown", &next).is_empty());
+    }
 
     #[test]
     fn prune_terminal_emulators_drops_removed_and_gui_switched_but_preserves_brand_new_slot() {

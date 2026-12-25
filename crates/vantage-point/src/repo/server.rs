@@ -369,6 +369,7 @@ fn build_daemon_router(daemon_state: Arc<DaemonState>) -> Router {
         .route("/link", get(link::link_handler))
         .route("/api/update/check", get(update::update_check))
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(reject_non_loopback))
         .with_state(daemon_state)
 }
 
@@ -663,6 +664,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     let world_dir = crate::resolve::world_dir();
     crate::world::seed_context(std::path::Path::new(&world_dir))?;
     control_channels.start(&world_dir).await?;
+    let remote_listener = crate::daemon::remote::start(&daemon_state, port).await;
     let daemon_handle = tokio::spawn(crate::daemon::server::start_daemon_server(
         daemon_state,
         port,
@@ -679,7 +681,11 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .as_ref()
             .map(|w| w.as_str().to_string())
             .unwrap_or_default();
-        let endpoints = crate::node::endpoint::local_advertised_endpoints(port);
+        // local port は loopback 専用なので、外から届く Remote listener の port だけを広告する。
+        let endpoints = remote_listener
+            .as_ref()
+            .map(|r| crate::node::endpoint::local_advertised_endpoints(r.info.port))
+            .unwrap_or_default();
 
         let wire_store = wiremsg_store.clone();
         let wire_notifier = wire_notifier.clone();
@@ -834,6 +840,9 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     serve_with_cleanup(listener, app, shutdown_token_clone, async move {
         // HTTP の受付・drain が終わってから MIDI を解放し、遅い actor/repo cleanup に進む。
         daemon_handle.abort();
+        if let Some(remote) = remote_listener {
+            remote.shutdown().await;
+        }
         #[cfg(feature = "midi")]
         if let Some(task) = midi_task_for_shutdown {
             task.shutdown().await;
@@ -947,6 +956,21 @@ async fn spawn_lane_lifecycle_monitor(
         .await
         .spawn_task("lane-lifecycle-monitor", LayerScope::Repo, task)
         .map_err(anyhow::Error::msg)
+}
+
+/// credential なしの HTTP（health は ACTIONS の本文を含み、shutdown は daemon を止める）を LAN に見せない。
+/// bind を loopback に絞ると、先に loopback を取った別プロセスがいるだけで daemon が起動できなくなるので、peer で断る。
+async fn reject_non_loopback(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !crate::daemon::link::is_loopback(peer.ip()) {
+        tracing::warn!("loopback 以外からの HTTP を拒否: {peer}");
+        return axum::http::StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
 }
 
 /// cleanup の待機中に新しい HTTP 操作を受け付けないよう、serve の終了を先に待つ。
@@ -1161,7 +1185,14 @@ mod tests {
     }
 
     async fn daemon_router() -> Router {
-        build_daemon_router(crate::daemon::server::build_test_daemon_state().await)
+        loopback_router(crate::daemon::server::build_test_daemon_state().await)
+    }
+
+    fn loopback_router(state: Arc<DaemonState>) -> Router {
+        // peer を指定しない test は loopback からの接続として扱う（明示した ConnectInfo が優先される）。
+        build_daemon_router(state).layer(axum::extract::connect_info::MockConnectInfo(
+            SocketAddr::from(([127, 0, 0, 1], 50000)),
+        ))
     }
 
     async fn route_status(uri: &str, method: &str) -> axum::http::StatusCode {
@@ -1264,6 +1295,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_is_refused_for_non_loopback_peers() {
+        use axum::extract::connect_info::ConnectInfo;
+        use tower::ServiceExt;
+        for (peer, refused) in [
+            ("127.0.0.1:50000", false),
+            ("[::1]:50000", false),
+            ("[::ffff:127.0.0.1]:50000", false),
+            ("192.168.1.9:50000", true),
+            ("[::ffff:192.168.1.9]:50000", true),
+            ("100.100.1.2:50000", true),
+            ("[2001:db8::1]:50000", true),
+        ] {
+            for (method, uri) in [("GET", "/api/health"), ("POST", "/api/shutdown")] {
+                let mut req = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut()
+                    .insert(ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+                let status = daemon_router().await.oneshot(req).await.unwrap().status();
+                assert_eq!(
+                    status == axum::http::StatusCode::FORBIDDEN,
+                    refused,
+                    "{peer} {uri}: {status}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn world_health_path_is_separate_from_registered_processes() {
         use tower::ServiceExt;
         let request = axum::http::Request::builder()
@@ -1336,7 +1398,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_router_keeps_update_check_only() {
-        let without_update = build_daemon_router(std::sync::Arc::new(
+        let without_update = loopback_router(std::sync::Arc::new(
             crate::daemon::server::DaemonState::new(),
         ));
         let (status, body) = route_json(

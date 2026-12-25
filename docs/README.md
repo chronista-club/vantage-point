@@ -54,8 +54,10 @@ repo・lane・session を起点に AI と協働する開発環境のドキュメ
 | [97-lanes-four-layers.md](design/97-lanes-four-layers.md) | 97. Lanes サイドバーの層 — 1×8 ピン / ATLASES / PROCs（Selected 展開）/ PAUSED |
 | [98-rrail-chains-luau-fsm.md](design/98-rrail-chains-luau-fsm.md) | 98. Chains — 明示 `.luau` の決定論的 FSM と R-Peek / Bottom Edge |
 | [99-vp-bokka.md](design/99-vp-bokka.md) | 99. 歩荷くん (`vp-bokka` / `Bokka Base`) — 常駐ローカル推論・役割管理・直置き荷揚げ |
-| [101-claude-live-settings.md](design/101-claude-live-settings.md) | 101. Claude Chat の無再起動設定変更とカタログ投影 |
+| [101-claude-live-settings.md](design/101-claude-live-settings.md) | 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP・状態と背景 Bash |
 | [102-drawio-board.md](design/102-drawio-board.md) | 102. draw.io（`.drawio`）対応 — R-Rail `Code` の XML 表示と Board の図版閲覧 |
+| [103-remote-world-auth.md](design/103-remote-world-auth.md) | 103. Remote World — LAN / Tailscale からの認証付き接続（`unison.auth`・`cert_sha256`・ペアリング） |
+| [104-vp-apple-couch-cockpit.md](design/104-vp-apple-couch-cockpit.md) | 104. iOS Couch Cockpit（`apps/vp-apple`）— ソファーから会話・決定・Board を回す |
 
 - [全設計の一覧](design/) — 上表以外の設計もここから辿れる。
 - [初期 architecture](design/01-architecture.md) は歴史資料。現行のプロセス境界は設計 44 / 45 を読む。

@@ -25,6 +25,10 @@ pub(crate) struct Script {
     pub config_after_model: Option<Vec<Value>>,
     pub reject_config: Option<String>,
     pub ignore_config: bool,
+    /// agy 1.6.4 と同じ能力（fork・追加の作業 root・添付）を名乗り、`session/fork` に `fork-1` を返す。
+    pub agy: bool,
+    /// `agy` の能力から画像だけを外す。
+    pub no_image: bool,
 }
 
 pub(crate) type Log = Arc<Mutex<Vec<(String, Value)>>>;
@@ -81,6 +85,17 @@ impl FakeAgent {
             );
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// `method` で届いた要求の params（届いた順）。
+    pub(crate) fn params_of(&self, method: &str) -> Vec<Value> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, params)| params.clone())
+            .collect()
     }
 
     pub(crate) fn methods(&self) -> Vec<String> {
@@ -208,6 +223,17 @@ async fn run(
                     .unwrap()
                     .push((request.method.to_string(), p.clone()));
                 let result = match &*request.method {
+                    "initialize" if script.agy => Ok(json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "promptCapabilities": {"image": !script.no_image, "audio": true, "embeddedContext": true},
+                            "sessionCapabilities": {"fork": {}, "close": {}, "additionalDirectories": {}},
+                            "_meta": {"antigravity": {"systemPrompt": {"append": true}}},
+                        },
+                    })),
+                    "session/fork" if script.agy => Ok(json!({"sessionId": "fork-1"})),
+                    "session/close" if script.agy => Ok(json!({})),
                     "initialize" => Ok(
                         json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}),
                     ),

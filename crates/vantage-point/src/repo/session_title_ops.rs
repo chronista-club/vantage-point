@@ -137,13 +137,15 @@ fn transient_handle(target: &LaneTarget, key: SessionKey, trace: bool) -> Sessio
     }
 }
 
-fn notify_projection(state: &RepoState) {
+/// 名前を保存した後の後始末: 投影を配り、稼働中の Claude にも渡す。
+async fn title_saved(state: &RepoState, addr: &LaneAddress, key: SessionKey) {
     if let Err(e) = state
         .system_event_tx
         .send(crate::repo::lane::SystemEvent::LanesProjectionChanged)
     {
         tracing::debug!("session_auto_title: 再投影の合図を送れず（購読者なし）: {e}");
     }
+    state.lane_pool.read().await.sync_claude_title(addr, key);
 }
 
 pub(crate) async fn handle_session_auto_title(
@@ -208,7 +210,7 @@ pub(crate) async fn handle_session_auto_title(
             _ => false,
         };
         if seeded {
-            notify_projection(state);
+            title_saved(state, &target.addr, key).await;
         }
         if let Some(snapshot) = watcher::snapshot_from_seed(&seed) {
             let handle: Arc<SessionTitleHandle> = if target.in_pool {
@@ -222,12 +224,13 @@ pub(crate) async fn handle_session_auto_title(
                 Arc::new(transient_handle(&target, key, true))
             };
             let state2 = Arc::clone(state);
+            let addr = target.addr.clone();
             tokio::spawn(async move {
                 let out = handle
                     .name_now_background(snapshot, "handoff の種まき")
                     .await;
                 if matches!(out, AutoTitleOutcome::Applied(_)) {
-                    notify_projection(&state2);
+                    title_saved(&state2, &addr, key).await;
                 }
             });
         }
@@ -248,7 +251,7 @@ pub(crate) async fn handle_session_auto_title(
         let handle = transient_handle(&target, key, false);
         return match handle.apply_proposed_title(&proposed, force, dry_run).await {
             AutoTitleOutcome::Applied(title) => {
-                notify_projection(state);
+                title_saved(state, &target.addr, key).await;
                 Ok(serde_json::json!({
                     "ok": true,
                     "lane": target.addr.canonical(),
@@ -343,7 +346,7 @@ pub(crate) async fn handle_session_auto_title(
     };
     match outcome {
         AutoTitleOutcome::Applied(title) => {
-            notify_projection(state);
+            title_saved(state, &target.addr, key).await;
             Ok(serde_json::json!({
                 "ok": true,
                 "lane": target.addr.canonical(),

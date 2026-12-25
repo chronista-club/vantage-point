@@ -1,8 +1,13 @@
 pub mod acp_config;
 pub mod acp_host;
 pub mod agy_settings;
+pub mod attachments;
 pub mod bokka_settings;
+pub mod claude_context;
+mod claude_queries;
 pub mod claude_settings;
+mod claude_shells;
+mod claude_title_sync;
 pub mod claude_translate;
 mod codex_async_questions;
 mod codex_question_session;
@@ -29,10 +34,14 @@ pub mod vpcode_host;
 pub mod vpcode_transcript;
 
 pub use acp_host::{AcpAgentHost, AcpConfigHandle, AcpEngine, AcpHostConfig};
+pub use attachments::{AttachmentSupport, FileInput, LoadedFile, SubmitMedia};
+pub use claude_context::{ClaudeContext, ContextCategory};
+pub(crate) use claude_shells::stopped_shell;
 pub use claude_translate::ClaudeTranslator;
 pub use codex_host::{CodexAgentHost, CodexRpcHostConfig};
-pub use engine::{ChatEngineSlot, ChatHost, EngineKind};
+pub use engine::{ChatEngineSlot, ChatHost, EngineKind, SubmitOrigin};
 pub use event::{ConversationEvent, PlanEntry, QuestionOption, QuestionSpec};
+pub(crate) use host::ContextLink;
 pub use host::{
     ClaudeConfigHandle, ClaudeHost, ClaudeHostConfig, ImageInput, InFlight, PermissionDecision,
 };

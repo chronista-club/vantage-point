@@ -58,6 +58,8 @@ pub(crate) struct UiState {
     /// lane ごとの「`+` から作って、まだ session 一覧に届いていない数」。届いた新しい session を
     /// Workspace が solo にするのに使う（外部 CLI で増えた session は solo にしない）。失敗したら減らす。
     pub(crate) pending_new_sessions: HashMap<String, usize>,
+    /// 会話の分岐の結果を待っている session（lane・session）。
+    pub(crate) forks_in_flight: std::collections::HashSet<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +168,7 @@ impl UiState {
             terminal_palette: TerminalPalette::default(),
             pending_new_tui_lanes: HashSet::new(),
             pending_new_sessions: HashMap::new(),
+            forks_in_flight: std::collections::HashSet::new(),
         }
     }
 

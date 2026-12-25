@@ -90,6 +90,7 @@ pub fn spawn_recovering_conversation_pump(
         recover,
         replay,
         None,
+        None,
     )
 }
 
@@ -106,18 +107,28 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     recover: Option<HistoryRecovery>,
     mut replay: Option<ReplayPort>,
     title_watcher: Option<Arc<SessionTitleHandle>>,
+    context: Option<crate::conversation::ContextLink>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     tokio::spawn(async move {
         let mut tap = replay_log.map(ReplayTap::new);
         let mut replaying = false;
         let mut attaching: Option<AttachFuture> = None;
+        let mut answered = replay.as_mut().and_then(|port| port.answered.take());
+        // 控えを配り直す engine（ACP）の未回答カード。Claude は host が持つ。
+        let mut cards = replay.is_some().then(OpenCards::default);
         loop {
             let received = tokio::select! {
                 // engine の出力を先に読む。控えに入らない event（`TurnCompleted` 等）は受け口の差し替えで落ち得るので、
                 // 下の後始末で turn の状態を合わせる。
                 biased;
                 received = rx.recv() => received,
+                request_id = next_answered(&mut answered) => {
+                    if let Some(cards) = cards.as_mut() {
+                        cards.answered.insert(request_id.clone());
+                    }
+                    Ok(ConversationEvent::PermissionCancelled { request_id })
+                }
                 request = next_replay_request(&mut replay), if attaching.is_none() => {
                     match (request, replay.as_mut()) {
                         (Some(()), Some(port)) => {
@@ -135,16 +146,30 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     }
                     let init = replay.as_ref().and_then(|port| port.source.session_init());
                     let in_flight = attached.as_ref().ok().map(|attached| attached.in_flight);
+                    if let (Ok(_), Some(cards)) = (&attached, cards.as_mut()) {
+                        // カードは控えに入らないので、受け口ごと捨てる前に読み残しから拾う。
+                        cards.drain(&mut rx);
+                    }
+                    let open = cards.as_ref().map(OpenCards::events).unwrap_or_default();
                     if let Some(next) =
-                        deliver_replay(&topic_router, &lane, session, init, attached).await
+                        deliver_replay(&topic_router, &lane, session, init, attached, open.clone()).await
                     {
                         rx = next;
                         replaying = false;
                         // 控えの真値に合わせる — 終わった turn を「実行中」のまま残すと idle の engine が寝かされない。
                         if let Some(in_flight) = in_flight {
-                            turn_active.store(in_flight, std::sync::atomic::Ordering::Relaxed);
+                            // 配ったカードは新しい受け口から来ても捨てるので、回答待ちはここで反映する。
+                            turn_active.store(
+                                in_flight || !open.is_empty(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             if !in_flight {
                                 settle_progress(&topic_router, &lane, session, generation);
+                            }
+                            for card in &open {
+                                topic_router
+                                    .conversation_progress
+                                    .observe_engine(&lane, session, generation, card);
                             }
                         }
                     }
@@ -156,16 +181,22 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     let Some(event) = sanitize_conversation_event(raw_event) else {
                         continue;
                     };
+                    if cards.as_mut().is_some_and(|cards| !cards.observe(&event)) {
+                        continue;
+                    }
                     topic_router
                         .conversation_progress
                         .observe_engine(&lane, session, generation, &event);
-                    activity.store(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    // ゲージの更新は会話の活動ではない（GUI を開き直しただけでも届く）。
+                    if !matches!(event, ConversationEvent::ContextUsage { .. }) {
+                        activity.store(
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     match &event {
                         ConversationEvent::ReplayStart => replaying = true,
                         ConversationEvent::ReplayEnd { .. } => replaying = false,
@@ -203,11 +234,19 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     if let Some(tap) = tap.as_mut() {
                         tap.on_event(&event);
                     }
+                    let context_breakdown = context
+                        .as_ref()
+                        .and_then(|link| link.snapshot())
+                        // 保持した値が先に進んでいたら添えない（その値の event が後から届く）。
+                        .filter(|latest| latest.event() == event)
+                        .map(|latest| latest.categories)
+                        .unwrap_or_default();
                     topic_router
                         .route(RepoMessage::ConversationEvent {
                             lane: lane.clone(),
                             session,
                             event,
+                            context_breakdown,
                         })
                         .await;
                 }
@@ -236,6 +275,69 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     })
 }
 
+/// 控えに入らない未回答カード。
+///
+/// 受け口を差し替えると、控えを取った後の event は古い受け口と新しい受け口の両方から届く。
+/// 配った要求・答えた要求の id で、2 度目を見分ける。
+#[derive(Default)]
+struct OpenCards {
+    open: Vec<(String, ConversationEvent)>,
+    answered: std::collections::HashSet<String>,
+}
+
+impl OpenCards {
+    /// 配らなくてよい event（もう配った要求・答えた要求）なら false。
+    fn observe(&mut self, event: &ConversationEvent) -> bool {
+        match event {
+            ConversationEvent::Question { request_id, .. }
+            | ConversationEvent::PermissionRequest { request_id, .. } => {
+                if self.answered.contains(request_id)
+                    || self.open.iter().any(|(id, _)| id == request_id)
+                {
+                    return false;
+                }
+                self.open.push((request_id.clone(), event.clone()));
+            }
+            ConversationEvent::PermissionCancelled { request_id } => {
+                self.open.retain(|(id, _)| id != request_id);
+            }
+            // ACP の host は turn を閉じる前に、答えていない要求をすべて取り消す。
+            ConversationEvent::TurnCompleted { .. } | ConversationEvent::EngineExited { .. } => {
+                self.open.clear();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn drain(&mut self, rx: &mut broadcast::Receiver<ConversationEvent>) {
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    self.observe(&event);
+                }
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn events(&self) -> Vec<ConversationEvent> {
+        self.open.iter().map(|(_, event)| event.clone()).collect()
+    }
+}
+
+async fn next_answered(
+    answered: &mut Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+) -> String {
+    if let Some(rx) = answered
+        && let Some(request_id) = rx.recv().await
+    {
+        return request_id;
+    }
+    std::future::pending().await
+}
+
 async fn next_replay_request(replay: &mut Option<ReplayPort>) -> Option<()> {
     match replay {
         Some(port) => port.requests.recv().await,
@@ -258,6 +360,7 @@ async fn deliver_replay(
     session: crate::lane::session_registry::SessionKey,
     session_init: Option<ConversationEvent>,
     attached: Result<ReplayAttach, String>,
+    open_cards: Vec<ConversationEvent>,
 ) -> Option<broadcast::Receiver<ConversationEvent>> {
     let ReplayAttach {
         events,
@@ -273,7 +376,8 @@ async fn deliver_replay(
             return None;
         }
     };
-    let batch = replay_batch(session_init, events, in_flight, truncated);
+    let mut batch = replay_batch(session_init, events, in_flight, truncated);
+    batch.extend(open_cards);
     let batch_events = batch.len();
     let router = Arc::clone(topic_router);
     let target = lane.to_string();
@@ -284,6 +388,7 @@ async fn deliver_replay(
                     lane: target.clone(),
                     session,
                     event,
+                    context_breakdown: Vec::new(),
                 })
                 .await;
         }
@@ -423,6 +528,8 @@ impl ReplayTap {
 }
 
 /// `SessionInit` は eager resume で live 再発火するので記録しない（二重化）。replay マーカーも記録すると二重 clear になる。
+/// 今だけの表示（`NowLine` / `EngineStatus` / `ThinkingTokens` / `TurnOutcome` / `ShellTask` など）も記録しない。
+/// 再生すると、終わったことを今のこととして見せる。
 fn tap_event(base: &Path, tap: &ReplayLogTap, pending: &mut String, event: &ConversationEvent) {
     match event {
         ConversationEvent::MessageChunk { text } => pending.push_str(text),
@@ -552,6 +659,37 @@ mod tests {
         assert!(!active.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    /// GUI を開き直すと Context を取り直す。それを会話の活動に数えると、止まった lane が動いて見える。
+    #[tokio::test]
+    async fn context_usage_is_not_conversation_activity() {
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut events) = router
+            .subscribe("repo/conversation/data/vp~root/event")
+            .await;
+        let (tx, rx) = broadcast::channel(16);
+        let activity = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let _pump = spawn_lane_conversation_pump(
+            "vp/root".into(),
+            1,
+            rx,
+            router,
+            None,
+            Arc::clone(&activity),
+            Default::default(),
+        );
+        tx.send(ConversationEvent::ContextUsage {
+            context_tokens: 1,
+            context_window: 2,
+            turn_usage: None,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(activity.load(std::sync::atomic::Ordering::Relaxed), 7);
+    }
+
     #[tokio::test]
     async fn test_pump_routes_conversation_event_to_per_lane_topic() {
         let router = Arc::new(TopicRouter::new());
@@ -597,6 +735,7 @@ mod tests {
                 lane,
                 session,
                 event,
+                ..
             } => {
                 assert_eq!(lane, "vp/root");
                 assert_eq!(session, 2, "session は message の別 field で運ぶ");
@@ -812,6 +951,15 @@ mod tests {
                 message: "transient".to_string(),
             },
         );
+        for volatile in [
+            serde_json::json!({"kind": "engine_status", "status": "requesting"}),
+            serde_json::json!({"kind": "thinking_tokens", "estimated_tokens": 9}),
+            serde_json::json!({"kind": "turn_outcome", "duration_ms": 5}),
+            serde_json::json!({"kind": "shell_task", "task_id": "b1", "status": "running"}),
+        ] {
+            let event = serde_json::from_value(volatile).unwrap();
+            tap_event(tmp.path(), &tap, &mut pending, &event);
+        }
         assert!(
             replay_log::load_in(tmp.path(), "vp", "root").is_empty(),
             "記録対象が来るまで何も書かれない"
@@ -897,6 +1045,7 @@ mod tests {
                 session_key: 1,
                 session_id: Some("sess-1".into()),
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -1000,6 +1149,7 @@ mod tests {
                 session_key: 1,
                 session_id: Some("sess-1".into()),
                 config_intent: vec![("mode".into(), "plan".into())],
+                additional_directories: Vec::new(),
             },
             connector,
         )
@@ -1063,6 +1213,191 @@ mod tests {
         );
     }
 
+    /// 控えを取った後の event は、古い受け口と新しい受け口の両方から届く。
+    #[test]
+    fn cards_seen_on_both_sides_of_the_swap_are_delivered_once() {
+        let ask = |id: &str| ConversationEvent::Question {
+            request_id: id.into(),
+            questions: Vec::new(),
+        };
+        let cancel = |id: &str| ConversationEvent::PermissionCancelled {
+            request_id: id.into(),
+        };
+        let (tx, mut old) = broadcast::channel(8);
+        let mut cards = OpenCards::default();
+        assert!(cards.observe(&ask("q1")));
+        assert!(!cards.observe(&ask("q1")), "配った要求の 2 度目");
+
+        for event in [ask("q2"), ask("q3"), cancel("q3")] {
+            tx.send(event).unwrap();
+        }
+        cards.drain(&mut old);
+        assert_eq!(cards.events(), [ask("q1"), ask("q2")]);
+        assert!(!cards.observe(&ask("q2")), "replay で配った要求の 2 度目");
+
+        cards.answered.insert("q1".into());
+        assert!(cards.observe(&cancel("q1")));
+        assert!(!cards.observe(&ask("q1")), "答えた要求は戻さない");
+        assert_eq!(cards.events(), [ask("q2")]);
+    }
+
+    #[tokio::test]
+    async fn card_left_unread_at_the_swap_is_delivered_and_an_answered_one_stays_closed() {
+        use crate::conversation::progress::ProgressPhase;
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let source = FakeSource::new(None);
+        let (requester, requests) = ReplayRequester::channel();
+        let (answered, answered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _pump = spawn_recovering_conversation_pump(
+            "vp/root".into(),
+            2,
+            source.tx.subscribe(),
+            router.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            turn_active.clone(),
+            None,
+            Some(ReplayPort {
+                source: source.clone(),
+                requests,
+                answered: Some(answered_rx),
+            }),
+        );
+        let question = ConversationEvent::Question {
+            request_id: "q1".into(),
+            questions: Vec::new(),
+        };
+        // 古い受け口に残ったまま捨てられる位置に置く。
+        *source.just_before_snapshot.lock().unwrap() = Some(question.clone());
+        source
+            .in_flight
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(requester.request());
+        assert_eq!(next_event(&mut topic).await, ConversationEvent::ReplayStart);
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { in_flight: false }
+        );
+        assert_eq!(next_event(&mut topic).await, question);
+
+        // 差し替えの後始末を待つ目印。turn の状態を動かさない event を使う。
+        let marker = ConversationEvent::Notice {
+            message: "marker".into(),
+        };
+        source.emit(marker.clone());
+        assert_eq!(next_event(&mut topic).await, marker);
+        assert_eq!(
+            router
+                .conversation_progress
+                .view("vp/root", 2)
+                .map(|v| v.phase),
+            Some(ProgressPhase::Requesting),
+            "配ったカードは回答待ちとして数える"
+        );
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+
+        answered.send("q1".into()).unwrap();
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::PermissionCancelled {
+                request_id: "q1".into()
+            }
+        );
+        // 新しい受け口に残っていた写し。
+        source.emit(question);
+        source.emit(chunk("b"));
+        assert_eq!(next_event(&mut topic).await, chunk("b"));
+    }
+
+    #[tokio::test]
+    async fn unanswered_acp_question_is_redelivered_until_it_is_answered() {
+        let _state = crate::test_env::state_dir_async().await;
+        let (agent, connector) = FakeAgent::new(Script::default());
+        let host = AcpAgentHost::spawn_with(
+            AcpHostConfig {
+                engine: AcpEngine::Agy,
+                cwd: "/tmp/vp-acp".into(),
+                repo: "vptest-acp-card".into(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                session_id: None,
+                config_intent: Vec::new(),
+                additional_directories: Vec::new(),
+            },
+            connector,
+        )
+        .expect("起動");
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let _pump = spawn_recovering_conversation_pump(
+            "vp/root".into(),
+            2,
+            host.subscribe(),
+            router.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            None,
+            host.take_replay_port(),
+        );
+        host.submit("ask").await.expect("submit");
+        agent.wait_for("session/prompt").await;
+        for name in ["first", "second"] {
+            agent.elicit(serde_json::json!({
+                "mode": "form", "message": name,
+                "requestedSchema": {"type": "object", "properties": {
+                    name: {"type": "string", "enum": ["red", "blue"]}
+                }}
+            }));
+        }
+        let mut questions = Vec::new();
+        while questions.len() < 2 {
+            let event = next_event(&mut topic).await;
+            if matches!(event, ConversationEvent::Question { .. }) {
+                questions.push(event);
+            }
+        }
+
+        assert!(host.request_replay());
+        while !matches!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { .. }
+        ) {}
+        assert_eq!(next_event(&mut topic).await, questions[0]);
+        assert_eq!(next_event(&mut topic).await, questions[1]);
+
+        let ConversationEvent::Question { request_id, .. } = &questions[0] else {
+            unreachable!()
+        };
+        host.respond_permission(
+            request_id,
+            crate::conversation::PermissionDecision::Allow { answers: None },
+        )
+        .await
+        .expect("回答");
+        assert_eq!(
+            next_event(&mut topic).await,
+            ConversationEvent::PermissionCancelled {
+                request_id: request_id.clone()
+            },
+            "ほかの client のカードを閉じる"
+        );
+
+        assert!(host.request_replay());
+        while !matches!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { .. }
+        ) {}
+        assert_eq!(
+            next_event(&mut topic).await,
+            questions[1],
+            "回答済みは配らない"
+        );
+    }
+
     struct FakeSource {
         tx: broadcast::Sender<ConversationEvent>,
         history: Arc<std::sync::Mutex<Vec<ConversationEvent>>>,
@@ -1093,7 +1428,10 @@ mod tests {
         event: ConversationEvent,
     ) {
         let mut history = history.lock().unwrap();
-        history.push(event.clone());
+        // 本物の控えと同じく、カードは入れない。
+        if !matches!(event, ConversationEvent::Question { .. }) {
+            history.push(event.clone());
+        }
         let _ = tx.send(event);
     }
 
@@ -1144,7 +1482,7 @@ mod tests {
         let attached = source.attach().await;
         let router_for_task = router.clone();
         let delivering = tokio::spawn(async move {
-            deliver_replay(&router_for_task, "vp/root", 2, None, attached).await
+            deliver_replay(&router_for_task, "vp/root", 2, None, attached, Vec::new()).await
         });
         tokio::task::yield_now().await;
         delivering.abort();
@@ -1180,6 +1518,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         assert!(requester.request());
@@ -1219,6 +1558,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         let mut starts = 0;
@@ -1253,6 +1593,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         assert!(requester.request());
@@ -1293,6 +1634,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         source.emit(chunk("a"));
@@ -1360,6 +1702,7 @@ mod tests {
             Some(ReplayPort {
                 source: source.clone(),
                 requests,
+                answered: None,
             }),
         );
         let mut screen = Screen::default();
@@ -1568,6 +1911,7 @@ mod tests {
             None,
             None,
             Some(watcher),
+            None,
         );
 
         // 1. Replay 中のイベントは完全に無視されること

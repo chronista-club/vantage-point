@@ -397,6 +397,7 @@ mod tests {
             event: crate::conversation::ConversationEvent::MessageChunk {
                 text: "hi".to_string(),
             },
+            context_breakdown: Vec::new(),
         };
         let topic = TopicRouter::message_to_topic(&msg);
         assert_eq!(topic, "repo/conversation/data/vp~sub~foo/event");

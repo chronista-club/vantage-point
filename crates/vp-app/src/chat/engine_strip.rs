@@ -4,7 +4,7 @@
 //!   実行中だけ、エリア上縁を 1 本の淡い光が左端から右端へ横切る（[`render_composer_sweep_band`]）
 //! - 左に Context スピードメーター（下部の欠けた 270° ドーナツの 2 層の弧 + `{pct}%`、70% / 85% で色が変わる）
 //! - その右に Agent アイコンと、engine の設定を地トーンの常時チップで並べる
-//!   （Claude / VP Code: Model / Effort / Permission、Codex: Model / Effort / Permissions、
+//!   （Claude / VP Code: Model / Effort / Permission、Claude はさらに Style / MCP、Codex: Model / Effort / Permissions、
 //!   ACP: 動的 options、候補が未着なら読み取り専用ラベル）
 //! - チップを押すとその場で上向きに選択肢が開き、1 クリックで適用して閉じる。Codex の
 //!   `full-access` は確認を挟む
@@ -17,8 +17,8 @@ use creo_ui_gpui::{
     SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, div,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, div,
 };
 use serde_json::Value;
 
@@ -113,12 +113,13 @@ pub(crate) enum EngineChipApply {
         opt_id: String,
         snapshot: Vec<AcpConfigOption>,
     },
-    ClaudeModel {
+    /// Claude の保存済み設定のうち `key` だけを変える。
+    Claude {
+        key: &'static str,
         settings: Option<Value>,
     },
-    ClaudeEffort {
-        settings: Option<Value>,
-    },
+    /// 選択肢でなく MCP パネルを開く。
+    ClaudeMcp,
     VpcodeModel,
     /// Claude / VP Code の permission mode。
     Permission,
@@ -158,7 +159,7 @@ impl EngineChip {
     pub(crate) fn is_interactive(&self) -> bool {
         match self.apply {
             EngineChipApply::ReadOnly => false,
-            EngineChipApply::CodexLoadPermissions { .. } => true,
+            EngineChipApply::CodexLoadPermissions { .. } | EngineChipApply::ClaudeMcp => true,
             _ => !self.options.is_empty(),
         }
     }
@@ -280,7 +281,8 @@ pub(crate) fn build_engine_strip(
                 apply: if agent == "vpcode" {
                     EngineChipApply::VpcodeModel
                 } else {
-                    EngineChipApply::ClaudeModel {
+                    EngineChipApply::Claude {
+                        key: "model",
                         settings: entry.settings.clone(),
                     }
                 },
@@ -299,7 +301,27 @@ pub(crate) fn build_engine_strip(
                 current: label_for(&options, &current_value),
                 current_value: Some(current_value),
                 options,
-                apply: EngineChipApply::ClaudeEffort {
+                apply: EngineChipApply::Claude {
+                    key: "effort",
+                    settings: entry.settings.clone(),
+                },
+            });
+        }
+        if !entry.output_style_choices.is_empty() && agent == "claude" {
+            let options: Vec<EngineChipOption> = entry
+                .output_style_choices
+                .iter()
+                .map(|c| EngineChipOption::new(c.value.clone(), c.label.clone()))
+                .collect();
+            let current_value = setting("output_style");
+            model.chips.push(EngineChip {
+                id: "output-style".into(),
+                title: "Style".into(),
+                current: label_for(&options, &current_value),
+                current_value: Some(current_value),
+                options,
+                apply: EngineChipApply::Claude {
+                    key: "output_style",
                     settings: entry.settings.clone(),
                 },
             });
@@ -474,6 +496,17 @@ pub(crate) fn build_engine_strip(
     model
 }
 
+fn mcp_chip(state: &super::mcp_panel::McpPaneState) -> EngineChip {
+    EngineChip {
+        id: "mcp".into(),
+        title: "MCP".into(),
+        current: state.summary(),
+        current_value: None,
+        options: Vec::new(),
+        apply: EngineChipApply::ClaudeMcp,
+    }
+}
+
 /// Codex の permission で、適用前に確認を挟む選択肢か。
 #[must_use]
 pub(crate) fn codex_permission_needs_confirmation(choice_id: &str) -> bool {
@@ -511,12 +544,8 @@ pub(crate) fn apply_engine_chip(
                 shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
             }
         }
-        EngineChipApply::ClaudeModel { settings } => {
-            let payload = build_claude_settings_payload(settings.as_ref(), Some(Some(value)), None);
-            shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
-        }
-        EngineChipApply::ClaudeEffort { settings } => {
-            let payload = build_claude_settings_payload(settings.as_ref(), None, Some(Some(value)));
+        EngineChipApply::Claude { key, settings } => {
+            let payload = build_claude_settings_payload(settings.as_ref(), key, value);
             shell.set_conversation_settings(lane_owned, session_key, payload, None, cx);
         }
         EngineChipApply::VpcodeModel => {
@@ -561,7 +590,7 @@ pub(crate) fn apply_engine_chip(
                 cx,
             );
         }
-        EngineChipApply::ReadOnly => {}
+        EngineChipApply::ClaudeMcp | EngineChipApply::ReadOnly => {}
     }
 }
 
@@ -638,6 +667,9 @@ fn render_chip(
         {
             None
         } else {
+            if matches!(apply, EngineChipApply::ClaudeMcp) {
+                shell.load_mcp_status(&lane_owned, session_key, cx);
+            }
             Some(key)
         };
         cx.notify();
@@ -808,6 +840,97 @@ pub(crate) fn render_composer_sweep_band(
     )
 }
 
+/// `1048576` → `1,048,576`。
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 内訳の 1 行。知らない項目は engine の表示名のまま出す。
+fn context_category_line(c: &crate::chat::model::ContextCategory, window: u64) -> String {
+    let label = match c.id.as_str() {
+        "system_prompt" => "システムプロンプト",
+        "system_tools" => "ツール",
+        "mcp_tools" => "MCP ツール",
+        "mcp_instructions" => "MCP の説明",
+        "custom_agents" => "カスタムエージェント",
+        "memory_files" => "メモリファイル",
+        "skills" => "スキル",
+        "messages" => "会話",
+        "autocompact_buffer" => "自動圧縮の予約",
+        "free_space" => "空き",
+        "system_tools_deferred" => "ツール",
+        "mcp_tools_deferred" => "MCP ツール",
+        _ => c.name.as_str(),
+    };
+    let tokens = group_digits(c.tokens);
+    if c.kind == "deferred" {
+        return format!("{label} {tokens}（未ロード・合計外）");
+    }
+    let pct = c.tokens as f64 / window.max(1) as f64 * 100.0;
+    format!("{label} {tokens}（{pct:.1}%）")
+}
+
+/// Context メーターの hover に出す行。内訳は engine が報告した項目だけ。
+fn context_detail_lines(chat: &ChatState) -> Vec<String> {
+    let (Some(tokens), Some(window)) = (chat.context_tokens, chat.context_window) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!(
+        "Context {} / {} tokens",
+        group_digits(tokens),
+        group_digits(window)
+    )];
+    if let Some(usage) = &chat.turn_usage {
+        lines.extend(
+            [
+                ("入力", usage.input_tokens),
+                ("出力", usage.output_tokens),
+                ("思考", usage.thought_tokens),
+                ("キャッシュ読取", usage.cached_read_tokens),
+            ]
+            .into_iter()
+            .filter_map(|(label, n)| n.map(|n| format!("{label} {}", group_digits(n)))),
+        );
+    }
+    lines.extend(
+        chat.context_breakdown
+            .iter()
+            .filter(|c| c.tokens > 0)
+            .map(|c| context_category_line(c, window)),
+    );
+    lines
+}
+
+struct ContextDetails(Vec<String>);
+
+impl gpui::Render for ContextDetails {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.creo_theme_for_window(window);
+        div()
+            .flex()
+            .flex_col()
+            .gap(logical_px(2.0))
+            .px(logical_px(6.0))
+            .py(logical_px(3.0))
+            .rounded(logical_px(tokens::RADIUS_XS))
+            .bg(to_rgba(theme.surface_surface))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border))
+            .shadow_sm()
+            .text_size(logical_px(10.5))
+            .text_color(to_rgba(theme.text_primary))
+            .children(self.0.iter().cloned().map(SharedString::from))
+    }
+}
+
 /// Composer 直上の Engine Control Strip（固定エリアの背景は呼び出し側が敷く）。
 pub(crate) fn render_engine_strip(
     shell: &VpShell,
@@ -818,7 +941,16 @@ pub(crate) fn render_engine_strip(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let theme = shell.creo_theme(cx);
-    let model = build_engine_strip(entry, chat);
+    let mut model = build_engine_strip(entry, chat);
+    let mcp = shell
+        .chat_ui
+        .mcp_panes
+        .get(&(lane.to_string(), session_key))
+        .cloned()
+        .unwrap_or_default();
+    if model.agent == "claude" {
+        model.chips.push(mcp_chip(&mcp));
+    }
 
     let mut row = div()
         .w_full()
@@ -834,9 +966,14 @@ pub(crate) fn render_engine_strip(
             ContextGaugeTone::Elevated => to_rgba(theme.semantic_warning),
             ContextGaugeTone::Critical => to_rgba(theme.semantic_error),
         };
+        let details = context_detail_lines(chat);
         row = row.child(
             div()
                 .id(SharedString::from(format!("engine-ctx-{session_key}")))
+                .tooltip(move |_window, cx| {
+                    let details = details.clone();
+                    cx.new(|_| ContextDetails(details)).into()
+                })
                 .role(Role::Meter)
                 .aria_label(SharedString::from(format!("Context {pct}%")))
                 .flex_shrink_0()
@@ -902,7 +1039,11 @@ pub(crate) fn render_engine_strip(
         .gap(logical_px(2.0));
 
     if let Some(chip) = open_chip {
-        strip = strip.child(render_chip_picker(chip, lane, session_key, &theme, cx));
+        strip = strip.child(if matches!(chip.apply, EngineChipApply::ClaudeMcp) {
+            super::mcp_panel::render_mcp_panel(&mcp, lane, session_key, &theme, cx)
+        } else {
+            render_chip_picker(chip, lane, session_key, &theme, cx)
+        });
     }
     if let Some((p_lane, p_sess, p_tid)) = shell.chat_ui.pending_codex_full_access.as_ref()
         && p_lane == lane
@@ -939,6 +1080,58 @@ mod tests {
     }
 
     #[test]
+    fn context_details_list_only_the_reported_breakdown() {
+        let mut chat = ChatState::new();
+        assert!(context_detail_lines(&chat).is_empty());
+        chat.context_tokens = Some(999);
+        chat.context_window = Some(1_048_576);
+        assert_eq!(
+            context_detail_lines(&chat),
+            ["Context 999 / 1,048,576 tokens"]
+        );
+        chat.turn_usage = Some(crate::chat::model::TurnUsage {
+            input_tokens: Some(11_000),
+            cached_read_tokens: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            context_detail_lines(&chat),
+            [
+                "Context 999 / 1,048,576 tokens",
+                "入力 11,000",
+                "キャッシュ読取 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn context_details_show_the_category_breakdown() {
+        let mut chat = ChatState::new();
+        chat.fold_event(&serde_json::json!({
+            "kind": "context_usage", "context_tokens": 162_542, "context_window": 1_000_000,
+            "context_breakdown": [
+                {"id": "system_prompt", "name": "System prompt", "tokens": 5_747, "kind": "used"},
+                {"id": "mcp_tools_deferred", "name": "MCP tools (deferred)", "tokens": 224, "kind": "deferred"},
+                {"id": "messages", "name": "Messages", "tokens": 144_603, "kind": "used"},
+                {"id": "brand_new", "name": "Brand new", "tokens": 500, "kind": "used"},
+                {"id": "skills", "name": "Skills", "tokens": 0, "kind": "used"},
+                {"id": "free_space", "name": "Free space", "tokens": 804_458, "kind": "free"}
+            ]
+        }));
+        assert_eq!(
+            context_detail_lines(&chat),
+            [
+                "Context 162,542 / 1,000,000 tokens",
+                "システムプロンプト 5,747（0.6%）",
+                "MCP ツール 224（未ロード・合計外）",
+                "会話 144,603（14.5%）",
+                "Brand new 500（0.1%）",
+                "空き 804,458（80.4%）"
+            ]
+        );
+    }
+
+    #[test]
     fn context_gauge_tone_switches_at_70_and_85_percent() {
         assert_eq!(context_gauge_tone(0), ContextGaugeTone::Normal);
         assert_eq!(context_gauge_tone(69), ContextGaugeTone::Normal);
@@ -966,9 +1159,26 @@ mod tests {
         assert!(m.chips.iter().all(EngineChip::is_interactive));
         assert!(matches!(
             m.chips[0].apply,
-            EngineChipApply::ClaudeModel { .. }
+            EngineChipApply::Claude { key: "model", .. }
         ));
         assert!(matches!(m.chips[2].apply, EngineChipApply::Permission));
+    }
+
+    #[test]
+    fn claude_style_chip_shows_the_inherited_style_until_one_is_chosen() {
+        let mut e = entry("claude");
+        e.output_style_choices = choices(&[
+            ("", "Default (Explanatory)"),
+            ("default", "Standard"),
+            ("Concise", "Concise"),
+        ]);
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(ids(&m), ["output-style"]);
+        assert_eq!(m.chips[0].current, "Default (Explanatory)");
+        e.settings = Some(serde_json::json!({ "claude": { "output_style": "Concise" } }));
+        let m = build_engine_strip(Some(&e), &ChatState::default());
+        assert_eq!(m.chips[0].current, "Concise");
+        assert!(mcp_chip(&Default::default()).is_interactive());
     }
 
     #[test]

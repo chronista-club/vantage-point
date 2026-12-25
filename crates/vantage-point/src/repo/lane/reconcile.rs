@@ -368,6 +368,7 @@ mod tests {
                 session_key: key,
                 session_id: None,
                 config_intent: Vec::new(),
+                additional_directories: Vec::new(),
             },
             connector,
         )

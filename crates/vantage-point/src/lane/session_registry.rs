@@ -266,6 +266,10 @@ pub struct SessionEntry {
     /// session 名の由来。旧 JSON で `title: Some(_)` かつ本欄が `None` の場合は実効 `Manual` とみなす。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_origin: Option<TitleOrigin>,
+    /// engine が最後に送ってきた題（agy の `session_info_update`。`Manual` で採用しなかった分も含む）。
+    /// engine は会話を開くたびに同じ題を送り直すので、これと同じなら新しい題とはみなさず、その後に付いた新しい自動タイトルを巻き戻さない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -325,6 +329,7 @@ impl SessionRegistry {
                 last_response: None,
                 title: None,
                 title_origin: None,
+                engine_title: None,
             }],
         }
     }
@@ -640,6 +645,42 @@ pub fn create_in(
     mode: SessionMode,
     focus: bool,
 ) -> std::io::Result<SessionKey> {
+    create_with_conversation_in(
+        base,
+        repo,
+        lane,
+        default_agent,
+        agent,
+        mode,
+        focus,
+        None,
+        None,
+    )
+}
+
+/// 会話 id と設定を持った session を 1 回の保存で作る。
+///
+/// 作ってから会話 id を書くと、その間に engine が起きて新規の会話を始め、id を上書きし得る。
+#[allow(clippy::too_many_arguments)]
+pub fn create_with_conversation_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    agent: &str,
+    mode: SessionMode,
+    focus: bool,
+    conversation: Option<&str>,
+    settings: Option<EngineSettings>,
+) -> std::io::Result<SessionKey> {
+    if let Some(id) = conversation
+        && !is_valid_conversation(agent, id)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("会話 id の形式が違います（agent={agent}, id={id}）"),
+        ));
+    }
     let _guard = mutation_guard();
     let mut reg = load_in_locked(base, repo, lane, default_agent);
     let id = mint_unique_session_id_in(base, &reg);
@@ -650,11 +691,12 @@ pub fn create_in(
         key,
         agent: agent.to_string(),
         mode,
-        conversation: None,
-        settings: None,
+        conversation: conversation.map(str::to_string),
+        settings,
         last_response: None,
         title: None,
         title_origin: None,
+        engine_title: None,
     });
     if focus {
         reg.focused = key;
@@ -686,6 +728,7 @@ pub fn create_root_in(
         last_response: None,
         title: None,
         title_origin: None,
+        engine_title: None,
     });
     reg.focused = key;
     reg.root = key;
@@ -1283,6 +1326,54 @@ pub fn set_title(
     )
 }
 
+/// engine 側で付いた名前（Claude の `/rename` など）を取り込む。人が付けた名前なので `Manual`。
+/// 同じ名前なら由来も変えない（`Auto` を `Manual` に変えると自動命名が止まる）。
+/// 消えた lane の registry を作り直さないよう、file が無ければ何もしない。変更した時だけ `Ok(true)`。
+pub fn adopt_engine_title_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    let Some(title) = normalize_session_title(Some(title)) else {
+        return Ok(false);
+    };
+    let _guard = mutation_guard();
+    if !exists_in(base, repo, lane) {
+        return Ok(false);
+    }
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
+        return Ok(false);
+    };
+    if entry.title.as_deref() == Some(title.as_str()) {
+        return Ok(false);
+    }
+    entry.title = Some(title);
+    entry.title_origin = Some(TitleOrigin::Manual);
+    save_in(base, repo, lane, &reg)?;
+    Ok(true)
+}
+
+pub fn adopt_engine_title(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    adopt_engine_title_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        session,
+        title,
+    )
+}
+
 /// 裏自動命名専用の更新入口。`mutation_guard()` 内で最新の `entry` を検証し、
 /// 無題または `TitleOrigin::Auto` のときだけ保存する（`Manual` や旧 JSON タイトルは絶対に上書きしない）。
 /// 保存が発生したときのみ `Ok(true)`（同値・保護・不在・空入力は `Ok(false)`）。
@@ -1329,6 +1420,44 @@ pub fn set_auto_title_checked_in(
     entry.title_origin = Some(TitleOrigin::Auto);
     save_in(base, repo, lane, &reg)?;
     Ok(true)
+}
+
+/// engine が付けた題を自動タイトルの枠に採用する。`Manual` は上書きしない。
+/// 前に届いた題の送り直しは、無題に戻っている時だけ採用する（[`SessionEntry::engine_title`]）。
+/// 表示名が変わった時だけ `Ok(true)`。
+pub fn set_engine_title_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    session: SessionKey,
+    title: &str,
+) -> std::io::Result<bool> {
+    let Some(normalized) = normalize_session_title(Some(title)) else {
+        return Ok(false);
+    };
+    let _guard = mutation_guard();
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == session) else {
+        return Ok(false);
+    };
+    let origin = entry.effective_title_origin();
+    let restated = entry.engine_title.as_deref() == Some(normalized.as_str());
+    if origin.is_some() && restated {
+        return Ok(false);
+    }
+    if origin == Some(TitleOrigin::Manual) {
+        // 採用しなくても、届いたことは残す（後で自動名に替わった時、送り直しを新しい題と取り違えない）。
+        entry.engine_title = Some(normalized);
+        save_in(base, repo, lane, &reg)?;
+        return Ok(false);
+    }
+    let changed = entry.title.as_deref() != Some(normalized.as_str());
+    entry.title = Some(normalized.clone());
+    entry.title_origin = Some(TitleOrigin::Auto);
+    entry.engine_title = Some(normalized);
+    save_in(base, repo, lane, &reg)?;
+    Ok(changed)
 }
 
 /// 明示の `vp lane rename --auto --force` 専用。人が自分で頼んだ時だけ `Manual` も `Auto` で上書きする
@@ -1906,6 +2035,35 @@ mod tests {
     }
 
     #[test]
+    fn create_with_conversation_saves_both_at_once_and_rejects_a_bad_id() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let create = |id: &str| {
+            create_with_conversation_in(
+                tmp.path(),
+                "vp",
+                "lead",
+                "claude",
+                "agy",
+                SessionMode::Gui,
+                true,
+                Some(id),
+                None,
+            )
+        };
+        let key = create("fork-1").expect("作れる");
+        let reg = load_in(tmp.path(), "vp", "lead", "claude");
+        let entry = reg.sessions.iter().find(|s| s.key == key).unwrap();
+        assert_eq!(entry.conversation.as_deref(), Some("fork-1"));
+        assert_eq!((reg.focused, entry.agent.as_str()), (key, "agy"));
+        assert!(create("../x").is_err());
+        assert_eq!(
+            load_in(tmp.path(), "vp", "lead", "claude").sessions.len(),
+            reg.sessions.len(),
+            "形の違う id では session を作らない"
+        );
+    }
+
+    #[test]
     fn set_settings_rejects_engine_mismatch() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let key = create_in(
@@ -2042,6 +2200,7 @@ mod tests {
                     last_response: None,
                     title: None,
                     title_origin: None,
+                    engine_title: None,
                 }],
             }
         );
@@ -2896,6 +3055,46 @@ mod tests {
     }
 
     #[test]
+    fn engine_title_fills_the_auto_slot_without_undoing_later_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path();
+        let adopt = |title: &str| set_engine_title_in(base, "vp", "t", "agy", 1, title).unwrap();
+        let title = || {
+            let entry = load_in(base, "vp", "t", "agy").sessions.remove(0);
+            (entry.title.clone(), entry.effective_title_origin())
+        };
+        let auto = |t: &str| (Some(t.to_string()), Some(TitleOrigin::Auto));
+
+        assert!(adopt("engine の題"));
+        assert_eq!(title(), auto("engine の題"));
+        assert!(!adopt("engine の題"), "同じ題は通知しない");
+
+        // 話題追従で付いた新しい名前を、会話を開き直した時の送り直しで戻さない。
+        assert!(set_auto_title_in(base, "vp", "t", "agy", 1, "話題追従の題").unwrap());
+        assert!(!adopt("engine の題"));
+        assert_eq!(title(), auto("話題追従の題"));
+        assert!(adopt("engine の新しい題"));
+        assert_eq!(title(), auto("engine の新しい題"));
+
+        // 人が付けた名前は守り、消して無題に戻したら同じ題でも採用する。
+        set_title_in(base, "vp", "t", "agy", Some(1), Some("手動名")).unwrap();
+        assert!(!adopt("engine の別の題"));
+        assert_eq!(title(), (Some("手動名".into()), Some(TitleOrigin::Manual)));
+        set_title_in(base, "vp", "t", "agy", Some(1), None).unwrap();
+        assert!(adopt("engine の新しい題"));
+
+        // 手動名の間に届いた題も見たことにする: 後で自動名に替わっても、送り直しで戻さない。
+        set_title_in(base, "vp", "t", "agy", Some(1), Some("手動名")).unwrap();
+        assert!(!adopt("手動の間の題"));
+        assert!(set_auto_title_forced_in(base, "vp", "t", "agy", 1, "付け直した題").unwrap());
+        assert!(!adopt("手動の間の題"));
+        assert_eq!(title(), auto("付け直した題"));
+
+        assert!(!adopt("  "));
+        assert!(!set_engine_title_in(base, "vp", "t", "agy", 9, "不在").unwrap());
+    }
+
+    #[test]
     fn forced_auto_title_overrides_manual_only_when_explicitly_requested() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path();
@@ -2910,6 +3109,27 @@ mod tests {
         assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 1, "明示の自動名").unwrap());
         assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 9, "不在").unwrap());
         assert!(!set_auto_title_forced_in(base, "vp", "t", "claude", 1, "  ").unwrap());
+    }
+
+    #[test]
+    fn adopt_engine_title_keeps_origin_on_same_name_and_never_creates_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        assert!(!adopt_engine_title_in(base, "vp", "t", "claude", 1, "名前").unwrap());
+        assert!(
+            !exists_in(base, "vp", "t"),
+            "消えた lane の file を作らない"
+        );
+
+        assert!(set_auto_title_in(base, "vp", "t", "claude", 1, "自動名").unwrap());
+        assert!(!adopt_engine_title_in(base, "vp", "t", "claude", 1, " 自動名 ").unwrap());
+        assert!(!adopt_engine_title_in(base, "vp", "t", "claude", 9, "不在").unwrap());
+        let origin = |b| load_in(b, "vp", "t", "claude").sessions[0].title_origin;
+        assert_eq!(origin(base), Some(TitleOrigin::Auto));
+
+        assert!(adopt_engine_title_in(base, "vp", "t", "claude", 1, "人の名前").unwrap());
+        assert_eq!(origin(base), Some(TitleOrigin::Manual));
+        assert!(!set_auto_title_in(base, "vp", "t", "claude", 1, "自動の候補").unwrap());
     }
 
     #[test]
@@ -3056,6 +3276,7 @@ mod tests {
                 last_response: None,
                 title: None,
                 title_origin: None,
+                engine_title: None,
             }],
         };
         save_in(base, "anycreative.tech", "lead", &reg_a).unwrap();
@@ -3075,6 +3296,7 @@ mod tests {
                     last_response: None,
                     title: None,
                     title_origin: None,
+                    engine_title: None,
                 },
                 SessionEntry {
                     id: SessionId::from("ses_1Ci5sb4aPCk94yGqiK5os9".to_string()),
@@ -3086,6 +3308,7 @@ mod tests {
                     last_response: None,
                     title: None,
                     title_origin: None,
+                    engine_title: None,
                 },
             ],
         };
@@ -3123,6 +3346,7 @@ mod tests {
                 last_response: None,
                 title: None,
                 title_origin: None,
+                engine_title: None,
             }],
         };
         save_in(base, "vantage-point", "other", &colliding).unwrap();

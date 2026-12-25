@@ -388,9 +388,67 @@ async fn abort_lane_creation(state: &Arc<RepoState>, key: &str, addr: &LaneAddre
     discard_lane_rows(state, key, addr).await;
 }
 
+type ForkFuture = std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+
+/// 新しい Sub-lane の最初の会話にする、分岐の作り方と設定。
+pub(crate) struct ForkSeed {
+    /// 新しい worktree の path を受け取り、そこを作業 directory とする会話に分岐して id を返す。
+    pub fork: Box<dyn FnOnce(String) -> ForkFuture + Send>,
+    pub settings: Option<crate::conversation::EngineSettings>,
+}
+
 pub(crate) async fn create_sub_orchestrated(
     state: &Arc<RepoState>,
     req: CreateLaneReq,
+) -> Result<LaneInfo, String> {
+    create_sub_seeded(state, req, None).await
+}
+
+/// 分岐した会話を root session とする Sub-lane を作る。分岐できなければ worktree ごと取り消す。
+pub(crate) async fn create_forked_sub(
+    state: &Arc<RepoState>,
+    req: CreateLaneReq,
+    seed: ForkSeed,
+) -> Result<LaneInfo, String> {
+    create_sub_seeded(state, req, Some(seed)).await
+}
+
+/// lane を公開する前に、分岐した会話を root session に記録する。公開が先だと、GUI が会話 id の無い
+/// session の engine を起こし、新規の会話で上書きし得る。
+async fn seed_forked_session(
+    addr: &LaneAddress,
+    agent: &str,
+    cwd: &str,
+    seed: ForkSeed,
+) -> Result<(), String> {
+    use crate::lane::session_registry as registry;
+    let conversation = (seed.fork)(cwd.to_string()).await?;
+    let label = crate::repo::agent_spawner::lane_label(addr);
+    // 同じ名前の前の lane の台帳が残っていることがある（`git worktree remove` で畳むと消えない）。
+    // 作り直さないと、前の lane の root session が開き、分岐した会話はその隣に埋もれる。
+    registry::reset_to_single(
+        &addr.repo,
+        label,
+        agent,
+        registry::default_mode_for_agent(agent),
+    )
+    .map_err(|e| format!("新しい lane の台帳の作成に失敗: {e}"))?;
+    let recorded = registry::set_conversation(&addr.repo, label, agent, 1, Some(&conversation))
+        .map_err(|e| format!("分岐した会話の記録に失敗: {e}"))?;
+    if !recorded {
+        return Err(format!("分岐した会話の id が不正です: {conversation}"));
+    }
+    if let Some(settings) = seed.settings {
+        registry::set_settings(&addr.repo, label, agent, 1, Some(settings))
+            .map_err(|e| format!("分岐した会話の設定の記録に失敗: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn create_sub_seeded(
+    state: &Arc<RepoState>,
+    req: CreateLaneReq,
+    seed: Option<ForkSeed>,
 ) -> Result<LaneInfo, String> {
     if crate::resolve::is_world_dir(&state.repo_dir) {
         return Err("world runtime では git worktree sub-lane を作成できません".into());
@@ -520,10 +578,30 @@ pub(crate) async fn create_sub_orchestrated(
         (path_buf.to_string_lossy().into_owned(), true)
     };
 
+    // 分岐した会話は、分岐元の設定を引き継ぐ（既定 model で上書きしない）。
+    let seeded = seed.is_some();
+    if let Some(seed) = seed
+        && let Err(e) = seed_forked_session(&addr, &agent, &cwd, seed).await
+    {
+        if was_lane_cloned {
+            let (repo_dir, name) = (state.repo_dir.clone(), req.name.clone());
+            let removed = tokio::task::spawn_blocking(move || {
+                crate::lane::commands::remove_sub_in(std::path::Path::new(&repo_dir), &name)
+            })
+            .await;
+            if !matches!(removed, Ok(Ok(()))) {
+                tracing::warn!("rollback: 分岐に失敗した lane の削除に失敗 cwd={cwd}: {removed:?}");
+            }
+        }
+        abort_lane_creation(state, &db_key, &addr).await;
+        return Err(e);
+    }
+
     // ⚠️ 既定 model は、この lane の agent が既定 agent と一致し model を受け付ける時だけ当てる。
     let (default_agent, default_model) = crate::settings_file::default_lane_pair();
-    let default_model = default_model
-        .filter(|_| agent == default_agent && crate::settings_file::agent_accepts_model(&agent));
+    let default_model = default_model.filter(|_| {
+        !seeded && agent == default_agent && crate::settings_file::agent_accepts_model(&agent)
+    });
     if let Some(model) =
         crate::lane::engine_model::resolve_default(req.model.as_deref(), default_model.as_deref())
     {
@@ -833,13 +911,14 @@ pub async fn restart_lane_orchestrated(
 ) -> Result<serde_json::Value, String> {
     adopt_lightweight_sub_inner(state, &addr, None, None, false).await?;
     // ⚠️ `drop_root_entities` も reconcile も不在で静かに返るので、実在確認はここでしかできない。
-    {
-        let mut pool = state.lane_pool.write().await;
+    drop_closing_shells(state, &addr, |pool| {
         if !pool.contains(&addr) {
             return Err(format!("Lane not found: {addr}"));
         }
         pool.drop_root_entities(&addr);
-    }
+        Ok(())
+    })
+    .await?;
     converge_lane(state, addr).await
 }
 
@@ -848,13 +927,41 @@ pub async fn reset_lane_orchestrated(
     addr: LaneAddress,
 ) -> Result<serde_json::Value, String> {
     adopt_lightweight_sub_inner(state, &addr, None, None, false).await?;
-    state
-        .lane_pool
-        .write()
+    drop_closing_shells(state, &addr, |pool| pool.reset_lane(&addr))
         .await
-        .reset_lane(&addr)
         .map_err(|e| e.to_string())?;
     converge_lane(state, addr).await
+}
+
+/// engine を落とし、一緒に終わった shell を client で閉じる。
+/// 意図して落とすと pump も止まるので、`EngineExited` は client に届かない。
+pub(crate) async fn drop_closing_shells<T>(
+    state: &RepoState,
+    addr: &LaneAddress,
+    drop_engines: impl FnOnce(&mut super::LanePool) -> T,
+) -> T {
+    let (result, ended) = {
+        let mut pool = state.lane_pool.write().await;
+        let mut ended = pool.lane_running_shells(addr);
+        let result = drop_engines(&mut pool);
+        let alive = pool.lane_running_shells(addr);
+        ended.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
+        (result, ended)
+    };
+    for (session, shells) in ended {
+        for event in shells {
+            state
+                .topic_router
+                .route(crate::protocol::RepoMessage::ConversationEvent {
+                    lane: addr.canonical(),
+                    session,
+                    event: crate::conversation::stopped_shell(event),
+                    context_breakdown: Vec::new(),
+                })
+                .await;
+        }
+    }
+    result
 }
 
 /// `reconcile_lane` は冪等なので、再試行はもう一度呼ぶだけでよい。
@@ -954,7 +1061,7 @@ mod core_tests {
         converge_lane(&state, addr.clone()).await.unwrap();
         assert!(
             matches!(rx.try_recv(), Ok((_, RepoMessage::ConversationEvent {
-            lane, session: 1, event: ConversationEvent::Error { message },
+            lane, session: 1, event: ConversationEvent::Error { message }, ..
         })) if lane == addr.canonical() && !message.is_empty())
         );
         assert!(rx.try_recv().is_err());
@@ -1448,6 +1555,113 @@ mod core_tests {
             after_root.len(),
             "root 削除の early return は wire を触らない（conductor を巻き添えにしない）"
         );
+    }
+
+    #[tokio::test]
+    async fn forked_sub_starts_from_the_branch_and_rolls_back_when_it_fails() {
+        let _state_dir = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("vptest-forked-sub");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q", "-b", "nightly"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            crate::lane::commands::run_git_in(&repo, args).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".vp")).unwrap();
+        std::fs::write(repo.join(".vp.kdl"), "base-ref \"nightly\"\n").unwrap();
+        let state =
+            crate::repo::state::build_test_app_state_with(&repo.to_string_lossy(), None).await;
+        let request = |name: &str| {
+            build_create_lane_req(name, &crate::lane::config::default_branch_for(name), "agy")
+        };
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seed = |result: Result<String, String>| {
+            let seen = Arc::clone(&seen);
+            ForkSeed {
+                fork: Box::new(move |cwd| {
+                    let exists = std::path::Path::new(&cwd).join(".git").exists();
+                    *seen.lock().unwrap() = Some((cwd, exists));
+                    Box::pin(async move { result })
+                }),
+                settings: None,
+            }
+        };
+
+        // 同じ名前の、前に畳んだ lane の台帳が残っている（`git worktree remove` では消えない）。
+        for conversation in ["old-1", "old-2"] {
+            let key = crate::lane::session_registry::create_root(
+                &state.repo_name,
+                "a-fork",
+                "claude",
+                "agy",
+                crate::lane::session_registry::SessionMode::Gui,
+            )
+            .unwrap();
+            crate::lane::session_registry::set_conversation(
+                &state.repo_name,
+                "a-fork",
+                "claude",
+                key,
+                Some(conversation),
+            )
+            .unwrap();
+        }
+
+        let info = create_forked_sub(&state, request("a-fork"), seed(Ok("fork-1".into())))
+            .await
+            .expect("作れる");
+        let (cwd, existed) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(cwd, info.cwd, "新しい worktree の中で分岐する");
+        assert!(existed, "worktree ができてから分岐する");
+        let root = crate::lane::session_registry::root_snapshot(&info.address.repo, "a-fork")
+            .expect("root session");
+        assert_eq!(root.conversation.as_deref(), Some("fork-1"));
+        assert_eq!(root.agent, "agy");
+        let registry = crate::lane::session_registry::load(&info.address.repo, "a-fork", "agy");
+        assert_eq!(
+            registry.sessions.len(),
+            1,
+            "前の lane の session を混ぜない"
+        );
+        assert_eq!((registry.root, registry.focused), (1, 1));
+        assert_eq!(
+            crate::lane::session_registry::root_mode(&info.address.repo, "a-fork"),
+            crate::lane::session_registry::SessionMode::Gui
+        );
+
+        for (name, result) in [
+            ("b-fork", Err("分岐できない".to_string())),
+            ("c-fork", Ok("../不正".to_string())),
+        ] {
+            create_forked_sub(&state, request(name), seed(result))
+                .await
+                .expect_err("分岐できなければ lane も作らない");
+            assert!(
+                !crate::lane::config::repo_lanes_dir(&repo)
+                    .join(name)
+                    .exists()
+            );
+            assert!(
+                state
+                    .lane_pool
+                    .read()
+                    .await
+                    .get(&LaneAddress::sub(&state.repo_name, name))
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

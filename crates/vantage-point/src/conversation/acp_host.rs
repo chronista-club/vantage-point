@@ -3,15 +3,19 @@ use std::sync::{Arc, Mutex};
 
 use agent_chat_acp::{
     AcpClientHost, HostError, HostOptions, LaunchContext, LoadFallback, PermissionDecision,
-    PromptImage,
+    PromptAttachment, PromptImage,
 };
-use agent_client_protocol::v1::schema::RequestPermissionRequest;
+use agent_client_protocol::v1::schema::{
+    EnvVariable, McpServer, McpServerStdio, RequestPermissionRequest,
+};
 use tokio::sync::broadcast;
 
 use super::acp_config::{AcpConfigOption, AcpConfigView};
+use super::attachments::{LoadedFile, SubmitMedia};
 use super::event::ConversationEvent;
 use super::host::{ImageInput, InFlight};
 use super::replay_source::{AttachFuture, ReplayAttach, ReplayPort, ReplayRequester, ReplaySource};
+use crate::repo::session_title_watcher::TitleUpdateNotifier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpEngine {
@@ -35,11 +39,7 @@ impl AcpEngine {
 
     pub(crate) fn cli_path(self) -> String {
         match self {
-            Self::Bokka => resolve_vp_binary_with(
-                |k| std::env::var(k).ok(),
-                std::env::current_exe().ok(),
-                |p| p.is_file(),
-            ),
+            Self::Bokka => vp_binary(),
             Self::Muse => {
                 let home = std::env::var("HOME").unwrap_or_default();
                 crate::lane::session_store::resolve_cli(
@@ -78,6 +78,14 @@ impl AcpEngine {
             Self::Bokka => &["bokka", "acp"],
         }
     }
+}
+
+fn vp_binary() -> String {
+    resolve_vp_binary_with(
+        |k| std::env::var(k).ok(),
+        std::env::current_exe().ok(),
+        |p| p.is_file(),
+    )
 }
 
 fn resolve_vp_binary_with<F, E>(env_get: F, current_exe: Option<PathBuf>, is_file: E) -> String
@@ -122,6 +130,73 @@ pub struct AcpHostConfig {
     pub session_id: Option<String>,
     // agy は session/load 後に設定値を保たないため、session 確定後に保存した意図を当て直す。
     pub config_intent: Vec<(String, String)>,
+    /// cwd のほかに作業 root にする directory（`lane::config::additional_directories`）。agy だけが使う。
+    pub additional_directories: Vec<PathBuf>,
+}
+
+impl AcpHostConfig {
+    /// この session の身元。engine の process と、engine がつなぐ VP の MCP server の両方に渡す。
+    fn identity_env(&self) -> Vec<(String, String)> {
+        vec![
+            ("VP_REPO".to_string(), self.repo.clone()),
+            ("VP_LANE".to_string(), self.lane_label.clone()),
+            ("VP_SESSION_KEY".to_string(), self.session_key.to_string()),
+        ]
+    }
+}
+
+/// agy の system prompt の末尾に足す、VP の session の身元（doc 88 §12）。
+///
+/// agy は `session/new` で受けた文を会話に保存し、分岐した会話にも引き継ぐ。`session/load` で渡した文は
+/// それに足されるだけなので、分岐した会話や別の lane で開いた会話には、古い身元の文も並ぶ。
+/// どれが今のものかを、起動ごとに必ず正しい環境変数で決められるようにしておく。
+fn identity_prompt(config: &AcpHostConfig) -> String {
+    format!(
+        "<vantage_point_session>\n\
+         You are running inside Vantage Point (VP): repo={repo}, lane={lane}, session_key={key}.\n\
+         If this block appears more than once (forked or moved conversations), the environment variables \
+         VP_REPO, VP_LANE and VP_SESSION_KEY are authoritative.\n\
+         Other lanes reach you through VP wire messages: read them with the `wire_recv` tool, answer with \
+         `wire_send` using `reply_to`, and call `wire_ack` only after handling a command.\n\
+         </vantage_point_session>",
+        repo = config.repo,
+        lane = config.lane_label,
+        key = config.session_key,
+    )
+}
+
+/// この session の身元を持った VP の MCP server（stdio）。`VP_PROFILE` などほかの env は、agy の process から
+/// 継承される（実測）。
+fn vp_mcp_server(config: &AcpHostConfig) -> McpServer {
+    let env = config
+        .identity_env()
+        .into_iter()
+        .map(|(name, value)| EnvVariable::new(name, value))
+        .collect();
+    McpServer::Stdio(
+        McpServerStdio::new("vantage-point", vp_binary())
+            .args(vec!["mcp".to_string()])
+            .env(env),
+    )
+}
+
+/// agy の会話 `source` を、`config.cwd` を作業 directory とする新しい会話に分岐する。
+///
+/// 使い捨ての process で行う。生きている元の process に別の directory への分岐を頼むと、両方の会話の
+/// 作業 root に相手の directory が残る（doc 88 §12）。
+pub(crate) async fn fork_into(
+    config: AcpHostConfig,
+    source: String,
+    message_id: Option<String>,
+) -> Result<String, String> {
+    agent_chat_acp::fork_session_at(
+        launch_context(&config),
+        &source,
+        message_id.as_deref(),
+        HostOptions::default().establish_timeout,
+    )
+    .await
+    .map_err(|e| format!("{} の会話を分岐できません: {e}", config.engine.name()))
 }
 
 fn launch_context(config: &AcpHostConfig) -> LaunchContext {
@@ -134,11 +209,7 @@ fn launch_context(config: &AcpHostConfig) -> LaunchContext {
             .map(|arg| (*arg).to_string())
             .collect(),
         cwd: PathBuf::from(&config.cwd),
-        env: vec![
-            ("VP_REPO".to_string(), config.repo.clone()),
-            ("VP_LANE".to_string(), config.lane_label.clone()),
-            ("VP_SESSION_KEY".to_string(), config.session_key.to_string()),
-        ],
+        env: config.identity_env(),
         env_remove: crate::spawn_env::inherited_agent_host_env_to_strip(),
     }
 }
@@ -155,16 +226,71 @@ fn auto_allow(request: &RequestPermissionRequest) -> PermissionDecision {
     }
 }
 
-fn host_options(config: &AcpHostConfig) -> HostOptions {
+/// agy が付けた題を session の自動タイトルに採用し、変わったら GUI に知らせる。
+fn adopt_engine_title(config: &AcpHostConfig, notify: Option<TitleUpdateNotifier>, title: &str) {
+    let saved = crate::lane::session_registry::set_engine_title_in(
+        &crate::config::vp_state_dir(),
+        &config.repo,
+        &config.lane_label,
+        config.engine.name(),
+        config.session_key,
+        title,
+    );
+    match saved {
+        Ok(true) => {
+            if let Some(notify) = notify {
+                notify();
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(
+            "{} の会話の題の registry 記録失敗（repo={}, lane={}）: {e}",
+            config.engine.name(),
+            config.repo,
+            config.lane
+        ),
+    }
+}
+
+fn host_options(config: &AcpHostConfig, title_notify: Option<TitleUpdateNotifier>) -> HostOptions {
     let engine = config.engine;
+    // 題と `_meta.antigravity` を確かめたのは agy だけ（opencode も題を流すが、中身は未確認）。
+    let on_session_title: agent_chat_acp::host::TitleCallback = if engine == AcpEngine::Agy {
+        let config = config.clone();
+        Arc::new(move |title| adopt_engine_title(&config, title_notify.clone(), title))
+    } else {
+        Arc::new(|_| {})
+    };
+    let on_session_meta: agent_chat_acp::host::SessionMetaCallback = if engine == AcpEngine::Agy {
+        Arc::new(crate::usage::passive::observe_agy_session_meta)
+    } else {
+        Arc::new(|_| {})
+    };
     let repo = config.repo.clone();
     let lane = config.lane.clone();
+    // 身元の追記・追加の作業 root・MCP・応答の id は、受け取り方を実測した agy だけ。
+    let is_agy = engine == AcpEngine::Agy;
     HostOptions {
+        system_prompt_append: is_agy.then(|| identity_prompt(config)),
+        additional_directories: if is_agy {
+            config.additional_directories.clone()
+        } else {
+            Vec::new()
+        },
+        mcp_servers: if is_agy {
+            vec![vp_mcp_server(config)]
+        } else {
+            Vec::new()
+        },
+        message_anchors: is_agy,
         resume: config.session_id.clone(),
         on_load_failed: LoadFallback::NewSession,
         config_intent: config.config_intent.clone(),
         permission: Arc::new(auto_allow),
         steer: matches!(engine, AcpEngine::Agy | AcpEngine::Grok),
+        live_usage: true,
+        on_session_title,
+        on_session_meta,
         on_stderr: Arc::new(move |line| tracing::warn!("{} stderr: {line}", engine.name())),
         on_session: Arc::new(move |session_id| {
             let (lane_label, key) = crate::lane::session_registry::parse_session_label(&lane);
@@ -195,12 +321,22 @@ pub struct AcpAgentHost {
     grok: Arc<super::grok_settings::GrokConfigState>,
     replay: ReplayRequester,
     port: Mutex<Option<ReplayPort>>,
+    answered: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl AcpAgentHost {
     pub fn spawn(config: AcpHostConfig) -> anyhow::Result<Self> {
+        Self::spawn_with_title_notifier(config, None)
+    }
+
+    /// `title_notify` は、engine の題で session の表示名が変わった時に呼ぶ（GUI への再投影）。
+    pub fn spawn_with_title_notifier(
+        config: AcpHostConfig,
+        title_notify: Option<TitleUpdateNotifier>,
+    ) -> anyhow::Result<Self> {
         let engine = config.engine;
-        let host = AcpClientHost::spawn(launch_context(&config), host_options(&config))
+        let options = host_options(&config, title_notify);
+        let host = AcpClientHost::spawn(launch_context(&config), options)
             .map_err(|e| spawn_error(engine, e))?;
         tracing::info!(
             "AcpAgentHost spawn（常駐 {} ACP、repo={}, lane={}, resume={}）",
@@ -217,10 +353,19 @@ impl AcpAgentHost {
         config: AcpHostConfig,
         connector: C,
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_connector(config, connector, None)
+    }
+
+    #[cfg(test)]
+    fn spawn_with_connector<C: agent_chat_acp::Connector>(
+        config: AcpHostConfig,
+        connector: C,
+        title_notify: Option<TitleUpdateNotifier>,
+    ) -> anyhow::Result<Self> {
         let engine = config.engine;
-        let host =
-            AcpClientHost::spawn_with(connector, PathBuf::from(&config.cwd), host_options(&config))
-                .map_err(|e| spawn_error(engine, e))?;
+        let options = host_options(&config, title_notify);
+        let host = AcpClientHost::spawn_with(connector, PathBuf::from(&config.cwd), options)
+            .map_err(|e| spawn_error(engine, e))?;
         Ok(Self::wrap(&config, host))
     }
 
@@ -228,6 +373,7 @@ impl AcpAgentHost {
         let engine = config.engine;
         let host = Arc::new(host);
         let (replay, requests) = ReplayRequester::channel();
+        let (answered, answered_rx) = tokio::sync::mpsc::unbounded_channel();
         let whom = format!("repo={}, lane={}", config.repo, config.lane);
         tokio::spawn(watch_exit(engine, whom.clone(), host.subscribe()));
         let grok = Arc::default();
@@ -243,7 +389,9 @@ impl AcpAgentHost {
             port: Mutex::new(Some(ReplayPort {
                 source: Arc::new(AcpReplaySource(handle)),
                 requests,
+                answered: Some(answered_rx),
             })),
+            answered,
             host,
             grok,
         }
@@ -341,6 +489,28 @@ impl AcpAgentHost {
         })
     }
 
+    /// ファイルを添えて送る。先に [`AcpConfigHandle::check_media`] を待つこと（起動の途中は断られる）。
+    pub fn submit_with_files(
+        &self,
+        prompt: &str,
+        images: &[ImageInput],
+        files: &[LoadedFile],
+    ) -> anyhow::Result<()> {
+        let images = images.iter().map(|image| PromptAttachment {
+            uri: "attachment:///image".to_string(),
+            media_type: image.media_type.clone(),
+            data: image.data_base64.clone(),
+        });
+        let files = files.iter().map(|file| PromptAttachment {
+            uri: file.uri.clone(),
+            media_type: file.media_type.clone(),
+            data: file.data_base64.clone(),
+        });
+        self.host
+            .submit_with_attachments(prompt, images.chain(files).collect())
+            .map_err(|e| anyhow::anyhow!("{} へ送れません: {e}", self.engine.name()))
+    }
+
     pub async fn interrupt(&self) -> anyhow::Result<()> {
         self.host
             .interrupt()
@@ -365,7 +535,9 @@ impl AcpAgentHost {
         self.host
             .respond_permission(request_id, answers, cancel)
             .await
-            .map_err(|e| anyhow::anyhow!("{} の質問に答えられません: {e}", self.engine.name()))
+            .map_err(|e| anyhow::anyhow!("{} の質問に答えられません: {e}", self.engine.name()))?;
+        let _ = self.answered.send(request_id.to_string());
+        Ok(())
     }
 
     pub fn stop(&mut self) {
@@ -407,8 +579,12 @@ impl ReplaySource for AcpReplaySource {
         Box::pin(async move {
             let (history, rx) = handle.host.attach().await.map_err(|e| e.to_string())?;
             let _ = handle.normalize_grok().await;
+            // 控えは会話の中身だけなので、ゲージの最新値を末尾に足す（`ReplayEnd` の直前に届く）。
+            // 控えと購読を取った後に読む: その間に進んだ分は `rx` にもあり、最後は同じ値になる。
+            let mut events = history.events;
+            events.extend(handle.host.context_usage());
             Ok(ReplayAttach {
-                events: history.events,
+                events,
                 in_flight: history.in_flight,
                 truncated: history.truncated,
                 rx,
@@ -453,6 +629,54 @@ impl AcpConfigHandle {
         self.grok.apply(self, desired).await
     }
 
+    /// 動いている engine が、ファイルつきの発話の添付をすべて受け付けるか（会話の確定まで待つ）。
+    /// [`AcpAgentHost::submit_with_files`] は画像も能力で断るので、ここでも一緒に見る。
+    ///
+    /// engine が起動できなかった時は Ok: 続く送信が失敗し、呼び手がいつもの経路で engine を作り直す。
+    pub(crate) async fn check_media(&self, media: SubmitMedia<'_>) -> Result<(), String> {
+        let Ok(capabilities) = self.host.prompt_capabilities().await else {
+            return Ok(());
+        };
+        let images = media.images.iter().map(|image| &image.media_type);
+        let files = media.files.iter().map(|file| &file.media_type);
+        match images.chain(files).find(|m| !capabilities.supports(m)) {
+            None => Ok(()),
+            Some(media_type) => Err(format!(
+                "動いている {} は {media_type} の添付に対応していません（CLI を更新してください）",
+                self.engine.name(),
+            )),
+        }
+    }
+
+    /// 今の会話を、同じ作業 directory の新しい会話に分岐して、その id を返す。
+    pub(crate) async fn fork(&self, message_id: Option<&str>) -> Result<String, String> {
+        self.host.fork_session(message_id).await.map_err(|e| {
+            let reason = match e {
+                HostError::Busy => "応答の途中です。終わってから分岐してください".to_string(),
+                other => other.to_string(),
+            };
+            format!("{} の会話を分岐できません: {reason}", self.engine.name())
+        })
+    }
+
+    /// 最後の turn の、最後の応答の id。その turn に本文の応答が無ければ None。会話の確定まで待つ。
+    pub(crate) async fn latest_reply_id(&self) -> Result<Option<String>, String> {
+        let history = self.host.history().await.map_err(|e| e.to_string())?;
+        Ok(history
+            .events
+            .into_iter()
+            .rev()
+            .take_while(|e| !matches!(e, ConversationEvent::UserMessage { .. }))
+            .find_map(|e| match e {
+                ConversationEvent::MessageAnchor { message_id } => Some(message_id),
+                _ => None,
+            }))
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.host.is_busy()
+    }
+
     pub async fn set(&self, config_id: &str, value: &str) -> Result<Vec<AcpConfigOption>, String> {
         self.host
             .set_config(config_id, value)
@@ -479,6 +703,7 @@ mod tests {
             session_key: 2,
             session_id: Some("sess-1".into()),
             config_intent: vec![("model".into(), "gemini-3.8-flash".into())],
+            additional_directories: Vec::new(),
         }
     }
 
@@ -530,13 +755,81 @@ mod tests {
 
     #[test]
     fn host_options_resume_fall_back_to_new_session_and_carry_intent() {
-        let options = host_options(&config(AcpEngine::Agy));
+        let options = host_options(&config(AcpEngine::Agy), None);
         assert_eq!(options.resume.as_deref(), Some("sess-1"));
         assert_eq!(options.on_load_failed, LoadFallback::NewSession);
         assert_eq!(
             options.config_intent,
             [("model".to_string(), "gemini-3.8-flash".to_string())]
         );
+    }
+
+    /// agy の new / load に、身元の追記・追加の作業 root・VP の MCP が載る。
+    #[tokio::test]
+    async fn agy_session_carries_identity_directories_and_vp_mcp() {
+        let _state = crate::test_env::state_dir_async().await;
+        for (method, resume) in [("session/new", None), ("session/load", Some("sess-1"))] {
+            let (agent, connector) = FakeAgent::new(Script {
+                agy: true,
+                ..Script::default()
+            });
+            let mut cfg = fake_config(AcpEngine::Agy, "vptest-agy-context", resume);
+            cfg.session_key = 3;
+            cfg.additional_directories = vec![PathBuf::from("/other/repo")];
+            let host = AcpAgentHost::spawn_with(cfg, connector).unwrap();
+            let port = host.take_replay_port().unwrap();
+            port.source.attach().await.unwrap();
+
+            let sent = &agent.params_of(method)[0];
+            let append = sent["_meta"]["antigravity"]["systemPrompt"]["append"]
+                .as_str()
+                .expect("追記は文字列");
+            assert!(
+                append.contains("repo=vptest-agy-context, lane=lead, session_key=3"),
+                "{append}"
+            );
+            assert!(
+                append.contains("VP_REPO, VP_LANE and VP_SESSION_KEY are authoritative"),
+                "分岐した会話には古い身元も並ぶ: {append}"
+            );
+            assert_eq!(
+                sent["additionalDirectories"],
+                serde_json::json!(["/other/repo"])
+            );
+            let mcp = &sent["mcpServers"][0];
+            assert_eq!(mcp["name"], "vantage-point");
+            assert_eq!(mcp["args"], serde_json::json!(["mcp"]));
+            let env = mcp["env"].as_array().expect("env は name / value の配列");
+            for (name, value) in [
+                ("VP_REPO", "vptest-agy-context"),
+                ("VP_LANE", "lead"),
+                ("VP_SESSION_KEY", "3"),
+            ] {
+                assert!(
+                    env.contains(&serde_json::json!({"name": name, "value": value})),
+                    "{name}: {env:?}"
+                );
+            }
+        }
+    }
+
+    /// 受け取り方を確かめていない engine には、何も足さない。
+    #[test]
+    fn session_context_is_only_for_agy() {
+        for engine in [
+            AcpEngine::Grok,
+            AcpEngine::OpenCode,
+            AcpEngine::Muse,
+            AcpEngine::Bokka,
+        ] {
+            let mut cfg = config(engine);
+            cfg.additional_directories = vec![PathBuf::from("/other")];
+            let options = host_options(&cfg, None);
+            assert_eq!(options.system_prompt_append, None, "{engine:?}");
+            assert!(options.additional_directories.is_empty(), "{engine:?}");
+            assert!(options.mcp_servers.is_empty(), "{engine:?}");
+            assert!(!options.message_anchors, "{engine:?}");
+        }
     }
 
     fn permission_request(options: serde_json::Value) -> RequestPermissionRequest {
@@ -550,7 +843,7 @@ mod tests {
 
     #[test]
     fn permission_policy_allows_and_falls_back_to_the_first_option() {
-        let policy = host_options(&config(AcpEngine::OpenCode)).permission;
+        let policy = host_options(&config(AcpEngine::OpenCode), None).permission;
         assert_eq!(
             policy(&permission_request(serde_json::json!([
                 {"optionId": "rej", "name": "No", "kind": "reject_once"},
@@ -582,6 +875,7 @@ mod tests {
             session_key: 1,
             session_id: resume.map(str::to_string),
             config_intent: Vec::new(),
+            additional_directories: Vec::new(),
         }
     }
 
@@ -603,7 +897,7 @@ mod tests {
         assert_eq!(AcpEngine::Bokka.name(), "bokka");
         let launch = launch_context(&config(AcpEngine::Bokka));
         assert_eq!(launch.args, ["bokka", "acp"]);
-        assert!(!host_options(&config(AcpEngine::Bokka)).steer);
+        assert!(!host_options(&config(AcpEngine::Bokka), None).steer);
 
         let exe_name = if cfg!(windows) { "vp.exe" } else { "vp" };
         let env_bin = if cfg!(windows) {
@@ -796,8 +1090,113 @@ mod tests {
             (AcpEngine::OpenCode, false),
             (AcpEngine::Muse, false),
         ] {
-            assert_eq!(host_options(&config(engine)).steer, steer, "{engine:?}");
+            assert_eq!(
+                host_options(&config(engine), None).steer,
+                steer,
+                "{engine:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn agy_title_and_usage_reach_the_registry_and_the_replay() {
+        use crate::lane::session_registry::{self as registry, TitleOrigin};
+        let _state = crate::test_env::state_dir_async().await;
+        let (title, usage) = (
+            serde_json::json!({"sessionUpdate": "session_info_update", "title": "engine の題"}),
+            serde_json::json!({"sessionUpdate": "usage_update", "used": 9786, "size": 1_048_576}),
+        );
+        let snapshot = ConversationEvent::ContextUsage {
+            context_tokens: 9786,
+            context_window: 1_048_576,
+            turn_usage: None,
+        };
+        for (engine, adopted) in [(AcpEngine::Agy, true), (AcpEngine::OpenCode, false)] {
+            let repo = format!("vptest-title-{}", engine.name());
+            let (agent, connector) = FakeAgent::new(Script {
+                replay: vec![
+                    user_text("q"),
+                    agent_text("a"),
+                    title.clone(),
+                    usage.clone(),
+                ],
+                ..Script::default()
+            });
+            let notified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&notified);
+            let mut host = AcpAgentHost::spawn_with_connector(
+                fake_config(engine, &repo, Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3")),
+                connector,
+                Some(Arc::new(move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+            .expect("起動");
+            let attached = host
+                .take_replay_port()
+                .expect("履歴の口")
+                .source
+                .attach()
+                .await
+                .expect("履歴");
+            assert_eq!(attached.events.last(), Some(&snapshot), "{engine:?}");
+            assert_eq!(attached.events.len(), 3, "再生に使用量は 1 件だけ");
+
+            let entry = registry::load(&repo, "lead", engine.name())
+                .sessions
+                .remove(0);
+            let expected = adopted.then(|| "engine の題".to_string());
+            assert_eq!(entry.title, expected, "{engine:?}");
+            assert_eq!(
+                entry.effective_title_origin(),
+                adopted.then_some(TitleOrigin::Auto)
+            );
+            assert_eq!(
+                notified.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(adopted)
+            );
+
+            // turn の終わりを待たずに届く（全 engine で有効）。
+            let mut rx = attached.rx;
+            host.submit("続き").await.expect("送信");
+            agent.wait_for("session/prompt").await;
+            agent.update(serde_json::json!({"sessionUpdate": "usage_update", "used": 9999, "size": 1_048_576}));
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("turn の途中の使用量")
+                    .expect("recv");
+                if matches!(
+                    event,
+                    ConversationEvent::ContextUsage {
+                        context_tokens: 9999,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            host.stop();
+        }
+    }
+
+    #[test]
+    fn only_agy_session_meta_reaches_the_usage_meter() {
+        use crate::usage::{model::UsageEngine, passive, service::UsageService};
+        // 受け口は process に 1 つ。test で入れるのはここだけ（本番は daemon の起動時）。
+        let service = Arc::new(UsageService::inert());
+        passive::install(&service);
+        let plan = || {
+            let snapshot = service.subscribe().borrow().clone();
+            snapshot
+                .engine(UsageEngine::Agy)
+                .and_then(|u| u.plan.clone())
+        };
+        let meta = serde_json::json!({"antigravity": {"tier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}}});
+        (host_options(&config(AcpEngine::OpenCode), None).on_session_meta)(&meta);
+        assert_eq!(plan(), None);
+        (host_options(&config(AcpEngine::Agy), None).on_session_meta)(&meta);
+        assert_eq!(plan().as_deref(), Some("Google AI Ultra"));
     }
 
     async fn events_until_turn_end(
@@ -1287,6 +1686,7 @@ mod tests {
             session_key: 1,
             session_id: resume,
             config_intent: intent.clone(),
+            additional_directories: Vec::new(),
         };
 
         let mut host = AcpAgentHost::spawn(config(None)).expect("spawn");
@@ -1404,6 +1804,7 @@ mod tests {
             session_key: 1,
             session_id: resume,
             config_intent: intent.clone(),
+            additional_directories: Vec::new(),
         };
         async fn until_turn_end(rx: &mut broadcast::Receiver<ConversationEvent>) -> String {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
@@ -1522,6 +1923,7 @@ mod tests {
             session_key: 1,
             session_id: None,
             config_intent: e2e_intent("VP_GROK_E2E_MODEL"),
+            additional_directories: Vec::new(),
         })
         .expect("spawn");
         let mut rx = adapter.subscribe();

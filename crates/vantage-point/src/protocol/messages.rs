@@ -101,6 +101,9 @@ pub enum RepoMessage {
         #[serde(default = "default_session_key")]
         session: u32,
         event: crate::conversation::ConversationEvent,
+        /// `context_usage` の内訳。共有語彙（event）に無い Claude 固有の値なので外側に添える。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        context_breakdown: Vec<crate::conversation::ContextCategory>,
     },
     SwitchLane {
         lane: String,

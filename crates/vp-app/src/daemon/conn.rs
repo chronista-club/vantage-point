@@ -156,6 +156,20 @@ pub(crate) fn spawn_daemon_conn_manager(
     }
 }
 
+pub(crate) async fn daemon_repo_request_with_timeout(
+    conn: &SharedDaemonConn,
+    repo_path: &str,
+    method: &str,
+    payload: serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value, String> {
+    let control = conn.control().await.map_err(|e| e.to_string())?;
+    control
+        .repo_request_with_timeout(repo_path, method, payload, timeout)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn daemon_repo_request(
     conn: &SharedDaemonConn,
     repo_path: &str,

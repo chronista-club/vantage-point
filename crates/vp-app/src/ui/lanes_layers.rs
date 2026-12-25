@@ -1,12 +1,13 @@
-//! Lanes サイドバー 3 層（`1×8` / `PROCESSINGS`（Selected 展開）/ `PAUSED`）の calculation 群。
+//! Lanes サイドバー（1 本の稼働リスト + `Paused` 引き出し、design 97）の calculation 群。
 //!
 //! 描画（`lanes_panel`）から切り離した純粋関数だけを置く:
 //! - [`display_repo_name`]: Repo slug を決定論的に表示名へ（略語テーブルなし）
-//! - `PROCESSINGS` の並び（ピン → needs_you → 熱対流）と、ホバー中の並び凍結
+//! - 稼働リストの並び（`#1–#8` は番号順に固定、未ピンは `Need you` → `稼働中` → `Idle` → 熱量）と、
+//!   ホバー中の並び凍結
 //! - `vp-rhythm` の半拍（既定 82.7 BPM ≈ 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする
 //!   FLIP グライドの補間（イージングは [`super::ambient_path::viscous_drag`]）
-//! - 通電ネオン ON / スイッチ OFF（消灯ネオン管）の明度
-//! - Selected カードの地トークン（`Tier` / `~dirty` / `↑↓` / `merged`）とセッションチップ
+//! - 選択中 / 非選択の lane の明度
+//! - 選択中の lane の地トークン（`Tier` / `~dirty` / `↑↓` / `merged`）とセッションチップ
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -97,51 +98,63 @@ pub fn decayed_heat(heat_score: f64, last_heat_ms: u64, now_ms: u64) -> f64 {
     heat_score * 0.5_f64.powf(elapsed / WARMTH_HALF_LIFE_MS as f64)
 }
 
-// ── PROCESSINGS の並び ──────────────────────────────────────────────────────────────────────
+// ── 稼働リストの並び ──────────────────────────────────────────────────────────────────────
+
+/// 稼働リストの帯。宣言順 = 表示順（`Ord` で並べると `NeedsYou` が先頭）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LiveBand {
+    /// Repo 内のどれかの lane が人の手を待っている。
+    NeedsYou,
+    /// Repo 内のどれかの lane が動いている / 出荷待ち / 生きた sub-lane を持つ。
+    Working,
+    /// 全 lane が待機中。
+    Idle,
+}
+
+impl LiveBand {
+    /// 帯を決める（calculation）。`needs_you` が `working` より先。
+    #[must_use]
+    pub const fn resolve(needs_you: bool, working: bool) -> Self {
+        if needs_you {
+            Self::NeedsYou
+        } else if working {
+            Self::Working
+        } else {
+            Self::Idle
+        }
+    }
+}
 
 /// 並びを決めるための稼働 Repo 1 件ぶんの入力（data）。
 #[derive(Debug, Clone, PartialEq)]
-pub struct ProcessingSortKey {
+pub struct LiveSortKey {
     pub path: String,
-    /// その Repo が持つピンの最小番号（`1..=8`）。
+    pub band: LiveBand,
+    /// その Repo の lane（Lead / sub-lane）が持つピンの最小番号（`1..=8`）。
     pub min_pin_slot: Option<usize>,
-    /// その Repo のどれかの lane が needs_you。
-    pub needs_you: bool,
     /// いまの熱量（減衰済み）。
     pub warmth: f64,
 }
 
-/// `PROCESSINGS` の Repo の並び（calculation）。
+/// 稼働リストの Repo の並び（calculation）。
 ///
-/// 1. ピンを持つ Repo が最上段（`min_pin_slot` 昇順）
-/// 2. ピン無し（`#9+`）は needs_you の帯が先、帯の中は熱量の降順
+/// 1. ピンを持つ Repo を番号の昇順で先頭に固定する（帯にも熱量にも左右されない）
+/// 2. 未ピンはその下に、帯（[`LiveBand`]）→ 熱量の降順
 /// 3. 同点は入力順（= `ordered_repos` の順）を保つ（安定ソート）
 #[must_use]
-pub fn order_processing_repos(keys: &[ProcessingSortKey]) -> Vec<String> {
-    let mut indexed: Vec<(usize, &ProcessingSortKey)> = keys.iter().enumerate().collect();
-    indexed.sort_by(|(ia, a), (ib, b)| {
-        match (a.min_pin_slot, b.min_pin_slot) {
-            (Some(pa), Some(pb)) => pa.cmp(&pb),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => b
-                .needs_you
-                .cmp(&a.needs_you)
-                .then_with(|| b.warmth.total_cmp(&a.warmth)),
-        }
-        .then_with(|| ia.cmp(ib))
+pub fn order_live_repos(keys: &[LiveSortKey]) -> Vec<String> {
+    use std::cmp::Ordering;
+    let mut sorted: Vec<&LiveSortKey> = keys.iter().collect();
+    sorted.sort_by(|a, b| match (a.min_pin_slot, b.min_pin_slot) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a
+            .band
+            .cmp(&b.band)
+            .then_with(|| b.warmth.total_cmp(&a.warmth)),
     });
-    indexed.into_iter().map(|(_, k)| k.path.clone()).collect()
-}
-
-/// Repo 内の lane の並びの段（calculation）。ピン番号昇順 → lead → sub-lane（名前順）。
-/// 返り値をそのまま sort key に使う。
-#[must_use]
-pub fn lane_order_key(pin: Option<usize>, is_sub: bool, name: &str) -> (u8, usize, String) {
-    match pin {
-        Some(n) => (0, n, String::new()),
-        None => (if is_sub { 2 } else { 1 }, 0, name.to_string()),
-    }
+    sorted.into_iter().map(|k| k.path.clone()).collect()
 }
 
 /// ホバー中に凍結した並びへ、最新の並びを当てる（calculation）。
@@ -263,7 +276,7 @@ pub fn compute_flip_starts(
     out
 }
 
-// ── 視界外の Selected だけ見える位置へ（Q3） ─────────────────────────────────────────────
+// ── 視界外の選択だけ見える位置へ ─────────────────────────────────────────────
 
 /// 縦の範囲（data）。`top <= bottom` の window 座標。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -272,17 +285,17 @@ pub struct VSpan {
     pub bottom: f32,
 }
 
-/// Selected カードの「見えていれば十分」とみなす上端からの高さ（root 行 1 本ぶん）。
+/// 選択中の行の「見えていれば十分」とみなす上端からの高さ（1 行目ぶん）。
 pub const REVEAL_HEAD_PX: f32 = 28.0;
 
-/// focus が切り替わったとき、Selected カードを見える位置へ寄せるスクロール量を求める（calculation）。
+/// 選択が移ったとき、選択中の行を見える位置へ寄せるスクロール量を求める（calculation）。
 ///
-/// - `viewport`: スクロール領域の範囲、`item`: スクロール前の座標での Selected カードの範囲
+/// - `viewport`: スクロール領域の範囲、`item`: スクロール前の座標での行の範囲
 ///   （GPUI の `ScrollHandle::bounds_for_item` と同じ座標系）
 /// - `offset_y`: いまのスクロール量（下へ進むほど負）、`max_offset_y`: スクロールできる量（正）
-/// - カードの見出し（上端から [`REVEAL_HEAD_PX`]）が見えていれば `None`（スクロール位置を動かさない）
-/// - 上に外れていれば上端を合わせる。下に外れていれば、収まるカードは下端を合わせ、
-///   viewport より高いカードは上端を合わせる（見出しを消さない）
+/// - 行の 1 行目（上端から [`REVEAL_HEAD_PX`]）が見えていれば `None`（スクロール位置を動かさない）
+/// - 上に外れていれば上端を合わせる。下に外れていれば、収まる行は下端を合わせ、
+///   viewport より高い行は上端を合わせる（見出しを消さない）
 /// - 結果は `[-max_offset_y, 0]` に収め、動きが 0.5px 未満なら `None`
 #[must_use]
 pub fn reveal_scroll_offset(
@@ -331,14 +344,8 @@ pub enum NeonState {
 
 /// 非選択 lane のタイトルの不透明度。
 pub const NEON_OFF_TITLE_ALPHA: f32 = 0.78;
-/// 非選択 lane の地メタ・アイコンの不透明度。
-pub const NEON_OFF_META_ALPHA: f32 = 0.52;
 /// 非選択 lane の通常の PresenceDot・バッジの不透明度。
 pub const NEON_OFF_DOT_ALPHA: f32 = 0.48;
-/// 消灯ガラス管の輪郭の不透明度（`surface_border_subtle` に掛ける）。
-pub const NEON_OFF_OUTLINE_ALPHA: f32 = 0.45;
-/// 消灯ガラス管の暗面の不透明度（`surface_bg_subtle` に掛ける）。
-pub const NEON_OFF_FILL_ALPHA: f32 = 0.28;
 /// 通電中の lane の `PresenceDot` を囲む外周リング（`◉`、`brand_primary`）の張り出し。
 /// dot の外側に暗い隙間を挟んで 1px のリングを描く（8px dot なら外径 13px）。
 /// リングは dot の箱に重ねるだけで、行のレイアウト（幅・高さ・幹の X）は変えない。
@@ -397,112 +404,6 @@ impl NeonState {
             Self::Off { .. } => NEON_OFF_TITLE_ALPHA,
         }
     }
-
-    /// 地メタ・アイコンの不透明度。
-    #[must_use]
-    pub const fn meta_alpha(self) -> f32 {
-        match self {
-            Self::On => 1.0,
-            Self::Off { .. } => NEON_OFF_META_ALPHA,
-        }
-    }
-}
-
-// ── 子の状態・数のグルーピングドット ─────────────────────────────────────────────────────
-
-/// 子ドット 1 粒の色の種類（data）。宣言順 = 重要度順（`Ord` で並べると `NeedsYou` が先頭）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ChildDotTone {
-    /// needs_you か wire 未読がある（最優先）。
-    NeedsYou,
-    /// 稼働中。
-    Working,
-    /// 待機中。
-    Idle,
-}
-
-/// 子ドットの標準の上限。超えた分は `+n` で添える。
-pub const CHILD_DOTS_MAX: usize = 5;
-
-/// sub-lane 1 本のドットの色を決める（calculation）。needs_you / wire 未読が working より先。
-#[must_use]
-pub const fn child_dot_tone(needs_you: bool, wire_unread: usize, working: bool) -> ChildDotTone {
-    if needs_you || wire_unread > 0 {
-        ChildDotTone::NeedsYou
-    } else if working {
-        ChildDotTone::Working
-    } else {
-        ChildDotTone::Idle
-    }
-}
-
-/// 親の行に並べる子の状態・数の集計（data）。sub-lane のカプセルと稼働中 Subagent のカプセルの 2 群。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ChildDotsSummary {
-    /// sub-lane ごとのドット。重要度順（NeedsYou → Working → Idle）にソート済み。
-    pub sub_lanes: Vec<ChildDotTone>,
-    /// 稼働中の Subagent の数。
-    pub running_subagents: usize,
-}
-
-impl ChildDotsSummary {
-    /// sub-lane のドットを重要度順に並べて集計を作る（calculation）。
-    #[must_use]
-    pub fn new(mut sub_lanes: Vec<ChildDotTone>, running_subagents: usize) -> Self {
-        sub_lanes.sort();
-        Self {
-            sub_lanes,
-            running_subagents,
-        }
-    }
-
-    /// 両方 0 件なら何も描かない。
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.sub_lanes.is_empty() && self.running_subagents == 0
-    }
-}
-
-/// 先頭 `max_dots` 個と、溢れた個数を返す（calculation）。
-#[must_use]
-pub fn visible_dots_and_overflow<T>(items: &[T], max_dots: usize) -> (&[T], usize) {
-    let shown = items.len().min(max_dots);
-    (&items[..shown], items.len() - shown)
-}
-
-/// 総数を「描く粒の数」と「溢れた数」に分ける（calculation）。
-#[must_use]
-pub const fn capped_count_and_overflow(total: usize, max_dots: usize) -> (usize, usize) {
-    let shown = if total < max_dots { total } else { max_dots };
-    (shown, total - shown)
-}
-
-/// 地ワンライナーの明度（data）。`body` は now・地メタ・区切り、`word` は状態語。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TailAlpha {
-    pub body: f32,
-    pub word: f32,
-}
-
-impl TailAlpha {
-    /// 何も落とさない（通電中と同じ）。
-    pub const FULL: Self = Self {
-        body: 1.0,
-        word: 1.0,
-    };
-}
-
-/// 地ワンライナーの明度を決める（calculation）。消灯中は地を落とすが、パイロット球の lane の
-/// `you` だけは明度 1.0 で灯す。
-#[must_use]
-pub fn tail_alpha(neon: NeonState, status_text: &str) -> TailAlpha {
-    let body = neon.meta_alpha();
-    let word = if status_text == "you" {
-        neon.signal_alpha()
-    } else {
-        body
-    };
-    TailAlpha { body, word }
 }
 
 /// コンソールへの書き込みのうち、見ているだけの操作（alt-screen のホイールが送る矢印キー、
@@ -560,7 +461,7 @@ pub fn pin_monogram(display_name: &str) -> String {
         .map_or_else(|| "#".to_string(), |c| c.to_uppercase().collect())
 }
 
-// ── Selected カードの地トークン ─────────────────────────────────────────────────────────────
+// ── 選択中の lane の地トークン ─────────────────────────────────────────────────────────────
 
 /// `SubStatusWire` を地のコンパクトトークンにする（calculation）。
 /// 並び: `Tier X` → `~dirty` → `↑ahead` → `↓behind` → `merged`（0 や欠けは出さない）。
@@ -661,57 +562,87 @@ mod tests {
         assert_eq!(decayed_heat(-1.0, 0, 0), 0.0);
     }
 
-    fn key(path: &str, pin: Option<usize>, needs_you: bool, warmth: f64) -> ProcessingSortKey {
-        ProcessingSortKey {
+    fn key(path: &str, band: LiveBand, pin: Option<usize>, warmth: f64) -> LiveSortKey {
+        LiveSortKey {
             path: path.into(),
+            band,
             min_pin_slot: pin,
-            needs_you,
             warmth,
         }
     }
 
     #[test]
-    fn processing_order_puts_pins_first_then_needs_you_band_then_warmth() {
-        let keys = vec![
-            key("/cold", None, false, 0.1),
-            key("/pin3", Some(3), false, 0.0),
-            key("/hot", None, false, 5.0),
-            key("/asking", None, true, 0.0),
-            key("/pin1", Some(1), false, 0.0),
-            key("/warm", None, false, 1.0),
+    fn live_band_puts_needs_you_before_working_before_idle() {
+        assert_eq!(LiveBand::resolve(true, true), LiveBand::NeedsYou);
+        assert_eq!(LiveBand::resolve(true, false), LiveBand::NeedsYou);
+        assert_eq!(LiveBand::resolve(false, true), LiveBand::Working);
+        assert_eq!(LiveBand::resolve(false, false), LiveBand::Idle);
+        assert!(LiveBand::NeedsYou < LiveBand::Working && LiveBand::Working < LiveBand::Idle);
+    }
+
+    #[test]
+    fn live_order_is_pins_then_band_then_warmth() {
+        use LiveBand::{Idle, NeedsYou, Working};
+        let keys = [
+            key("/work-hot", Working, None, 5.0),
+            key("/work-pin8", Working, Some(8), 0.0),
+            key("/idle-hot", Idle, None, 100.0),
+            key("/work-cold", Working, None, 1.0),
+            key("/you-cold", NeedsYou, None, 0.0),
+            key("/work-pin2", Working, Some(2), 0.0),
+            key("/you-pin5", NeedsYou, Some(5), 0.0),
+            key("/idle-pin1", Idle, Some(1), 9.0),
         ];
         assert_eq!(
-            order_processing_repos(&keys),
-            vec!["/pin1", "/pin3", "/asking", "/hot", "/warm", "/cold"]
+            order_live_repos(&keys),
+            [
+                "/idle-pin1",
+                "/work-pin2",
+                "/you-pin5",
+                "/work-pin8",
+                "/you-cold",
+                "/work-hot",
+                "/work-cold",
+                "/idle-hot",
+            ]
         );
     }
 
     #[test]
-    fn processing_order_is_stable_for_ties() {
-        let keys = vec![
-            key("/b", None, false, 0.0),
-            key("/a", None, false, 0.0),
-            key("/c", None, true, 1.0),
-            key("/d", None, true, 1.0),
-        ];
-        assert_eq!(order_processing_repos(&keys), vec!["/c", "/d", "/b", "/a"]);
+    fn pinned_repos_stay_in_slot_order_for_every_band_and_warmth() {
+        use LiveBand::{Idle, NeedsYou, Working};
+        let bands = [NeedsYou, Working, Idle];
+        let expected: Vec<String> = (1..=8)
+            .map(|n| format!("/pin{n}"))
+            .chain(["/you", "/work", "/idle"].map(String::from))
+            .collect();
+        // 8 枠 × 3 帯の全組合せ（3^8）。熱量は番号と同順・逆順の両方で当てる
+        for combo in 0..3usize.pow(8) {
+            for hot_first in [false, true] {
+                let mut keys = vec![
+                    key("/idle", Idle, None, 1_000.0),
+                    key("/work", Working, None, 500.0),
+                    key("/you", NeedsYou, None, 0.0),
+                ];
+                // 入力は番号の逆順にして、安定ソートの入力順に助けられないようにする
+                for n in (1..=8usize).rev() {
+                    let band = bands[combo / 3usize.pow(n as u32 - 1) % 3];
+                    let warmth = if hot_first { 9 - n } else { n } as f64;
+                    keys.push(key(&format!("/pin{n}"), band, Some(n), warmth));
+                }
+                assert_eq!(order_live_repos(&keys), expected, "combo={combo}");
+            }
+        }
     }
 
     #[test]
-    fn lane_order_key_sorts_pins_then_lead_then_subs_by_name() {
-        let mut lanes = [
-            ("zeta", true, None),
-            ("lead", false, None),
-            ("alpha", true, None),
-            ("pinned-sub", true, Some(5)),
-            ("pinned-other", true, Some(2)),
+    fn live_order_keeps_registration_order_for_ties() {
+        let keys = [
+            key("/c", LiveBand::Idle, None, 1.0),
+            key("/a", LiveBand::Idle, None, 1.0),
+            key("/b", LiveBand::Idle, None, 1.0),
         ];
-        lanes.sort_by_key(|(name, is_sub, pin)| lane_order_key(*pin, *is_sub, name));
-        let names: Vec<&str> = lanes.iter().map(|(n, _, _)| *n).collect();
-        assert_eq!(
-            names,
-            vec!["pinned-other", "pinned-sub", "lead", "alpha", "zeta"]
-        );
+        assert_eq!(order_live_repos(&keys), ["/c", "/a", "/b"]);
     }
 
     #[test]
@@ -816,21 +747,12 @@ mod tests {
     }
 
     #[test]
-    fn dot_selection_ring_stays_inside_row_padding_and_keeps_trunk_x() {
-        use crate::ui::lanes_tree::{
-            LANE_ROW_BORDER_PX, LEAD_DOT_DIAMETER_PX, LEAD_ROW_PAD_LEFT_PX, SUB_ROW_PAD_LEFT_PX,
-            TREE_L2_TRUNK_X,
-        };
-        // リングは行の左 padding の内側に収まる（枠線に食い込まない）
-        const { assert!(DOT_SELECTION_RING_OUTSET_PX < LEAD_ROW_PAD_LEFT_PX) };
-        const { assert!(DOT_SELECTION_RING_OUTSET_PX < SUB_ROW_PAD_LEFT_PX) };
+    fn dot_selection_ring_stays_inside_row_padding() {
+        use crate::ui::lanes_tree::{LANE_ROW_PAD_LEFT_PX, LEAD_DOT_DIAMETER_PX};
+        // リングは行の左 padding の内側に収まる（行の外へはみ出さない）
+        const { assert!(DOT_SELECTION_RING_OUTSET_PX < LANE_ROW_PAD_LEFT_PX) };
         // 8px dot なら外径 13px（内側に暗い隙間 + 1px のリング）
         assert_eq!(dot_selection_ring_diameter(LEAD_DOT_DIAMETER_PX), 13.0);
-        // 第 2 段の幹 X は dot の中心のまま（リングはレイアウトを動かさない）
-        assert_eq!(
-            TREE_L2_TRUNK_X,
-            LANE_ROW_BORDER_PX + LEAD_ROW_PAD_LEFT_PX + LEAD_DOT_DIAMETER_PX * 0.5
-        );
     }
 
     #[test]
@@ -856,31 +778,12 @@ mod tests {
             NeonState::Off { pilot: false }.signal_alpha(),
             NEON_OFF_DOT_ALPHA
         );
-        // パイロット球でも本体（タイトル・地）は消灯のまま
+        // パイロット球でもタイトルは消灯のまま
         assert_eq!(
             NeonState::Off { pilot: true }.title_alpha(),
             NEON_OFF_TITLE_ALPHA
         );
-        assert_eq!(
-            NeonState::Off { pilot: true }.meta_alpha(),
-            NEON_OFF_META_ALPHA
-        );
         assert_eq!(NeonState::On.title_alpha(), 1.0);
-    }
-
-    #[test]
-    fn tail_alpha_keeps_pilot_you_lit_and_dims_the_rest_when_off() {
-        let on = tail_alpha(NeonState::On, "you");
-        assert_eq!(on, TailAlpha::FULL);
-        let pilot_you = tail_alpha(NeonState::Off { pilot: true }, "you");
-        assert_eq!(pilot_you.word, 1.0);
-        assert_eq!(pilot_you.body, NEON_OFF_META_ALPHA);
-        // パイロットでも you 以外の状態語は地と同じ明度
-        let pilot_working = tail_alpha(NeonState::Off { pilot: true }, "working");
-        assert_eq!(pilot_working.word, NEON_OFF_META_ALPHA);
-        // パイロットでない you（wire 未読も awaiting も無い）は消灯の dot と同じ
-        let dark_you = tail_alpha(NeonState::Off { pilot: false }, "you");
-        assert_eq!(dark_you.word, NEON_OFF_DOT_ALPHA);
     }
 
     #[test]
@@ -1006,75 +909,7 @@ mod tests {
         assert_eq!(roots, vec![false, true]);
     }
 
-    // ── 子の状態・数のグルーピングドット ──
-
-    #[test]
-    fn child_dot_tone_prefers_needs_you_over_working() {
-        assert_eq!(child_dot_tone(true, 0, true), ChildDotTone::NeedsYou);
-        assert_eq!(child_dot_tone(false, 2, false), ChildDotTone::NeedsYou);
-        assert_eq!(child_dot_tone(false, 0, true), ChildDotTone::Working);
-        assert_eq!(child_dot_tone(false, 0, false), ChildDotTone::Idle);
-    }
-
-    #[test]
-    fn child_dots_summary_sorts_by_importance() {
-        let summary = ChildDotsSummary::new(
-            vec![
-                ChildDotTone::Idle,
-                ChildDotTone::Working,
-                ChildDotTone::NeedsYou,
-                ChildDotTone::Idle,
-                ChildDotTone::NeedsYou,
-            ],
-            3,
-        );
-        assert_eq!(
-            summary.sub_lanes,
-            vec![
-                ChildDotTone::NeedsYou,
-                ChildDotTone::NeedsYou,
-                ChildDotTone::Working,
-                ChildDotTone::Idle,
-                ChildDotTone::Idle,
-            ]
-        );
-        assert_eq!(summary.running_subagents, 3);
-    }
-
-    #[test]
-    fn child_dots_summary_is_empty_only_when_both_zero() {
-        assert!(ChildDotsSummary::default().is_empty());
-        assert!(ChildDotsSummary::new(Vec::new(), 0).is_empty());
-        assert!(!ChildDotsSummary::new(vec![ChildDotTone::Idle], 0).is_empty());
-        assert!(!ChildDotsSummary::new(Vec::new(), 1).is_empty());
-    }
-
-    #[test]
-    fn visible_dots_cap_and_overflow() {
-        let items = [1, 2, 3, 4, 5, 6, 7];
-        assert_eq!(
-            visible_dots_and_overflow(&items, CHILD_DOTS_MAX),
-            (&items[..5], 2)
-        );
-        assert_eq!(
-            visible_dots_and_overflow(&items[..5], CHILD_DOTS_MAX),
-            (&items[..5], 0)
-        );
-        let empty: [i32; 0] = [];
-        assert_eq!(
-            visible_dots_and_overflow(&empty, CHILD_DOTS_MAX),
-            (&empty[..], 0)
-        );
-    }
-
-    #[test]
-    fn capped_count_cap_and_overflow() {
-        assert_eq!(capped_count_and_overflow(0, CHILD_DOTS_MAX), (0, 0));
-        assert_eq!(capped_count_and_overflow(5, CHILD_DOTS_MAX), (5, 0));
-        assert_eq!(capped_count_and_overflow(6, CHILD_DOTS_MAX), (5, 1));
-    }
-
-    // ── 視界外の Selected だけ見える位置へ（Q3） ──
+    // ── 視界外の選択だけ見える位置へ ──
 
     const VP: VSpan = VSpan {
         top: 100.0,
@@ -1115,7 +950,7 @@ mod tests {
 
     #[test]
     fn reveal_scrolls_down_minimally_to_show_whole_card_below_viewport() {
-        // 見出しが viewport の下に出ている。収まるカードは下端を viewport の下端に合わせる
+        // 見出しが viewport の下に出ている。収まる行は下端を viewport の下端に合わせる
         let item = VSpan {
             top: 500.0,
             bottom: 600.0,
@@ -1125,7 +960,7 @@ mod tests {
 
     #[test]
     fn reveal_aligns_top_when_card_is_taller_than_viewport() {
-        // viewport より高いカードは上端を合わせる（下端合わせだと見出しが上に消える）
+        // viewport より高い行は上端を合わせる（下端合わせだと見出しが上に消える）
         let item = VSpan {
             top: 500.0,
             bottom: 1000.0,

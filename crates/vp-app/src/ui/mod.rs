@@ -955,6 +955,20 @@ impl VpShell {
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
                 }
+                AppEvent::MidiPinsChanged(value) => {
+                    // LED と再描画は batch の終わりの `sync_midi_feedback` / `cx.notify` が反映する
+                    if self
+                        .runtime
+                        .midi_pins
+                        .borrow_mut()
+                        .apply_external(value.clone())
+                    {
+                        self.lanes_panel
+                            .spatial
+                            .borrow_mut()
+                            .refresh_processings_order();
+                    }
+                }
                 AppEvent::DeviceEvent { payload } => {
                     let kind = payload.get("kind").and_then(|v| v.as_str());
                     if kind == Some("gears") {
@@ -979,8 +993,21 @@ impl VpShell {
                     follow_up_ipc.extend(self.lanes_panel.on_local_urls_result(result));
                     saw_local_urls = true;
                 }
-                AppEvent::ReposLoaded(_) | AppEvent::LanesLoaded { .. } => {
+                AppEvent::ReposLoaded(_) => {
                     saw_lanes_changed = true;
+                }
+                AppEvent::LanesLoaded {
+                    repo_path, lanes, ..
+                } => {
+                    saw_lanes_changed = true;
+                    // dispatch の後では、消えた lane が一覧から引けない
+                    for addr in crate::app::on_lanes::removed_lane_addrs(
+                        &self.ui.sidebar_state,
+                        repo_path,
+                        lanes,
+                    ) {
+                        self.forget_chat_scroll(&addr);
+                    }
                 }
                 AppEvent::SubCreateResult {
                     repo_path, error, ..
@@ -1737,12 +1764,22 @@ impl VpShell {
         let mut last_send_gate = (true, false);
         // Slash 補完の絞り込み語。打鍵ごとに変わるので、送信可否とは別に観測して再描画する。
         let mut last_slash_query: Option<String> = None;
+        let mut had_at = false;
         let observe_lane = lane.to_string();
         cx.observe(&input, move |shell, textarea, cx| {
             let ta = textarea.read(cx);
             let next_gate = (ta.text().trim().is_empty(), ta.is_composing());
             let next_query = crate::chat::slash::slash_query(ta.text()).map(str::to_owned);
-            let mut dirty = false;
+            shell
+                .chat_ui
+                .at_mentions
+                .entry((observe_lane.clone(), session))
+                .or_default()
+                .observe_text(ta.text());
+            // `@` 補完は caret の移動でも語が変わる（語の抽出は描画時に行う）。
+            // 消した直後にも 1 回描き直し、閉じたことを反映する。
+            let has_at = ta.text().contains('@');
+            let mut dirty = std::mem::replace(&mut had_at, has_at) || has_at;
             if next_gate != last_send_gate {
                 last_send_gate = next_gate;
                 dirty = true;
@@ -1789,6 +1826,13 @@ impl VpShell {
         self.chat_scrolls.retain(|k, _| keep(k));
         self.chat_ui.scrolls.retain_sessions(lane, live_keys);
         self.chat_ui.retain_sessions(lane, live_keys);
+    }
+
+    /// 消えた lane の読み位置だけを捨てる。残すと、同名で作り直した lane が前の lane の位置で開く。
+    /// 書きかけの入力と添付は、一覧から一時的に消えただけの lane のために残す。
+    fn forget_chat_scroll(&mut self, lane: &str) {
+        self.chat_scrolls.retain(|(l, _), _| l != lane);
+        self.chat_ui.scrolls.retain_sessions(lane, &[]);
     }
 
     pub(crate) fn request_chat_scroll_to_bottom(&mut self, lane: &str, session: u32) {

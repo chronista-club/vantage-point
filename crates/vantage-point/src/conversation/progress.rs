@@ -137,6 +137,7 @@ impl ConversationProgress {
                 }
             }
             ConversationEvent::ToolCallUpdate { tool_use_id, .. } => self.respond(tool_use_id),
+            ConversationEvent::PermissionCancelled { request_id } => self.respond(request_id),
             ConversationEvent::NowLine { text } => self.self_report = Some(short(text)),
             ConversationEvent::MessageChunk { .. }
             | ConversationEvent::ThoughtChunk { .. }

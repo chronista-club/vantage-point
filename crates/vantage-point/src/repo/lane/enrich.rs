@@ -67,13 +67,15 @@ pub(crate) fn apply_claude_catalog(
         if EngineKind::from_agent(&s.agent) != Some(EngineKind::Claude) {
             continue;
         }
-        let selected_model = s
+        let settings = s
             .settings
             .as_ref()
-            .and_then(crate::conversation::EngineSettings::claude)
-            .and_then(|c| c.model.as_deref());
+            .and_then(crate::conversation::EngineSettings::claude);
+        let selected_model = settings.and_then(|c| c.model.as_deref());
         s.model_choices = catalog.model_choices_for(selected_model);
         s.effort_choices = catalog.effort_choices_for(selected_model);
+        s.output_style_choices =
+            catalog.output_style_choices_for(settings.and_then(|c| c.output_style.as_deref()));
     }
 }
 
@@ -94,8 +96,10 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
                     conversation: s.conversation.clone(),
                     chat_capable: kind.is_some_and(EngineKind::chat_capable),
                     image_capable: kind.is_some_and(EngineKind::image_capable),
+                    attachment_support: kind.and_then(EngineKind::attachment_support),
                     model_choices: kind.map(EngineKind::model_choices).unwrap_or_default(),
                     effort_choices: kind.map(EngineKind::effort_choices).unwrap_or_default(),
+                    output_style_choices: Vec::new(),
                     settings: s.settings.clone(),
                     permission_choices: kind
                         .map(EngineKind::permission_choices)
@@ -114,6 +118,23 @@ fn sessions_view_from_registry(reg: &session_registry::SessionRegistry) -> LaneS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GUI が読む名前（vp-app の `LaneSessionEntryWire::attachment_support`）と、agy だけが出すこと。
+    #[test]
+    fn agy_view_advertises_file_attachments() {
+        let reg: session_registry::SessionRegistry = serde_json::from_value(serde_json::json!({
+            "focused": 1, "root": 1, "next": 3,
+            "sessions": [{"key": 1, "agent": "agy"}, {"key": 2, "agent": "codex"}]
+        }))
+        .unwrap();
+        let view = serde_json::to_value(sessions_view_from_registry(&reg)).unwrap();
+        let support = &view["sessions"][0]["attachment_support"];
+        assert_eq!(support["max_bytes"], 20 * 1024 * 1024);
+        assert_eq!(support["max_total_bytes"], 30 * 1024 * 1024);
+        assert_eq!(support["media_types"][0], "application/pdf");
+        let codex = view["sessions"][1].as_object().unwrap();
+        assert!(!codex.contains_key("attachment_support"));
+    }
 
     #[test]
     fn registry_title_is_projected_into_session_view() {
@@ -186,6 +207,8 @@ mod tests {
                     supported_effort_levels: vec![],
                 },
             ],
+            output_styles: vec!["default".into(), "Explanatory".into()],
+            ..Default::default()
         };
         apply_claude_catalog(&mut info, Some(&catalog));
         let sessions = &info.sessions.unwrap().sessions;
@@ -197,6 +220,8 @@ mod tests {
         assert_eq!(s1_efforts, ["", "low", "high"]);
         assert!(sessions[1].effort_choices.is_empty());
         assert!(sessions[2].model_choices.is_empty());
+        assert_eq!(sessions[0].output_style_choices.len(), 3);
+        assert!(sessions[2].output_style_choices.is_empty());
     }
 
     #[test]

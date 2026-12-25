@@ -1,5 +1,5 @@
-//! Lanes サイドバーの 3 段ネストツリー（`project > lead > sub-lane`）のガイド線と、
-//! 幾何の定数。
+//! Lanes サイドバーの稼働リストのツリー（`Repo（Lead）> sub-lane > Subagent`）のガイド線と、
+//! 幾何の定数。World パネルのツリーもガイド線を共有する。
 //!
 //! - ガイド線は `canvas` の極細の丸エルボー線（地トーン）。稼働中・応答待ちの枝だけ、
 //!   [`super::ambient_path`] のシングルスイープで親から子へ 1 本の淡い光が拍の間合いを置いて通る
@@ -19,75 +19,27 @@ use super::ambient_path::{
 
 /// 1 段ぶんのツリーガター幅。2 段で 32px（200px 最小幅でも本文の幅を残す）。
 pub(crate) const TREE_LEVEL_GUTTER_PX: f32 = 16.0;
-/// 第 1 段の幹の X（ガター内）。Project ヘッダーの `PresenceDot` 中心の真下
-/// （ヘッダー行の左 padding 2px + dot 直径 6px の半分）。
-pub(crate) const TREE_L1_TRUNK_X: f32 = PROJECT_HEADER_PAD_X_PX + PROJECT_DOT_DIAMETER_PX * 0.5;
-/// 第 2 段の幹の X（第 2 段ガター内）。`lead` 行の `PresenceDot` 中心の真下。
-pub(crate) const TREE_L2_TRUNK_X: f32 =
-    LANE_ROW_BORDER_PX + LEAD_ROW_PAD_LEFT_PX + LEAD_DOT_DIAMETER_PX * 0.5;
+/// 1 段ぶんのガター（[`TREE_LEVEL_GUTTER_PX`]）の中での幹の X。
+pub(crate) const TREE_L2_TRUNK_X: f32 = LANE_ROW_PAD_LEFT_PX + LEAD_DOT_DIAMETER_PX * 0.5;
 /// `╰─` の角丸半径。
 pub(crate) const TREE_CORNER_RADIUS_PX: f32 = 4.0;
 
-/// Project ヘッダー行の高さ（操作ボタン 19px と同じ。ラベルもこの高さの縦中央に並べる）。
-pub(crate) const PROJECT_HEADER_ROW_PX: f32 = 19.0;
-/// Project ヘッダー行の左 padding。
-pub(crate) const PROJECT_HEADER_PAD_X_PX: f32 = 2.0;
-/// Project ヘッダーの `PresenceDot` 直径。
-pub(crate) const PROJECT_DOT_DIAMETER_PX: f32 = 6.0;
-/// Project ヘッダーの `PresenceDot` と `RepoIcon` の間隔。
-pub(crate) const PROJECT_DOT_ICON_GAP_PX: f32 = 5.0;
-/// Project ヘッダーの `RepoIcon` とタイトル右カラム（縦マスター基準線）の間隔。
-pub(crate) const PROJECT_ICON_TITLE_GAP_PX: f32 = 7.0;
-/// Project ヘッダー 2 段構成（タイトル行 + 操作バー）の最小高さ。
-pub(crate) const PROJECT_HEADER_MIN_HEIGHT_PX: f32 = 40.0;
-/// lane 行の枠線幅（`border_1`）。
-pub(crate) const LANE_ROW_BORDER_PX: f32 = 1.0;
-/// `lead` 行の左 padding。
-pub(crate) const LEAD_ROW_PAD_LEFT_PX: f32 = 3.0;
-/// `sub-lane` 行の左 padding。
-pub(crate) const SUB_ROW_PAD_LEFT_PX: f32 = 4.0;
+/// lane 行の左 padding。
+pub(crate) const LANE_ROW_PAD_LEFT_PX: f32 = 4.0;
+/// 控えめな lane 行（選択中の 1 行目も同じ）の高さ。選んでも 1 行目の位置と大きさは動かない。
+pub(crate) const LANE_ROW_HEIGHT_PX: f32 = 27.0;
+/// 行頭の `#N` を置く幅。
+pub(crate) const PIN_SLOT_WIDTH_PX: f32 = 17.0;
+/// 枝の終点から sub-lane 行の左端までの、幹から見た長さ。
+pub(crate) const TREE_BRANCH_LEN_PX: f32 = 10.0;
+/// Subagent の子枝 1 行の上端から、見出し行の縦中央まで（枝を折る位置）。
+pub(crate) const SUBAGENT_BRANCH_Y_PX: f32 = 9.0;
 /// `lead` 行の `PresenceDot` 直径。
 pub(crate) const LEAD_DOT_DIAMETER_PX: f32 = 8.0;
-/// `lead` 行の `PresenceDot` とタイトル文字頭の間隔（`8.0 + 6.0 = 14.0`）。
-pub(crate) const LEAD_DOT_TITLE_GAP_PX: f32 = 6.0;
-/// `lead` カード内部（padding の内側）での全テキスト行の左インデント（`14.0px`）。
-pub(crate) const LEAD_CONTENT_INDENT_PX: f32 = LEAD_DOT_DIAMETER_PX + LEAD_DOT_TITLE_GAP_PX;
-/// `lead` カード枠の左外縁からタイトル・status・meta 文字頭までの合計オフセット（`1.0 + 3.0 + 14.0 = 18.0px`）。
-pub(crate) const LEAD_TEXT_OFFSET_PX: f32 =
-    LANE_ROW_BORDER_PX + LEAD_ROW_PAD_LEFT_PX + LEAD_CONTENT_INDENT_PX;
-/// アイコン無し時も含めた縦マスター基準線 X の最小値（`16.0 + 18.0 = 34.0px`）。
-pub(crate) const MIN_FOCUS_KEYLINE_X_PX: f32 = TREE_LEVEL_GUTTER_PX + LEAD_TEXT_OFFSET_PX;
-/// Selected カード外周の左右余白合計（一覧 px 8 + カード枠 2 + content_col pl 4 + pr 6 = 20px）。
-pub(crate) const FOCUS_CARD_OUTER_CHROME_PX: f32 = 20.0;
-/// 最小サイドバー幅（200px）でも確保する基準線右側の最小本文幅。
-pub(crate) const FOCUS_MIN_BODY_WIDTH_PX: f32 = 120.0;
+/// `PresenceDot` とタイトル（Lead は Repo アイコン）の間隔。
+pub(crate) const DOT_TITLE_GAP_PX: f32 = 6.0;
 /// `sub-lane` 行の `PresenceDot` 直径。
 pub(crate) const SUB_DOT_DIAMETER_PX: f32 = 7.5;
-/// lane 行のタイトル行の行高（dot はこの行の縦中央に並ぶ）。
-pub(crate) const LANE_TITLE_LINE_PX: f32 = 16.0;
-/// sub-lane 行を包む上下の余白。
-pub(crate) const SUB_ROW_WRAP_PAD_Y_PX: f32 = 1.5;
-
-/// この幅未満では lane 行の操作ボタン群をタイトルの下段へ回す（重なり・横溢れ防止）。
-pub(crate) const FOCUS_ROW_COMPACT_BELOW_SIDEBAR_PX: f32 = 244.0;
-
-/// lane 行の上下 padding（Live Editor の card padding から決まる）。
-#[must_use]
-pub(crate) fn lane_row_pad_y(card_padding: f32) -> f32 {
-    (card_padding * 0.45).clamp(3.0, 5.0)
-}
-
-/// lane 行の上端からタイトル行の dot 中心までの高さ。
-#[must_use]
-pub(crate) fn lane_row_dot_center_y(card_padding: f32) -> f32 {
-    LANE_ROW_BORDER_PX + lane_row_pad_y(card_padding) + LANE_TITLE_LINE_PX * 0.5
-}
-
-/// 操作ボタン群をタイトル下段へ回すか。
-#[must_use]
-pub(crate) fn focus_row_is_compact(sidebar_width: f32) -> bool {
-    sidebar_width < FOCUS_ROW_COMPACT_BELOW_SIDEBAR_PX
-}
 
 // ── ガイド線の幾何 ───────────────────────────────────────────────────────────────────────────
 
@@ -204,8 +156,8 @@ pub(crate) fn tree_guide_polylines(
     }
 }
 
-/// ツリーのガイド線の太さ（静かで上品な極細線）。
-pub(crate) const TREE_GUIDE_WIDTH_PX: f32 = 1.15;
+/// ツリーのガイド線の太さ（1px の極細線）。
+pub(crate) const TREE_GUIDE_WIDTH_PX: f32 = 1.0;
 
 /// ガイド線の色と状態。
 #[derive(Debug, Clone, Copy)]
@@ -412,118 +364,6 @@ pub(crate) fn render_tree_stub_overlay(
 
 // ── lane 行の段と、行・カードの横に並べるガター ─────────────────────────────────────────────
 
-/// アクティブ Repo ツリーの中での lane の位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FocusLaneRole {
-    /// 第 1 段の `lead`（Project の唯一の子）。
-    Lead { has_subs: bool, tree_expanded: bool },
-    /// 第 2 段の `sub-lane`（`lead` の子）。
-    Sub { is_last: bool },
-    /// `lead` が無い異常ケースの `sub-lane`。Project の直下（第 1 段）に吊るす。
-    OrphanSub { is_last: bool },
-}
-
-/// Project ヘッダー左カラムの高さ（2 段右カラムと調和しつつ大きなアイコンも収める）。
-#[must_use]
-pub(crate) fn project_header_left_height(icon_px: f32) -> f32 {
-    let safe = if icon_px.is_finite() {
-        icon_px.max(0.0)
-    } else {
-        0.0
-    };
-    safe.max(PROJECT_HEADER_MIN_HEIGHT_PX)
-}
-
-/// アイコンサイズに応じた Project ヘッダー `PresenceDot` 真下の幹開始 Y。
-#[must_use]
-pub(crate) fn project_header_stub_top_for_icon(icon_px: f32) -> f32 {
-    project_header_left_height(icon_px) * 0.5 + PROJECT_DOT_DIAMETER_PX * 0.5 + 1.0
-}
-
-/// Selected カードの縦マスター基準線（Keyline）と第 1 段・第 2 段ガター幅の純粋計算結果。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FocusTreeLayout {
-    pub(crate) icon_px: f32,
-    pub(crate) header_left_h: f32,
-    pub(crate) header_stub_top_y: f32,
-    pub(crate) keyline_x: f32,
-    pub(crate) l1_gutter_w: f32,
-    pub(crate) l2_gutter_w: f32,
-}
-
-impl FocusTreeLayout {
-    #[must_use]
-    pub(crate) fn compute(raw_icon_px: f32, has_icon: bool, sidebar_width: f32) -> Self {
-        use super::editor_host::{
-            DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX, DEFAULT_SIDEBAR_WIDTH_PX,
-            SIDEBAR_REPO_ICON_SIZE_MAX, SIDEBAR_REPO_ICON_SIZE_MIN, SIDEBAR_WIDTH_MIN,
-        };
-        let min_icon = SIDEBAR_REPO_ICON_SIZE_MIN as f32;
-        let max_icon = SIDEBAR_REPO_ICON_SIZE_MAX as f32;
-        let base_icon = if raw_icon_px.is_finite() {
-            raw_icon_px.clamp(min_icon, max_icon)
-        } else {
-            DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX
-        };
-        let safe_sidebar = if sidebar_width.is_finite() {
-            sidebar_width.max(SIDEBAR_WIDTH_MIN as f32)
-        } else {
-            DEFAULT_SIDEBAR_WIDTH_PX
-        };
-        let fixed_left_gaps = PROJECT_HEADER_PAD_X_PX
-            + PROJECT_DOT_DIAMETER_PX
-            + PROJECT_DOT_ICON_GAP_PX
-            + PROJECT_ICON_TITLE_GAP_PX;
-        let max_keyline_x = (safe_sidebar - FOCUS_CARD_OUTER_CHROME_PX - FOCUS_MIN_BODY_WIDTH_PX)
-            .max(MIN_FOCUS_KEYLINE_X_PX);
-
-        let (icon_px, keyline_x) = if has_icon {
-            let max_allowed_icon = (max_keyline_x - fixed_left_gaps).max(min_icon);
-            let icon = base_icon.min(max_allowed_icon);
-            (icon, fixed_left_gaps + icon)
-        } else {
-            (0.0, MIN_FOCUS_KEYLINE_X_PX)
-        };
-        let l1_gutter_w = (keyline_x - LEAD_TEXT_OFFSET_PX).max(TREE_LEVEL_GUTTER_PX);
-        let l2_gutter_w = (keyline_x - l1_gutter_w).max(TREE_LEVEL_GUTTER_PX);
-        let header_left_h = project_header_left_height(icon_px);
-        let header_stub_top_y = project_header_stub_top_for_icon(icon_px);
-
-        Self {
-            icon_px,
-            header_left_h,
-            header_stub_top_y,
-            keyline_x,
-            l1_gutter_w,
-            l2_gutter_w,
-        }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn lead_dot_center_x(self) -> f32 {
-        self.l1_gutter_w + TREE_L2_TRUNK_X
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn lead_text_start_x(self) -> f32 {
-        self.l1_gutter_w + LEAD_TEXT_OFFSET_PX
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn l2_trunk_abs_x(self) -> f32 {
-        self.l1_gutter_w + TREE_L2_TRUNK_X
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn sub_card_left_x(self) -> f32 {
-        self.l1_gutter_w + self.l2_gutter_w
-    }
-}
-
 /// 幅付きの 1 段ガター。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SizedTreeGuide {
@@ -531,136 +371,105 @@ pub(crate) struct SizedTreeGuide {
     pub(crate) guide: TreeGuide,
 }
 
-/// 幅付きガターの組（lane 行・インラインカード・子 stub）。
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SizedFocusLaneGuides {
-    pub(crate) row: Vec<SizedTreeGuide>,
-    pub(crate) cards: Vec<SizedTreeGuide>,
-    pub(crate) child_stub_top: Option<f32>,
+/// 稼働リストの横の幾何（calculation の結果）。Lead がピンを持つ Repo が 1 つでもあれば、全 Repo の行の
+/// 行頭に `#N` の列を空けて `PresenceDot` と幹の X を揃える。1 つも無ければ列ごと詰める。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LiveTreeLayout {
+    /// Repo の行（Lead の 1 行 / 見出し行）の `#N` 列の幅。
+    pub(crate) lead_pin_w: f32,
 }
 
-#[must_use]
-pub(crate) fn focus_lane_guides_for_layout(
-    role: FocusLaneRole,
-    row_dot_center_y: f32,
-    layout: FocusTreeLayout,
-) -> SizedFocusLaneGuides {
-    match role {
-        FocusLaneRole::Lead {
-            has_subs,
-            tree_expanded,
-        } => {
-            let opens_children = has_subs && tree_expanded;
-            SizedFocusLaneGuides {
-                row: vec![SizedTreeGuide {
-                    width_px: layout.l1_gutter_w,
-                    guide: TreeGuide::connector_to(
-                        true,
-                        TREE_L1_TRUNK_X,
-                        row_dot_center_y,
-                        layout.l1_gutter_w,
-                    ),
-                }],
-                cards: vec![
-                    SizedTreeGuide {
-                        width_px: layout.l1_gutter_w,
-                        guide: TreeGuide::Spacer,
-                    },
-                    SizedTreeGuide {
-                        width_px: layout.l2_gutter_w,
-                        guide: TreeGuide::continuation(opens_children, TREE_L2_TRUNK_X),
-                    },
-                ],
-                child_stub_top: opens_children
-                    .then_some(row_dot_center_y + LEAD_DOT_DIAMETER_PX * 0.5 + 1.0),
-            }
+impl LiveTreeLayout {
+    #[must_use]
+    pub(crate) const fn new(any_lead_pinned: bool) -> Self {
+        Self {
+            lead_pin_w: if any_lead_pinned {
+                PIN_SLOT_WIDTH_PX
+            } else {
+                0.0
+            },
         }
-        FocusLaneRole::Sub { is_last } => SizedFocusLaneGuides {
-            row: vec![
-                SizedTreeGuide {
-                    width_px: layout.l1_gutter_w,
-                    guide: TreeGuide::Spacer,
-                },
-                SizedTreeGuide {
-                    width_px: layout.l2_gutter_w,
-                    guide: TreeGuide::connector_to(
-                        is_last,
-                        TREE_L2_TRUNK_X,
-                        SUB_ROW_WRAP_PAD_Y_PX + row_dot_center_y,
-                        layout.l2_gutter_w,
-                    ),
-                },
-            ],
-            cards: vec![
-                SizedTreeGuide {
-                    width_px: layout.l1_gutter_w,
-                    guide: TreeGuide::Spacer,
-                },
-                SizedTreeGuide {
-                    width_px: layout.l2_gutter_w,
-                    guide: TreeGuide::continuation(!is_last, TREE_L2_TRUNK_X),
-                },
-            ],
-            child_stub_top: None,
-        },
-        FocusLaneRole::OrphanSub { is_last } => SizedFocusLaneGuides {
-            row: vec![SizedTreeGuide {
-                width_px: layout.l1_gutter_w,
-                guide: TreeGuide::connector_to(
-                    is_last,
-                    TREE_L1_TRUNK_X,
-                    SUB_ROW_WRAP_PAD_Y_PX + row_dot_center_y,
-                    layout.l1_gutter_w,
-                ),
-            }],
-            cards: vec![SizedTreeGuide {
-                width_px: layout.l1_gutter_w,
-                guide: TreeGuide::continuation(!is_last, TREE_L1_TRUNK_X),
-            }],
-            child_stub_top: None,
-        },
+    }
+
+    /// sub-lane を吊るす幹の X = Repo の行の `PresenceDot` の中心。
+    #[must_use]
+    pub(crate) fn trunk_x(self) -> f32 {
+        LANE_ROW_PAD_LEFT_PX + self.lead_pin_w + LEAD_DOT_DIAMETER_PX * 0.5
+    }
+
+    /// sub-lane 行の左に置くガターの幅。
+    #[must_use]
+    pub(crate) fn sub_gutter_w(self) -> f32 {
+        self.trunk_x() + TREE_BRANCH_LEN_PX
+    }
+
+    /// Repo の行のタイトル側の文字頭 X（選択中の詳細行もここに揃える）。
+    #[must_use]
+    pub(crate) fn lead_text_x(self) -> f32 {
+        LANE_ROW_PAD_LEFT_PX + self.lead_pin_w + LEAD_DOT_DIAMETER_PX + DOT_TITLE_GAP_PX
+    }
+
+    /// sub-lane 行へ伸ばす枝（途中の子は `├─`、最後の子は `╰─`）。
+    #[must_use]
+    pub(crate) fn sub_connector(self, is_last: bool) -> SizedTreeGuide {
+        self.level_one(TreeGuide::connector_to(
+            is_last,
+            self.trunk_x(),
+            LANE_ROW_HEIGHT_PX * 0.5,
+            self.sub_gutter_w(),
+        ))
+    }
+
+    /// sub-lane 行の下に続く付属の行（Subagent・フォーム）の左に置くガター。後に兄弟が続くなら `│`。
+    #[must_use]
+    pub(crate) fn continuation(self, continues: bool) -> SizedTreeGuide {
+        self.level_one(TreeGuide::continuation(continues, self.trunk_x()))
+    }
+
+    /// Repo の行を兼ねる Lead の Subagent の枝（子枝の Lead は [`sub_subagent_connector`] を使う）。
+    #[must_use]
+    pub(crate) fn lead_subagent_connector(self, continues: bool) -> SizedTreeGuide {
+        self.level_one(TreeGuide::connector_to(
+            !continues,
+            self.trunk_x(),
+            SUBAGENT_BRANCH_Y_PX,
+            self.sub_gutter_w(),
+        ))
+    }
+
+    fn level_one(self, guide: TreeGuide) -> SizedTreeGuide {
+        SizedTreeGuide {
+            width_px: self.sub_gutter_w(),
+            guide,
+        }
     }
 }
 
-/// 稼働中の Subagent 子枝の左に並べる幅付きガター列。
+/// sub-lane 行の中での `PresenceDot` の中心 X（行の左端から）。
 #[must_use]
-pub(crate) fn subagent_row_guides(
-    role: FocusLaneRole,
-    lane_guides: &SizedFocusLaneGuides,
-    continues: bool,
-    branch_y: f32,
-    sub_dot_x: f32,
-    layout: FocusTreeLayout,
-) -> Vec<SizedTreeGuide> {
-    let mut gutters = lane_guides.cards.clone();
-    if matches!(role, FocusLaneRole::Lead { .. }) {
-        gutters.pop();
-        gutters.push(SizedTreeGuide {
-            width_px: layout.l2_gutter_w,
-            guide: TreeGuide::connector_to(
-                !continues,
-                TREE_L2_TRUNK_X,
-                branch_y,
-                layout.l2_gutter_w,
-            ),
-        });
-    } else {
-        gutters.push(SizedTreeGuide {
-            width_px: TREE_LEVEL_GUTTER_PX,
-            guide: TreeGuide::connector_to(!continues, sub_dot_x, branch_y, TREE_LEVEL_GUTTER_PX),
-        });
+pub(crate) fn sub_dot_center_x(pinned: bool) -> f32 {
+    sub_text_x(pinned) - DOT_TITLE_GAP_PX - SUB_DOT_DIAMETER_PX * 0.5
+}
+
+/// sub-lane 行の中でのタイトルの文字頭 X（行の左端から）。
+#[must_use]
+pub(crate) fn sub_text_x(pinned: bool) -> f32 {
+    let pin_w = if pinned { PIN_SLOT_WIDTH_PX } else { 0.0 };
+    LANE_ROW_PAD_LEFT_PX + pin_w + SUB_DOT_DIAMETER_PX + DOT_TITLE_GAP_PX
+}
+
+/// 子枝の lane（Lead / sub-lane）の Subagent の枝（その行の左端から始まる 2 段目のガター）。
+#[must_use]
+pub(crate) fn sub_subagent_connector(pinned: bool, continues: bool) -> SizedTreeGuide {
+    let trunk_x = sub_dot_center_x(pinned);
+    let width_px = trunk_x + TREE_BRANCH_LEN_PX;
+    SizedTreeGuide {
+        width_px,
+        guide: TreeGuide::connector_to(!continues, trunk_x, SUBAGENT_BRANCH_Y_PX, width_px),
     }
-    gutters
 }
 
-/// `keyline_x` によるガター拡幅を加味して、lane 行の操作ボタン群を下段へ回すか判定する。
-#[must_use]
-pub(crate) fn focus_row_is_compact_for_keyline(sidebar_width: f32, keyline_x: f32) -> bool {
-    let extra_indent = (keyline_x - TREE_LEVEL_GUTTER_PX * 2.0).max(0.0);
-    focus_row_is_compact(sidebar_width - extra_indent)
-}
-
-/// 非 Focus 1 行コンパクト行（PROCESSINGS flat root / starting / PAUSED）の図アイコンサイズ。
+/// 1 行コンパクト行（稼働リスト / Paused）の図アイコンサイズ。
 #[must_use]
 pub(crate) fn compact_figure_repo_icon_px(repo_icon_size: f32) -> f32 {
     use super::editor_host::DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX;
@@ -673,19 +482,6 @@ pub(crate) fn compact_figure_repo_icon_px(repo_icon_size: f32) -> f32 {
     (base * 0.65).round().clamp(REPO_ICON_FIGURE_PX, 20.0)
 }
 
-/// 非 Focus 1 行コンパクト行（PROCESSINGS flat sub-lane）の地アイコンサイズ。
-#[must_use]
-pub(crate) fn compact_ground_repo_icon_px(repo_icon_size: f32) -> f32 {
-    use super::editor_host::DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX;
-    use super::repo_icon::REPO_ICON_GROUND_PX;
-    let base = if repo_icon_size.is_finite() {
-        repo_icon_size
-    } else {
-        DEFAULT_SIDEBAR_REPO_ICON_SIZE_PX
-    };
-    (base * 0.5).round().clamp(REPO_ICON_GROUND_PX, 15.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,46 +490,78 @@ mod tests {
         (a - b).abs() < 1e-3
     }
 
-    /// ツリーの段（depth）に応じたガター合計幅。
-    fn tree_indent_px(depth: usize) -> f32 {
-        TREE_LEVEL_GUTTER_PX * depth as f32
-    }
-
     #[test]
-    fn trunk_x_constants_align_under_parent_presence_dots() {
-        // 第 1 段の幹 = Project ヘッダーの dot 中心（padding 2 + 6/2）
-        assert!(approx(TREE_L1_TRUNK_X, 5.0));
-        // 第 2 段の幹（絶対 X = 第 1 段ガター + 第 2 段ガター内の X）= lead 行の dot 中心
-        let lead_dot_center_abs =
-            TREE_LEVEL_GUTTER_PX + LANE_ROW_BORDER_PX + LEAD_ROW_PAD_LEFT_PX + 4.0;
-        assert!(approx(
-            TREE_LEVEL_GUTTER_PX + TREE_L2_TRUNK_X,
-            lead_dot_center_abs
-        ));
-        // 幹は自分のガターの中に収まり、枝は幹より右で終わる
-        for trunk in [TREE_L1_TRUNK_X, TREE_L2_TRUNK_X] {
-            assert!(trunk > 0.0 && trunk < TREE_LEVEL_GUTTER_PX);
-            assert!(TREE_LEVEL_GUTTER_PX > trunk + TREE_CORNER_RADIUS_PX);
+    fn live_tree_trunk_runs_under_the_lead_dot_with_and_without_the_pin_column() {
+        let bare = LiveTreeLayout::new(false);
+        let pinned = LiveTreeLayout::new(true);
+        assert!(approx(bare.trunk_x(), 8.0));
+        assert!(approx(pinned.trunk_x(), bare.trunk_x() + PIN_SLOT_WIDTH_PX));
+        for layout in [bare, pinned] {
+            // 幹 = dot の中心、枝は必ず幹より右で終わり、文字頭は dot の右
+            assert!(layout.sub_gutter_w() > layout.trunk_x() + TREE_CORNER_RADIUS_PX);
+            assert!(approx(
+                layout.lead_text_x(),
+                layout.trunk_x() + LEAD_DOT_DIAMETER_PX * 0.5 + DOT_TITLE_GAP_PX
+            ));
         }
+        // World パネルと共有する 1 段ガターの幹も、幅の中に収まる
+        const { assert!(TREE_L2_TRUNK_X + TREE_CORNER_RADIUS_PX < TREE_LEVEL_GUTTER_PX) };
     }
 
     #[test]
-    fn two_levels_of_gutter_stay_compact_at_minimum_sidebar_width() {
-        // 最小ガター 2 段の基準は 28〜32px
-        let two = tree_indent_px(2);
-        assert!((28.0..=32.0).contains(&two), "two-level gutter = {two}");
-        // 200px（最小幅）では操作ボタン群を下段へ回す
-        assert!(focus_row_is_compact(200.0));
-        assert!(focus_row_is_compact(243.9));
-        assert!(!focus_row_is_compact(244.0));
-        assert!(!focus_row_is_compact(320.0));
+    fn live_tree_uses_tee_for_middle_and_elbow_for_last_sub_lane() {
+        let layout = LiveTreeLayout::new(false);
+        let mid = layout.sub_connector(false);
+        let last = layout.sub_connector(true);
+        let y = LANE_ROW_HEIGHT_PX * 0.5;
+        assert_eq!(
+            mid.guide,
+            TreeGuide::Tee {
+                trunk_x: layout.trunk_x(),
+                branch_y: y,
+                end_x: layout.sub_gutter_w(),
+            }
+        );
+        assert_eq!(
+            last.guide,
+            TreeGuide::Elbow {
+                trunk_x: layout.trunk_x(),
+                branch_y: y,
+                end_x: layout.sub_gutter_w(),
+            }
+        );
+        assert_eq!(
+            layout.continuation(true).guide,
+            TreeGuide::Trunk {
+                trunk_x: layout.trunk_x()
+            }
+        );
+        assert_eq!(layout.continuation(false).guide, TreeGuide::Spacer);
+        // 後に Subagent が続く間は幹を途切れさせない
+        assert!(matches!(
+            layout.lead_subagent_connector(true).guide,
+            TreeGuide::Tee { .. }
+        ));
+        assert!(matches!(
+            layout.lead_subagent_connector(false).guide,
+            TreeGuide::Elbow { .. }
+        ));
     }
 
     #[test]
-    fn lane_row_dot_center_follows_card_padding_clamp() {
-        assert!(approx(lane_row_dot_center_y(0.0), 1.0 + 3.0 + 8.0));
-        assert!(approx(lane_row_dot_center_y(8.0), 1.0 + 3.6 + 8.0));
-        assert!(approx(lane_row_dot_center_y(100.0), 1.0 + 5.0 + 8.0));
+    fn sub_lane_pin_shifts_dot_text_and_subagent_trunk_together() {
+        for pinned in [false, true] {
+            let shift = if pinned { PIN_SLOT_WIDTH_PX } else { 0.0 };
+            assert!(approx(
+                sub_dot_center_x(pinned),
+                LANE_ROW_PAD_LEFT_PX + shift + SUB_DOT_DIAMETER_PX * 0.5
+            ));
+            let sa = sub_subagent_connector(pinned, false);
+            assert!(matches!(
+                sa.guide,
+                TreeGuide::Elbow { trunk_x, .. } if approx(trunk_x, sub_dot_center_x(pinned))
+            ));
+        }
     }
 
     #[test]
@@ -818,156 +646,6 @@ mod tests {
     }
 
     #[test]
-    fn lead_without_sub_lanes_still_connects_project_to_lead_with_elbow() {
-        let layout = FocusTreeLayout::compute(26.0, true, 304.0);
-        let g = focus_lane_guides_for_layout(
-            FocusLaneRole::Lead {
-                has_subs: false,
-                tree_expanded: true,
-            },
-            12.0,
-            layout,
-        );
-        // `● project` ➔ `╰─ ● lead` は sub-lane が 0 本でも必ず引く
-        assert_eq!(
-            g.row,
-            vec![SizedTreeGuide {
-                width_px: layout.l1_gutter_w,
-                guide: TreeGuide::Elbow {
-                    trunk_x: TREE_L1_TRUNK_X,
-                    branch_y: 12.0,
-                    end_x: layout.l1_gutter_w,
-                },
-            }]
-        );
-        assert_eq!(g.child_stub_top, None);
-        assert_eq!(
-            g.cards,
-            vec![
-                SizedTreeGuide {
-                    width_px: layout.l1_gutter_w,
-                    guide: TreeGuide::Spacer,
-                },
-                SizedTreeGuide {
-                    width_px: layout.l2_gutter_w,
-                    guide: TreeGuide::Spacer,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn lead_with_expanded_subs_drops_second_trunk_through_its_inline_cards() {
-        let layout = FocusTreeLayout::compute(26.0, true, 304.0);
-        let g = focus_lane_guides_for_layout(
-            FocusLaneRole::Lead {
-                has_subs: true,
-                tree_expanded: true,
-            },
-            12.0,
-            layout,
-        );
-        assert_eq!(g.child_stub_top, Some(12.0 + 4.0 + 1.0));
-        assert_eq!(
-            g.cards,
-            vec![
-                SizedTreeGuide {
-                    width_px: layout.l1_gutter_w,
-                    guide: TreeGuide::Spacer,
-                },
-                SizedTreeGuide {
-                    width_px: layout.l2_gutter_w,
-                    guide: TreeGuide::Trunk {
-                        trunk_x: TREE_L2_TRUNK_X,
-                    },
-                },
-            ]
-        );
-        // 折りたたみ中は第 2 段の幹を出さない
-        let collapsed = focus_lane_guides_for_layout(
-            FocusLaneRole::Lead {
-                has_subs: true,
-                tree_expanded: false,
-            },
-            12.0,
-            layout,
-        );
-        assert_eq!(collapsed.child_stub_top, None);
-        assert_eq!(collapsed.cards[1].guide, TreeGuide::Spacer);
-    }
-
-    #[test]
-    fn sub_lanes_hang_at_second_level_and_keep_trunk_for_following_siblings() {
-        let layout = FocusTreeLayout::compute(26.0, true, 304.0);
-        let mid = focus_lane_guides_for_layout(FocusLaneRole::Sub { is_last: false }, 12.0, layout);
-        assert_eq!(mid.row.len(), 2);
-        assert_eq!(mid.row[0].guide, TreeGuide::Spacer);
-        assert_eq!(
-            mid.row[1],
-            SizedTreeGuide {
-                width_px: layout.l2_gutter_w,
-                guide: TreeGuide::Tee {
-                    trunk_x: TREE_L2_TRUNK_X,
-                    branch_y: SUB_ROW_WRAP_PAD_Y_PX + 12.0,
-                    end_x: layout.l2_gutter_w,
-                },
-            }
-        );
-        assert_eq!(
-            mid.cards[1].guide,
-            TreeGuide::Trunk {
-                trunk_x: TREE_L2_TRUNK_X
-            }
-        );
-
-        let last = focus_lane_guides_for_layout(FocusLaneRole::Sub { is_last: true }, 12.0, layout);
-        assert!(matches!(last.row[1].guide, TreeGuide::Elbow { .. }));
-        assert_eq!(last.cards[1].guide, TreeGuide::Spacer);
-        // 2 段ぶんのガター合計幅が keyline_x にピタッと揃う
-        assert!(approx(
-            mid.row[0].width_px + mid.row[1].width_px,
-            layout.keyline_x
-        ));
-    }
-
-    #[test]
-    fn orphan_sub_lanes_fall_back_to_first_level_branches() {
-        let layout = FocusTreeLayout::compute(26.0, true, 304.0);
-        let mid =
-            focus_lane_guides_for_layout(FocusLaneRole::OrphanSub { is_last: false }, 12.0, layout);
-        assert_eq!(mid.row.len(), 1);
-        assert!(matches!(
-            mid.row[0].guide,
-            TreeGuide::Tee { trunk_x, .. } if approx(trunk_x, TREE_L1_TRUNK_X)
-        ));
-        assert_eq!(
-            mid.cards,
-            vec![SizedTreeGuide {
-                width_px: layout.l1_gutter_w,
-                guide: TreeGuide::Trunk {
-                    trunk_x: TREE_L1_TRUNK_X,
-                },
-            }]
-        );
-        let last =
-            focus_lane_guides_for_layout(FocusLaneRole::OrphanSub { is_last: true }, 12.0, layout);
-        assert!(matches!(last.row[0].guide, TreeGuide::Elbow { .. }));
-        assert_eq!(last.cards[0].guide, TreeGuide::Spacer);
-    }
-
-    #[test]
-    fn project_header_stub_starts_just_below_project_dot() {
-        assert!(approx(
-            project_header_stub_top_for_icon(26.0),
-            20.0 + 3.0 + 1.0
-        ));
-        assert!(approx(
-            project_header_stub_top_for_icon(36.0),
-            20.0 + 3.0 + 1.0
-        ));
-    }
-
-    #[test]
     fn branch_activity_prefers_needs_you_then_working_then_selected() {
         assert_eq!(
             branch_activity(false, false, true),
@@ -1000,16 +678,14 @@ mod tests {
         // 既定の向き（右・下）では、幾何の描き順をそのまま流れる（反転しない）
         use super::super::ambient_path::{HorizontalFlow, VerticalFlow};
         let guides = [
-            TreeGuide::Trunk {
-                trunk_x: TREE_L1_TRUNK_X,
-            },
+            TreeGuide::Trunk { trunk_x: 5.0 },
             TreeGuide::Tee {
-                trunk_x: TREE_L1_TRUNK_X,
+                trunk_x: 5.0,
                 branch_y: 12.0,
                 end_x: TREE_LEVEL_GUTTER_PX,
             },
             TreeGuide::Elbow {
-                trunk_x: TREE_L1_TRUNK_X,
+                trunk_x: 5.0,
                 branch_y: 12.0,
                 end_x: TREE_LEVEL_GUTTER_PX,
             },
@@ -1031,204 +707,12 @@ mod tests {
 
     // mem_1Ci6gTED4r5JnMDivWCFAA: 縦マスター基準線（Keyline）連動ジオメトリ
     #[test]
-    fn focus_tree_layout_aligns_keyline_lead_text_l2_trunk_and_sub_card_across_icon_sizes() {
-        for (icon_px, expected_keyline, expected_l1) in [
-            (14.0, 34.0, 16.0),
-            (26.0, 46.0, 28.0),
-            (29.0, 49.0, 31.0),
-            (36.0, 56.0, 38.0),
-        ] {
-            let layout = FocusTreeLayout::compute(icon_px, true, 304.0);
-            assert!(approx(layout.icon_px, icon_px), "icon_px={icon_px}");
-            assert!(
-                approx(layout.keyline_x, expected_keyline),
-                "icon_px={icon_px}: keyline_x={}",
-                layout.keyline_x
-            );
-            assert!(
-                approx(layout.l1_gutter_w, expected_l1),
-                "icon_px={icon_px}: l1={}",
-                layout.l1_gutter_w
-            );
-            assert!(
-                approx(layout.l2_gutter_w, 18.0),
-                "icon_px={icon_px}: l2={}",
-                layout.l2_gutter_w
-            );
-            // Repo 名・操作バー・Lead 全テキスト頭・Sub-lane カード枠左端がすべて keyline_x に一致
-            assert!(approx(layout.lead_text_start_x(), layout.keyline_x));
-            assert!(approx(layout.sub_card_left_x(), layout.keyline_x));
-            // 第 2 段の幹の絶対 X が Lead ◎ 中心の真下にピタッと一致
-            assert!(approx(layout.l2_trunk_abs_x(), layout.lead_dot_center_x()));
-            assert!(approx(layout.lead_dot_center_x(), layout.keyline_x - 10.0));
-            // 第 1 段の幹は常に Project ● 中心 (5.0) で角丸ぶん以上の横枝余地を持つ
-            assert!(layout.l1_gutter_w > TREE_L1_TRUNK_X + TREE_CORNER_RADIUS_PX);
-            assert!(layout.l2_gutter_w > TREE_L2_TRUNK_X + TREE_CORNER_RADIUS_PX);
-            // ヘッダー stub は左カラム縦中央の dot (半径 3) の 1px 下から始まる
-            assert!(approx(
-                layout.header_stub_top_y,
-                layout.header_left_h * 0.5 + 3.0 + 1.0
-            ));
-        }
-
-        // アイコン無しフォールバックでも縦マスター基準線が崩れず最小ガター 16px を維持
-        let no_icon = FocusTreeLayout::compute(26.0, false, 304.0);
-        assert!(approx(no_icon.icon_px, 0.0));
-        assert!(approx(no_icon.keyline_x, MIN_FOCUS_KEYLINE_X_PX));
-        assert!(approx(no_icon.l1_gutter_w, TREE_LEVEL_GUTTER_PX));
-        assert!(approx(no_icon.l2_gutter_w, 18.0));
-        assert!(approx(no_icon.lead_text_start_x(), no_icon.keyline_x));
-        assert!(approx(no_icon.sub_card_left_x(), no_icon.keyline_x));
-        assert!(approx(
-            no_icon.l2_trunk_abs_x(),
-            no_icon.lead_dot_center_x()
-        ));
-
-        // 最小サイドバー幅 200px でも本文幅 FOCUS_MIN_BODY_WIDTH_PX 以上が残る
-        let at_200 = FocusTreeLayout::compute(36.0, true, 200.0);
-        let remaining_body = 200.0 - FOCUS_CARD_OUTER_CHROME_PX - at_200.keyline_x;
-        assert!(
-            remaining_body >= FOCUS_MIN_BODY_WIDTH_PX,
-            "remaining_body={remaining_body}"
-        );
-        assert!(approx(at_200.lead_text_start_x(), at_200.keyline_x));
-        assert!(approx(at_200.sub_card_left_x(), at_200.keyline_x));
-        assert!(focus_row_is_compact_for_keyline(200.0, at_200.keyline_x));
-        assert!(!focus_row_is_compact_for_keyline(304.0, at_200.keyline_x));
-    }
-
-    #[test]
-    fn sized_guides_and_subagent_branches_align_trunks_and_endpoints_with_keyline() {
-        let layout = FocusTreeLayout::compute(29.0, true, 304.0);
-        // Lead 行: 幅 l1_gutter_w (31px)、枝終点 31px
-        let lead_guides = focus_lane_guides_for_layout(
-            FocusLaneRole::Lead {
-                has_subs: true,
-                tree_expanded: true,
-            },
-            12.0,
-            layout,
-        );
-        assert_eq!(
-            lead_guides.row,
-            vec![SizedTreeGuide {
-                width_px: 31.0,
-                guide: TreeGuide::Elbow {
-                    trunk_x: TREE_L1_TRUNK_X,
-                    branch_y: 12.0,
-                    end_x: 31.0,
-                },
-            }]
-        );
-        assert_eq!(
-            lead_guides.cards,
-            vec![
-                SizedTreeGuide {
-                    width_px: 31.0,
-                    guide: TreeGuide::Spacer,
-                },
-                SizedTreeGuide {
-                    width_px: 18.0,
-                    guide: TreeGuide::Trunk {
-                        trunk_x: TREE_L2_TRUNK_X,
-                    },
-                },
-            ]
-        );
-
-        // Lead の Subagent 子枝: 幹の絶対 X = 31 + 8 = 39 == Lead ◎ 中心、右端 = 49 == keyline_x
-        let lead_sa = subagent_row_guides(
-            FocusLaneRole::Lead {
-                has_subs: true,
-                tree_expanded: true,
-            },
-            &lead_guides,
-            true,
-            9.0,
-            8.75,
-            layout,
-        );
-        assert_eq!(lead_sa.len(), 2);
-        assert!(approx(
-            lead_sa[0].width_px + TREE_L2_TRUNK_X,
-            layout.lead_dot_center_x()
-        ));
-        assert!(approx(
-            lead_sa[0].width_px + lead_sa[1].width_px,
-            layout.keyline_x
-        ));
-        assert_eq!(
-            lead_sa[1].guide,
-            TreeGuide::Tee {
-                trunk_x: TREE_L2_TRUNK_X,
-                branch_y: 9.0,
-                end_x: 18.0,
-            }
-        );
-
-        // Sub-lane 行: 左ガター合計 31 + 18 = 49 == keyline_x
-        let sub_guides =
-            focus_lane_guides_for_layout(FocusLaneRole::Sub { is_last: false }, 12.0, layout);
-        assert_eq!(sub_guides.row.len(), 2);
-        assert!(approx(
-            sub_guides.row[0].width_px + sub_guides.row[1].width_px,
-            layout.keyline_x
-        ));
-        assert_eq!(
-            sub_guides.row[1].guide,
-            TreeGuide::Tee {
-                trunk_x: TREE_L2_TRUNK_X,
-                branch_y: SUB_ROW_WRAP_PAD_Y_PX + 12.0,
-                end_x: 18.0,
-            }
-        );
-
-        // Sub-lane の Subagent 子枝: 幹の絶対 X = keyline_x + sub_dot_x (8.75)
-        let sub_dot_x = 8.75;
-        let sub_sa = subagent_row_guides(
-            FocusLaneRole::Sub { is_last: false },
-            &sub_guides,
-            false,
-            9.0,
-            sub_dot_x,
-            layout,
-        );
-        assert_eq!(sub_sa.len(), 3);
-        let prefix_w = sub_sa[0].width_px + sub_sa[1].width_px;
-        assert!(approx(prefix_w, layout.keyline_x));
-        assert_eq!(
-            sub_sa[2],
-            SizedTreeGuide {
-                width_px: TREE_LEVEL_GUTTER_PX,
-                guide: TreeGuide::Elbow {
-                    trunk_x: sub_dot_x,
-                    branch_y: 9.0,
-                    end_x: TREE_LEVEL_GUTTER_PX,
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn compact_repo_icon_sizes_scale_proportionally_and_preserve_figure_ground_hierarchy() {
-        for raw in [14.0, 26.0, 29.0, 36.0] {
-            let focus_px = FocusTreeLayout::compute(raw, true, 304.0).icon_px;
-            let fig_px = compact_figure_repo_icon_px(raw);
-            let gnd_px = compact_ground_repo_icon_px(raw);
-            assert!(
-                (13.5..=20.0).contains(&fig_px),
-                "raw={raw}: fig_px={fig_px}"
-            );
-            assert!(
-                (11.0..=15.0).contains(&gnd_px),
-                "raw={raw}: gnd_px={gnd_px}"
-            );
-            assert!(
-                gnd_px < fig_px && fig_px <= focus_px,
-                "raw={raw}: expected {gnd_px} < {fig_px} <= {focus_px}"
-            );
+    fn compact_repo_icon_size_scales_and_stays_inside_the_quiet_row() {
+        for raw in [14.0, 26.0, 29.0, 36.0, f32::NAN] {
+            let px = compact_figure_repo_icon_px(raw);
+            assert!((13.5..=20.0).contains(&px), "raw={raw}: px={px}");
+            assert!(px < LANE_ROW_HEIGHT_PX);
         }
         assert!(approx(compact_figure_repo_icon_px(26.0), 17.0));
-        assert!(approx(compact_ground_repo_icon_px(26.0), 13.0));
     }
 }

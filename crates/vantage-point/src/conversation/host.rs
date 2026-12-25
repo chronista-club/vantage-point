@@ -7,21 +7,32 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use super::claude_context::ClaudeContext;
+use super::claude_queries::{McpServerStatus, mcp_servers, suggested_paths};
 use super::claude_settings::{
-    ClaudeCatalog, ClaudeSettings, normalized_effort, normalized_non_default_model,
+    ClaudeCatalog, ClaudeSettings, commands_changed, normalized_effort,
+    normalized_non_default_model, normalized_output_style,
 };
+use super::claude_shells::{RunningShells, ShellOutput};
+use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
 
 const INIT_REQUEST_ID: &str = "vp-init-1";
 // Claude CLI 2.1.307+ の set_model は API 側の確認と過負荷リトライで最大 15〜18 秒待つため余裕を持たせる。
 const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+// 実測は 1 秒未満。答えない host は諦めて、usage は CLI の起動へ、ゲージは turn 完了の値へ倒す。
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+// 応答しない MCP server への再接続は、CLI が 30 秒で諦めて理由を返す（実測）。それを受け取れる長さにする。
+const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+type ControlReceiver = oneshot::Receiver<Result<serde_json::Value, String>>;
 type PendingControlMap = HashMap<String, oneshot::Sender<Result<serde_json::Value, String>>>;
-pub type CatalogObserver = Arc<dyn Fn() + Send + Sync>;
+/// catalog 到着や engine 側の改名など、lane 投影に出る値が変わった時の通知口。
+pub type ProjectionObserver = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageInput {
@@ -68,6 +79,14 @@ fn fold_in_flight(f: &mut InFlight, out: &super::claude_translate::Ingested) {
 
 pub const RESUME_INTERRUPTED_TURN_ENV: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
 
+/// stdin が閉じた後、`claude -p` が残った背景の仕事を待つ上限（ミリ秒）。
+///
+/// VP は stdin を開いたまま使うので、稼働中の会話には効かない。効くのは daemon が落ちて process が残った
+/// 時だけ。`0`（無制限）にすると、その process がいつまでも居残り得る。
+/// CLI の既定と同じ長さで、VP が上限を外していないことを明示する。
+const BG_WAIT_CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+pub(crate) const BG_WAIT_CEILING_MS: &str = "600000";
+
 #[derive(Debug, Clone)]
 pub struct ClaudeHostConfig {
     pub cwd: String,
@@ -86,6 +105,63 @@ pub enum PermissionDecision {
     Deny { message: String },
 }
 
+/// 回答を待っている `can_use_tool`。
+struct PendingPermission {
+    request_id: String,
+    // 回答時に元の questions を updatedInput へそのまま返すため、request の input を保持する。
+    input: serde_json::Value,
+    // transcript に載らないので、開き直した client へ配り直すために保持する。
+    event: ConversationEvent,
+}
+
+/// 届いた順の未回答の要求。
+///
+/// 出し入れと event の送信を同じ lock の中で行う。一覧に無い要求には、必ず `PermissionCancelled` が
+/// 送信済みになる（`EngineExited` で一括に閉じる時を除く）。
+#[derive(Clone, Default)]
+struct PendingPermissions(Arc<Mutex<Vec<PendingPermission>>>);
+
+impl PendingPermissions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<PendingPermission>> {
+        self.0.lock().expect("pending lock")
+    }
+
+    fn open(
+        &self,
+        tx: &broadcast::Sender<ConversationEvent>,
+        request_id: String,
+        input: serde_json::Value,
+        event: ConversationEvent,
+    ) {
+        let mut pending = self.lock();
+        pending.push(PendingPermission {
+            request_id,
+            input,
+            event: event.clone(),
+        });
+        let _ = tx.send(event);
+    }
+
+    /// 要求を閉じて、その input を返す。待っていない要求なら何も送らず None。
+    fn close(
+        &self,
+        tx: &broadcast::Sender<ConversationEvent>,
+        request_id: &str,
+    ) -> Option<serde_json::Value> {
+        let mut pending = self.lock();
+        let at = pending.iter().position(|p| p.request_id == request_id)?;
+        let closed = pending.remove(at);
+        let _ = tx.send(ConversationEvent::PermissionCancelled {
+            request_id: closed.request_id,
+        });
+        Some(closed.input)
+    }
+
+    fn events(&self) -> Vec<ConversationEvent> {
+        self.lock().iter().map(|p| p.event.clone()).collect()
+    }
+}
+
 // submit と control frame が stdin を共有するため、JSON 1 行と flush を同じ Mutex で直列化する。
 pub struct ClaudeHost {
     child: Child,
@@ -93,26 +169,139 @@ pub struct ClaudeHost {
     event_tx: broadcast::Sender<ConversationEvent>,
     pid: Option<u32>,
     in_flight: Arc<Mutex<InFlight>>,
-    // 回答時に元の questions を updatedInput へそのまま返すため、request の input を保持する。
-    pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pending_permissions: PendingPermissions,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
+    title: Arc<TitleLink>,
     catalog: Arc<Mutex<Option<ClaudeCatalog>>>,
     init_ready: watch::Receiver<bool>,
     exited: Arc<AtomicBool>,
     // SessionInit は一度しか流れず transcript にも無いため、GUI 再接続用に保持する。
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
+    context: ContextLink,
+    query_gate: Arc<tokio::sync::Mutex<()>>,
+    // transcript に無いので、GUI 再接続用に保持する。
+    shells: RunningShells,
+}
+
+/// Context の最新値と、取り直しの合図。
+#[derive(Clone)]
+pub(crate) struct ContextLink {
+    latest: Arc<Mutex<Option<ClaudeContext>>>,
+    // 強い sender は stdout ポンプだけが持つ。process が終われば取り直しの task も終わる。
+    refresh: mpsc::WeakSender<()>,
+}
+
+impl ContextLink {
+    fn latest(&self) -> std::sync::MutexGuard<'_, Option<ClaudeContext>> {
+        self.latest.lock().expect("context lock")
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<ClaudeContext> {
+        self.latest().clone()
+    }
+
+    /// 進行中の取り直しがあれば、その後にもう 1 回だけ走る（容量 1 の channel にまとめる）。
+    pub(crate) fn request_refresh(&self) {
+        if let Some(tx) = self.refresh.upgrade() {
+            let _ = tx.try_send(());
+        }
+    }
+
+    /// 持っている値を古いものとして捨て、取り直す。`latest` の lock の中で呼ぶ: 進行中だった取り直しの応答は、
+    /// 同じ lock の中で合図の有無を見て捨てられる。
+    fn invalidate(&self, latest: &mut Option<ClaudeContext>) {
+        *latest = None;
+        self.request_refresh();
+    }
 }
 
 #[derive(Clone)]
 pub struct ClaudeConfigHandle {
+    context: ContextLink,
+    query_gate: Arc<tokio::sync::Mutex<()>>,
     stdin: Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>,
     pending_controls: Arc<Mutex<PendingControlMap>>,
     apply_gate: Arc<tokio::sync::Mutex<()>>,
+    title: Arc<TitleLink>,
     catalog: Arc<Mutex<Option<ClaudeCatalog>>>,
     session_init: Arc<Mutex<Option<ConversationEvent>>>,
     init_ready: watch::Receiver<bool>,
     exited: Arc<AtomicBool>,
+}
+
+/// session 名について、registry の書き手（VP）と stdout ポンプ（engine）が共有する状態。
+struct TitleLink {
+    repo: String,
+    /// `<lane>` または `<lane>#<session>`。
+    label: String,
+    sync: Mutex<TitleSync>,
+    gate: tokio::sync::Mutex<()>,
+    on_adopted: Option<ProjectionObserver>,
+}
+
+impl TitleLink {
+    fn new(repo: &str, label: &str, on_adopted: Option<ProjectionObserver>) -> Self {
+        Self {
+            repo: repo.to_string(),
+            label: label.to_string(),
+            sync: Mutex::default(),
+            gate: tokio::sync::Mutex::default(),
+            on_adopted,
+        }
+    }
+
+    fn sync(&self) -> std::sync::MutexGuard<'_, TitleSync> {
+        self.sync.lock().expect("title sync lock")
+    }
+
+    /// registry の読み取りと「送信中」の記録を同じ lock で行い、間に届いた engine の改名を取りこぼさない。
+    fn begin_push(&self) -> Option<String> {
+        use crate::lane::session_registry as registry;
+        let (lane, key) = registry::parse_session_label(&self.label);
+        let mut sync = self.sync();
+        let current = registry::load(&self.repo, lane, "claude")
+            .sessions
+            .into_iter()
+            .find(|s| s.key == key)
+            .and_then(|s| s.title);
+        sync.begin_push(current)
+    }
+
+    fn finish_push(&self, accepted: bool) {
+        let mut sync = self.sync();
+        if let Some(title) = sync.finish_push(accepted) {
+            self.adopt(&title);
+        }
+    }
+
+    /// engine が名乗った名前を受ける。
+    fn receive(&self, title: &str, startup: bool) {
+        let mut sync = self.sync();
+        if sync.observe(title, startup) {
+            self.adopt(title);
+        }
+    }
+
+    /// engine の名前を registry に書き、変わった時だけ投影を配る。呼び手は `sync` の lock を持ったまま呼ぶ
+    /// （判断と書き込みの間に [`Self::begin_push`] を挟ませない）。
+    fn adopt(&self, title: &str) {
+        use crate::lane::session_registry as registry;
+        let (lane, key) = registry::parse_session_label(&self.label);
+        match registry::adopt_engine_title(&self.repo, lane, "claude", key, title) {
+            Ok(true) => {
+                if let Some(notify) = &self.on_adopted {
+                    notify();
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                "Claude 側の session 名を registry に書けず（repo={}, lane={}）: {e}",
+                self.repo,
+                self.label
+            ),
+        }
+    }
 }
 
 impl ClaudeConfigHandle {
@@ -148,7 +337,11 @@ impl ClaudeConfigHandle {
         .await;
     }
 
-    async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    /// request を書き、応答の受け口を返す。受け口は process の終了でも解放される。
+    async fn begin_control(
+        &self,
+        request: serde_json::Value,
+    ) -> Result<(String, ControlReceiver), String> {
         if self.is_finished() {
             return Err("Claude engine が終了しました".to_string());
         }
@@ -178,14 +371,121 @@ impl ClaudeConfigHandle {
                 .remove(&request_id);
             return Err(format!("Claude への設定送信に失敗: {e}"));
         }
-        match tokio::time::timeout(CONTROL_REQUEST_TIMEOUT, rx).await {
+        Ok((request_id, rx))
+    }
+
+    async fn send_control(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        let (request_id, rx) = self.begin_control(request).await?;
+        self.await_control(&request_id, rx, CONTROL_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// サブスクの使用率（`get_usage` の応答の中身）。turn は起こさない。
+    pub async fn get_usage(&self) -> Result<serde_json::Value, String> {
+        self.query(crate::usage::probe::get_usage_request()).await
+    }
+
+    /// Context の使用量と内訳。turn は起こさない。
+    pub async fn get_context_usage(&self) -> Result<ClaudeContext, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "get_context_usage" }))
+            .await?;
+        ClaudeContext::from_response(&response)
+            .ok_or_else(|| "get_context_usage の応答に使用量がありません".to_string())
+    }
+
+    /// `@` 補完の候補。空の query は cwd 直下の一覧になる。
+    pub async fn file_suggestions(&self, query: &str) -> Result<Vec<String>, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "file_suggestions", "query": query }))
+            .await?;
+        suggested_paths(&response)
+            .ok_or_else(|| "file_suggestions の応答に候補がありません".to_string())
+    }
+
+    pub async fn mcp_status(&self) -> Result<Vec<McpServerStatus>, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "mcp_status" }))
+            .await?;
+        mcp_servers(&response).ok_or_else(|| "mcp_status の応答に一覧がありません".to_string())
+    }
+
+    pub async fn mcp_reconnect(&self, server: &str) -> Result<(), String> {
+        let request = serde_json::json!({ "subtype": "mcp_reconnect", "serverName": server });
+        self.query_within(request, MCP_CONNECT_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// CLI が project 単位で保存する（同じ project の次の起動にも、TUI にも効く）。
+    pub async fn mcp_toggle(&self, server: &str, enabled: bool) -> Result<(), String> {
+        let request = serde_json::json!({
+            "subtype": "mcp_toggle", "serverName": server, "enabled": enabled,
+        });
+        self.query_within(request, MCP_CONNECT_TIMEOUT)
+            .await
+            .map(|_| ())
+    }
+
+    /// 走っている、または終わった shell の出力の末尾。
+    pub async fn task_output(&self, task_id: &str) -> Result<ShellOutput, String> {
+        let response = self
+            .query(serde_json::json!({ "subtype": "get_task_output", "task_id": task_id }))
+            .await?;
+        ShellOutput::from_response(&response)
+            .ok_or_else(|| "get_task_output の応答に出力がありません".to_string())
+    }
+
+    /// 止まったことは `ShellTask` の event で届く。CLI は存在しない id も成功で受ける。
+    pub async fn stop_task(&self, task_id: &str) -> Result<(), String> {
+        self.query(serde_json::json!({ "subtype": "stop_task", "task_id": task_id }))
+            .await
+            .map(|_| ())
+    }
+
+    async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.query_within(request, QUERY_TIMEOUT).await
+    }
+
+    /// stdin が詰まった host でも時間内に戻る。書き込みは別 task に預けて最後まで走らせる:
+    /// 途中で捨てると stdin に半端な行が残り、次の発話まで壊れる。書き終わるまで次の問い合わせは始めないので、
+    /// 詰まった host に溜まる task は 1 つだけ。
+    async fn query_within(
+        &self,
+        request: serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        let handle = self.clone();
+        let exchange = async move {
+            let writing = handle.query_gate.clone().lock_owned().await;
+            tokio::spawn(async move {
+                let sent = handle.begin_control(request).await;
+                drop(writing);
+                let (request_id, rx) = sent?;
+                handle.await_control(&request_id, rx, timeout).await
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Claude への問い合わせが落ちました: {e}")))
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .unwrap_or_else(|_| Err("Claude が時間内に答えません".to_string()))
+    }
+
+    async fn await_control(
+        &self,
+        request_id: &str,
+        rx: ControlReceiver,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err("Claude engine が終了しました".to_string()),
             Err(_) => {
                 self.pending_controls
                     .lock()
                     .expect("pending_controls lock")
-                    .remove(&request_id);
+                    .remove(request_id);
                 Err("Claude の設定応答がタイムアウトしました".to_string())
             }
         }
@@ -210,20 +510,49 @@ impl ClaudeConfigHandle {
         {
             *init_model = Some(resolved.to_string());
         }
+        // 分母は model で変わる。前の model の値を turn 完了や replay に使わせない。
+        self.context.invalidate(&mut self.context.latest());
         Ok(payload)
     }
 
-    pub(crate) async fn set_effort(&self, effort: Option<&str>) -> Result<(), String> {
-        let wire_effort = match normalized_effort(effort) {
-            Some(lvl) => serde_json::Value::String(lvl.to_string()),
-            None => serde_json::Value::Null,
-        };
+    /// `settings` に載せた key だけが変わる。`null` はその key の上書きをやめる。
+    async fn apply_flags(
+        &self,
+        settings: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), String> {
         self.send_control(serde_json::json!({
             "subtype": "apply_flag_settings",
-            "settings": { "effortLevel": wire_effort },
+            "settings": settings,
         }))
         .await
         .map(|_| ())
+    }
+
+    /// registry の session 名を engine へ渡す（best-effort、結果は待たない）。
+    /// 名前を registry に書いた後に呼ぶ。engine が同じ名前を名乗っていれば何も送らない。
+    pub(crate) fn spawn_title_sync(self) {
+        tokio::spawn(async move {
+            self.wait_for_init().await;
+            // 送信を直列化する。待っている間に変わった名前は、順番が来た時に registry から読む。
+            let _gate = self.title.gate.lock().await;
+            let Some(title) = self.title.begin_push() else {
+                return;
+            };
+            let request = serde_json::json!({ "subtype": "rename_session", "title": title });
+            // 誰も結果を待たないので timeout を置かない。先に諦めると、遅れて届く echo を人の改名と取り違える。
+            let result = match self.begin_control(request).await {
+                Ok((_, rx)) => rx
+                    .await
+                    .unwrap_or_else(|_| Err("Claude engine が終了しました".to_string())),
+                Err(e) => Err(e),
+            };
+            self.title.finish_push(result.is_ok());
+            if let Err(e) = result {
+                tracing::debug!(
+                    "conversation: session 名を Claude へ渡せず（registry は更新済み）: {e}"
+                );
+            }
+        });
     }
 
     pub async fn apply_settings(
@@ -239,15 +568,25 @@ impl ClaudeConfigHandle {
         };
         let cur_model = normalized_non_default_model(current.model.as_deref());
         let cur_effort = normalized_effort(current.effort.as_deref());
+        let cur_style = normalized_output_style(current.output_style.as_deref());
         let model_changed = cur_model != effective.model.as_deref();
-        let effort_changed = cur_effort != effective.effort.as_deref();
+        // effort と style は 1 通にまとめ、片方だけ効いた状態を作らない。
+        let mut flags = serde_json::Map::new();
+        if cur_effort != effective.effort.as_deref() {
+            flags.insert("effortLevel".into(), effective.effort.clone().into());
+        }
+        if cur_style != effective.output_style.as_deref() {
+            flags.insert("outputStyle".into(), effective.output_style.clone().into());
+        }
         if model_changed {
             self.set_model(effective.model.as_deref()).await?;
         }
-        if effort_changed && let Err(err) = self.set_effort(effective.effort.as_deref()).await {
+        if !flags.is_empty()
+            && let Err(err) = self.apply_flags(flags).await
+        {
             if model_changed && let Err(rollback_err) = self.set_model(cur_model).await {
                 tracing::warn!(
-                    "conversation: set_effort 失敗後の set_model 巻き戻しにも失敗: {rollback_err}"
+                    "conversation: apply_flag_settings 失敗後の set_model 巻き戻しにも失敗: {rollback_err}"
                 );
             }
             return Err(err);
@@ -344,13 +683,13 @@ fn get_claude_cli_path(config_path: Option<&str>) -> String {
 
 impl ClaudeHost {
     pub fn spawn(config: ClaudeHostConfig) -> anyhow::Result<Self> {
-        Self::spawn_with_catalog_observer(config, None, None)
+        Self::spawn_with_projection_observer(config, None, None)
     }
 
-    pub fn spawn_with_catalog_observer(
+    pub fn spawn_with_projection_observer(
         config: ClaudeHostConfig,
         catalog_sink: Option<Arc<Mutex<Option<ClaudeCatalog>>>>,
-        on_catalog: Option<CatalogObserver>,
+        on_projection: Option<ProjectionObserver>,
     ) -> anyhow::Result<Self> {
         let claude_path = get_claude_cli_path(config.claude_cli_path.as_deref());
         let mut cmd = Command::new(&claude_path);
@@ -364,6 +703,10 @@ impl ClaudeHost {
         // daemon から起動する GUI engine には user の shell env が届かないため、hook 有効化を明示する。
         cmd.env(crate::repo::agent_spawner::CLAUDE_FUNCTION_HOOKS_ENV, "1");
         cmd.env(RESUME_INTERRUPTED_TURN_ENV, "1");
+        // 利用者が daemon の環境で決めた値は変えない。
+        if std::env::var_os(BG_WAIT_CEILING_ENV).is_none() {
+            cmd.env(BG_WAIT_CEILING_ENV, BG_WAIT_CEILING_MS);
+        }
         if !config.cwd.is_empty() {
             cmd.current_dir(&config.cwd);
         }
@@ -425,18 +768,40 @@ impl ClaudeHost {
         let in_flight = Arc::new(Mutex::new(InFlight::default()));
         let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
         let session_init: Arc<Mutex<Option<ConversationEvent>>> = Arc::new(Mutex::new(None));
-        let pending_permissions: Arc<Mutex<HashMap<String, serde_json::Value>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_permissions = PendingPermissions::default();
         let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
         let apply_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let title = Arc::new(TitleLink::new(
+            &config.repo,
+            &config.lane,
+            on_projection.clone(),
+        ));
         let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
+        let (refresh_tx, mut refresh_rx) = mpsc::channel::<()>(1);
+        let context = ContextLink {
+            latest: Arc::default(),
+            refresh: refresh_tx.downgrade(),
+        };
         let (init_ready_tx, init_ready) = watch::channel(false);
         let exited = Arc::new(AtomicBool::new(false));
 
-        let handshake_stdin = stdin.clone();
+        // 最初の発話より先に style を効かせるため、stdin の lock は spawn を返す前に取る。
+        // `initialize` を先に送るので、応答の `output_style` は上書き前の既定値になる。
+        let mut handshake_stdin = stdin
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow::anyhow!("stdin の確保に失敗"))?;
+        let mut handshake = format!("{}\n", initialize_handshake_json());
+        if let Some(style) = normalized_output_style(config.settings.output_style.as_deref()) {
+            let frame = output_style_json("vp-style-1", style);
+            handshake.push_str(&format!("{frame}\n"));
+        }
         tokio::spawn(async move {
-            let frame = initialize_handshake_json();
-            if let Err(e) = write_json_line(&handshake_stdin, &frame).await {
+            let sent = async {
+                handshake_stdin.write_all(handshake.as_bytes()).await?;
+                handshake_stdin.flush().await
+            };
+            if let Err(e) = sent.await {
                 tracing::warn!("conversation: initialize handshake 送信失敗: {e}");
             }
         });
@@ -468,6 +833,10 @@ impl ClaudeHost {
         let pump_catalog = catalog.clone();
         let pump_exited = exited.clone();
         let pump_session_init = session_init.clone();
+        let pump_title = title.clone();
+        let pump_context = context.clone();
+        let shells = RunningShells::default();
+        let pump_shells = shells.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -475,6 +844,11 @@ impl ClaudeHost {
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(frame) = classify_control_frame(&line) {
+                    let initialized = matches!(
+                        &frame,
+                        ControlFrame::ControlResponse { request_id: Some(id), .. }
+                            if id == INIT_REQUEST_ID
+                    );
                     handle_control_frame(
                         frame,
                         &tx,
@@ -482,9 +856,27 @@ impl ClaudeHost {
                         &pump_controls,
                         &pump_catalog,
                         catalog_sink.as_ref(),
-                        on_catalog.as_ref(),
+                        on_projection.as_ref(),
                         &init_ready_tx,
                     );
+                    if initialized {
+                        pump_context.request_refresh();
+                    }
+                    continue;
+                }
+                if let Some(name) = title_changed(&line) {
+                    // `initialize` の応答も同じ stdout に載るので、この判定は行順で決まる。
+                    let startup = !*init_ready_tx.borrow();
+                    pump_title.receive(&name, startup);
+                    continue;
+                }
+                if let Some(commands) = commands_changed(&line) {
+                    let slots = std::iter::once(&pump_catalog).chain(catalog_sink.as_ref());
+                    for slot in slots {
+                        if let Some(catalog) = slot.lock().expect("catalog lock").as_mut() {
+                            catalog.commands = commands.clone();
+                        }
+                    }
                     continue;
                 }
                 crate::usage::passive::observe_claude_line(&line);
@@ -492,6 +884,7 @@ impl ClaudeHost {
                 // 配信済みだが tail に無い増分を replay が取りこぼさないよう、tail を broadcast より先に更新する。
                 fold_in_flight(&mut pump_in_flight.lock().expect("in_flight lock"), &out);
                 for mut event in out.events {
+                    pump_shells.observe(&event);
                     if let ConversationEvent::SessionInit {
                         session_id,
                         command_docs,
@@ -517,17 +910,39 @@ impl ClaudeHost {
                         // 載らない = 保持しないと GUI 再起動で永久に失われる）。
                         *pump_session_init.lock().expect("session_init lock") = Some(event.clone());
                     }
-                    let _ = tx.send(event);
+                    if matches!(
+                        event,
+                        ConversationEvent::TurnCompleted { .. } | ConversationEvent::Error { .. }
+                    ) {
+                        // 送信までを lock に含め、turn の前に取った値がこの event の後に流れないようにする。
+                        let mut latest = pump_context.latest();
+                        // `modelUsage.contextWindow` は圧縮の方針を含まない。分母を揃えないと turn ごとに針が動く。
+                        if let ConversationEvent::TurnCompleted {
+                            context_window: Some(window),
+                            ..
+                        } = &mut event
+                            && let Some(context) = latest.as_ref()
+                        {
+                            *window = context.window;
+                        }
+                        pump_context.invalidate(&mut latest);
+                        let _ = tx.send(event);
+                    } else {
+                        let _ = tx.send(event);
+                    }
                 }
             }
             tracing::debug!("ClaudeHost stdout ポンプ終了（repo={repo}, lane={lane}）");
             pump_exited.store(true, Ordering::Release);
+            crate::usage::live::CLAUDE_HOSTS.prune();
+            drop(refresh_tx);
             let _ = init_ready_tx.send(true);
             for (_, responder) in pump_controls.lock().expect("pending_controls lock").drain() {
                 let _ = responder.send(Err("Claude engine が終了しました".to_string()));
             }
             pump_in_flight.lock().expect("in_flight lock").reset();
-            pump_pending.lock().expect("pending lock").clear();
+            pump_pending.lock().clear();
+            pump_shells.clear();
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
             // 通知を止めないよう 100ms で打ち切る（drain task は終了までログを読み続ける）。
             let _ =
@@ -548,7 +963,7 @@ impl ClaudeHost {
         });
 
         let pid = child.id();
-        Ok(Self {
+        let host = Self {
             child,
             stdin,
             event_tx,
@@ -557,11 +972,42 @@ impl ClaudeHost {
             pending_permissions,
             pending_controls,
             apply_gate,
+            title,
             catalog,
             init_ready,
             exited,
             session_init,
-        })
+            context,
+            query_gate: Arc::default(),
+            shells,
+        };
+        // 休眠中に VP で変えた名前を渡す。
+        host.config_handle().spawn_title_sync();
+        crate::usage::live::CLAUDE_HOSTS.register(host.config_handle());
+        let handle = host.config_handle();
+        let tx = host.event_tx.clone();
+        tokio::spawn(async move {
+            while refresh_rx.recv().await.is_some() {
+                let context = handle.get_context_usage().await;
+                let mut latest = handle.context.latest();
+                if !refresh_rx.is_empty() {
+                    // 待つ間に turn か model が進んだ。この応答は古いので、次の応答に任せる。
+                    continue;
+                }
+                match context {
+                    Ok(context) => {
+                        let event = context.event();
+                        *latest = Some(context);
+                        let _ = tx.send(event);
+                    }
+                    Err(e) => {
+                        *latest = None;
+                        tracing::debug!("conversation: Context の内訳を取れず: {e}");
+                    }
+                }
+            }
+        });
+        Ok(host)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -577,8 +1023,11 @@ impl ClaudeHost {
             stdin: self.stdin.clone(),
             pending_controls: self.pending_controls.clone(),
             apply_gate: self.apply_gate.clone(),
+            title: self.title.clone(),
             catalog: self.catalog.clone(),
             session_init: self.session_init.clone(),
+            context: self.context.clone(),
+            query_gate: self.query_gate.clone(),
             init_ready: self.init_ready.clone(),
             exited: self.exited.clone(),
         }
@@ -596,6 +1045,10 @@ impl ClaudeHost {
         self.session_init.lock().expect("session_init lock").clone()
     }
 
+    pub(crate) fn context_link(&self) -> ContextLink {
+        self.context.clone()
+    }
+
     pub fn commit_seq(&self) -> u64 {
         self.in_flight.lock().expect("in_flight lock").seq
     }
@@ -604,16 +1057,18 @@ impl ClaudeHost {
         self.pid
     }
 
+    #[cfg(test)]
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
-        self.submit_with_images(prompt, &[]).await
+        self.submit_with_images(prompt, &[], false).await
     }
 
     pub async fn submit_with_images(
         &self,
         prompt: &str,
         images: &[ImageInput],
+        is_synthetic: bool,
     ) -> anyhow::Result<()> {
-        let json = user_message_json_with_images(prompt, images);
+        let json = user_message_json_with_images(prompt, images, is_synthetic);
         let mut stdin = self.stdin.lock().await;
         stdin.write_all(json.as_bytes()).await?;
         stdin.write_all(b"\n").await?;
@@ -621,17 +1076,26 @@ impl ClaudeHost {
         Ok(())
     }
 
+    /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。
+    pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
+        self.pending_permissions.events()
+    }
+
+    pub(crate) fn shells(&self) -> &RunningShells {
+        &self.shells
+    }
+
+    /// 待っていない `request_id`（ほかの client が回答済み・取り消し済み・未知）は Err。
     pub async fn respond_permission(
         &self,
         request_id: &str,
         decision: PermissionDecision,
     ) -> anyhow::Result<()> {
-        let original = self
-            .pending_permissions
-            .lock()
-            .expect("pending lock")
-            .remove(request_id);
-        let frame = build_permission_response(request_id, &decision, original.as_ref());
+        // 書き込みの失敗は engine の終了なので、閉じた要求は戻さない。
+        let Some(input) = self.pending_permissions.close(&self.event_tx, request_id) else {
+            anyhow::bail!("この要求はもう回答を受け付けていません（回答済みか、取り消し済みです）");
+        };
+        let frame = build_permission_response(request_id, &decision, Some(&input));
         write_json_line(&self.stdin, &frame).await
     }
 
@@ -653,7 +1117,7 @@ impl ClaudeHost {
     }
 }
 
-fn user_message_json_with_images(text: &str, images: &[ImageInput]) -> String {
+fn user_message_json_with_images(text: &str, images: &[ImageInput], is_synthetic: bool) -> String {
     let mut content: Vec<serde_json::Value> = images
         .iter()
         .map(|img| {
@@ -668,11 +1132,15 @@ fn user_message_json_with_images(text: &str, images: &[ImageInput]) -> String {
         })
         .collect();
     content.push(serde_json::json!({ "type": "text", "text": text }));
-    serde_json::json!({
+    let mut frame = serde_json::json!({
         "type": "user",
         "message": { "role": "user", "content": content }
-    })
-    .to_string()
+    });
+    if is_synthetic {
+        // CLI が読むのは frame のトップレベルだけ（`message` の中に置くと無視される）。
+        frame["isSynthetic"] = true.into();
+    }
+    frame.to_string()
 }
 
 fn record_session(repo: &str, lane: &str, session_id: &str) {
@@ -718,6 +1186,14 @@ fn set_permission_mode_json(request_id: &str, mode: &str) -> serde_json::Value {
     })
 }
 
+fn output_style_json(request_id: &str, style: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "apply_flag_settings", "settings": { "outputStyle": style } }
+    })
+}
+
 fn initialize_handshake_json() -> serde_json::Value {
     serde_json::json!({
         "type": "control_request",
@@ -732,6 +1208,9 @@ enum ControlFrame {
         request_id: String,
         tool_name: String,
         input: serde_json::Value,
+    },
+    CancelRequest {
+        request_id: String,
     },
     ControlResponse {
         request_id: Option<String>,
@@ -759,6 +1238,10 @@ fn classify_control_frame(line: &str) -> Option<ControlFrame> {
                 input,
             })
         }
+        // engine が自分の要求を取り下げた（中断など）。
+        "control_cancel_request" => Some(ControlFrame::CancelRequest {
+            request_id: v.get("request_id").and_then(|r| r.as_str())?.to_string(),
+        }),
         "control_response" => {
             let resp = v.get("response");
             let request_id = v
@@ -862,11 +1345,11 @@ fn build_permission_response(
 fn handle_control_frame(
     frame: ControlFrame,
     tx: &broadcast::Sender<ConversationEvent>,
-    pending: &Arc<Mutex<HashMap<String, serde_json::Value>>>,
+    pending: &PendingPermissions,
     pending_controls: &Arc<Mutex<PendingControlMap>>,
     catalog: &Arc<Mutex<Option<ClaudeCatalog>>>,
     catalog_sink: Option<&Arc<Mutex<Option<ClaudeCatalog>>>>,
-    on_catalog: Option<&CatalogObserver>,
+    on_projection: Option<&ProjectionObserver>,
     init_ready_tx: &watch::Sender<bool>,
 ) {
     match frame {
@@ -875,31 +1358,26 @@ fn handle_control_frame(
             tool_name,
             input,
         } => {
-            if tool_name == "AskUserQuestion" {
-                let questions = parse_question_specs(&input);
-                pending
-                    .lock()
-                    .expect("pending lock")
-                    .insert(request_id.clone(), input);
-                let _ = tx.send(ConversationEvent::Question {
-                    request_id,
-                    questions,
-                });
+            let event = if tool_name == "AskUserQuestion" {
+                ConversationEvent::Question {
+                    request_id: request_id.clone(),
+                    questions: parse_question_specs(&input),
+                }
             } else {
-                pending
-                    .lock()
-                    .expect("pending lock")
-                    .insert(request_id.clone(), input.clone());
-                let _ = tx.send(ConversationEvent::PermissionRequest {
-                    request_id,
+                ConversationEvent::PermissionRequest {
+                    request_id: request_id.clone(),
                     tool_name,
-                    input,
+                    input: input.clone(),
                     display_name: None,
                     description: None,
                     tool_use_id: None,
                     suggestions: Vec::new(),
-                });
-            }
+                }
+            };
+            pending.open(tx, request_id, input, event);
+        }
+        ControlFrame::CancelRequest { request_id } => {
+            pending.close(tx, &request_id);
         }
         ControlFrame::ControlResponse { request_id, result } => {
             if request_id.as_deref() == Some(INIT_REQUEST_ID) {
@@ -913,7 +1391,7 @@ fn handle_control_frame(
                     if let Some(sink) = catalog_sink {
                         *sink.lock().expect("catalog_sink lock") = Some(parsed);
                     }
-                    if let Some(notify) = on_catalog {
+                    if let Some(notify) = on_projection {
                         notify();
                     }
                 }
@@ -934,6 +1412,43 @@ fn handle_control_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// stdin を読まない host に聞き続けても、待つ task と未決の要求を溜めない。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn queries_to_a_stuck_host_give_up_without_piling_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = crate::test_env::state_dir_async().await;
+        let script = state.path().join("stuck-claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$*\" in *--input-format*) exec sleep 60 ;; *) exit 1 ;; esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let host = Arc::new(
+            ClaudeHost::spawn(ClaudeHostConfig {
+                cwd: state.path().to_string_lossy().into_owned(),
+                repo: "stuck".into(),
+                lane: "lead".into(),
+                lane_label: "lead".into(),
+                session_key: 1,
+                resume_session_id: None,
+                settings: Default::default(),
+                claude_cli_path: Some(script.to_string_lossy().into_owned()),
+            })
+            .unwrap(),
+        );
+        let writer = host.clone();
+        let blocked = tokio::spawn(async move { writer.submit(&"x".repeat(1 << 20)).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let handle = host.config_handle();
+        let (a, b, c) = tokio::join!(handle.get_usage(), handle.get_usage(), handle.get_usage());
+        assert!(a.is_err() && b.is_err() && c.is_err());
+        assert_eq!(host.pending_controls.lock().unwrap().len(), 1);
+        assert!(!blocked.is_finished(), "stdin は詰まったまま");
+        blocked.abort();
+    }
 
     fn tail_after(lines: &[&str]) -> InFlight {
         let mut translator = ClaudeTranslator::new();
@@ -1033,7 +1548,7 @@ mod tests {
             media_type: "image/png".to_string(),
             data_base64: "aGk=".to_string(),
         };
-        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img));
+        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img), false);
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         let content = v["message"]["content"].as_array().expect("content 配列");
         assert_eq!(content.len(), 2);
@@ -1047,7 +1562,7 @@ mod tests {
 
     #[test]
     fn user_message_json_is_valid_stream_json() {
-        let json = user_message_json_with_images("こんにちは", &[]);
+        let json = user_message_json_with_images("こんにちは", &[], false);
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(v["type"], "user");
         assert_eq!(v["message"]["role"], "user");
@@ -1058,7 +1573,7 @@ mod tests {
     #[test]
     fn user_message_json_escapes_quotes_and_newlines() {
         let tricky = "say \"hi\"\nnext\tline \\ end";
-        let json = user_message_json_with_images(tricky, &[]);
+        let json = user_message_json_with_images(tricky, &[], false);
         assert!(
             !json.contains('\n'),
             "serialized JSON は 1 行（生改行なし）"
@@ -1086,8 +1601,7 @@ mod tests {
     #[test]
     fn handle_control_frame_non_question_emits_permission_request() {
         let (tx, mut rx) = broadcast::channel::<ConversationEvent>(4);
-        let pending: Arc<Mutex<HashMap<String, serde_json::Value>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = PendingPermissions::default();
         let pending_controls: Arc<Mutex<PendingControlMap>> = Arc::new(Mutex::new(HashMap::new()));
         let catalog: Arc<Mutex<Option<ClaudeCatalog>>> = Arc::new(Mutex::new(None));
         let (init_tx, _init_rx) = watch::channel(false);
@@ -1106,8 +1620,9 @@ mod tests {
             None,
             &init_tx,
         );
-        assert!(
-            pending.lock().unwrap().contains_key("r-perm"),
+        assert_eq!(
+            pending.lock()[0].input,
+            serde_json::json!({ "command": "ls" }),
             "原 input が pending に退避される"
         );
         match rx.try_recv().expect("event") {
@@ -1421,6 +1936,7 @@ mod tests {
             settings: crate::conversation::claude_settings::ClaudeSettings {
                 model: Some("haiku".to_string()),
                 effort: None,
+                ..Default::default()
             },
             claude_cli_path: None,
         })
@@ -1479,6 +1995,7 @@ mod tests {
             settings: crate::conversation::claude_settings::ClaudeSettings {
                 model: Some("haiku".to_string()),
                 effort: None,
+                ..Default::default()
             },
             claude_cli_path: None,
         })
@@ -1615,10 +2132,12 @@ done
         let current = ClaudeSettings {
             model: Some("opus".into()),
             effort: Some("low".into()),
+            ..Default::default()
         };
         let desired = ClaudeSettings {
             model: Some("sonnet".into()),
             effort: Some("high".into()),
+            ..Default::default()
         };
         let err = handle
             .apply_settings(&current, &desired)

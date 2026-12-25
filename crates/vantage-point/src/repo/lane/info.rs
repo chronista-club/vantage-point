@@ -113,10 +113,15 @@ pub struct LaneSessionView {
     pub chat_capable: bool,
     #[serde(default)]
     pub image_capable: bool,
+    /// 画像のほかに添えられるファイル。None なら画像だけ、または添付なし。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_support: Option<crate::conversation::AttachmentSupport>,
     #[serde(default)]
     pub model_choices: Vec<crate::conversation::engine::Choice>,
     #[serde(default)]
     pub effort_choices: Vec<crate::conversation::engine::Choice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_style_choices: Vec<crate::conversation::engine::Choice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<crate::conversation::EngineSettings>,
     #[serde(default)]

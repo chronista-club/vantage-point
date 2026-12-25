@@ -1,115 +1,169 @@
-# 97. Lanes サイドバーの層 — 1×8 ピン / ATLASES / PROCs（Selected 展開）/ PAUSED
+# 97. Lanes サイドバー — 1 本の稼働リスト + Paused 引き出し
 
-Status: implemented, native app verification pending (2026-12-17、`ATLASES` 昇格層を追加した新 4 層)
-Memory: mem_1ChyEc79Mgr8ZBe2Z7u1r4（旧 4 層）/ mem_1ChzuSELhyC8tykWPCs4KR（3 層統合）/ mem_1Ci6nNNwjUsd4Dhep2y7Xu（`ATLASES` 昇格層）/ mem_1Ci73dfoRHG2xy1p8cLqQQ（1×8 ピンストリップ）/ mem_1Ci8LHDpQGBcZpKNNgsYoH（Multi-Atlas 所属 + グループ並び替え）
-Branch slug: gpui-lanes-current-and-processings → lanes-processings-selected → lanes-atlas-grouping → lanes-pin-1x8-icon-strip → lanes-multi-atlas-reorder
+Status: implemented, native app verification pending (2026-12-24、2 層フラット構成)
+Memory: mem_1CiLHMPytYHfNMNvdsc9R2（現行の 2 層フラット）/ 以前の構成は末尾の Status log
+Branch slug: lanes-live-flat
 
-> 2026-12-14 に旧 `CURRENT` 層を廃止して 3 層へ統合したのち、2026-12-17 に兄弟 Repo を Creo Atlas 単位で束ねる
-> **`ATLASES` 昇格層** をピンデッキ直下・`PROCs` の上段に追加して現在の 4 層（`#1..#8` → `ATLASES` → `PROCs` → `PAUSED`）になった。
-> 以降の旧節で `CURRENT` と書いているものは、`ATLASES` / `PROCs` の中で定位置に開く **Selected カード**のことと読む。
+GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。目的は 2 つだけ
+（mako 裁定 2026-12-24「Lanesでやりたいのは、今動いてるLaneの状況確認と、素早い移動」）:
 
-GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。以前は稼働 Repo の一覧の途中で
-選択中の Repo だけを 3 段ツリーへその場で開き、その位置まで自動スクロールしていた。一覧の途中が
-伸び縮みして視線が追いにくいので、役割ごとに 4 つの層へ分けた（mako 裁定 Q1〜Q8、2026-12-13）。
+- **いま動いている lane と `Need you` が最初に目に入る**
+- **1 クリックで移れる**（停止中の Repo は起こして移る）
 
-その 4 層では選択中の Repo が `CURRENT` と `PROCESSINGS` に二重に出て、`PROCESSINGS` を開くと `CURRENT`（45% 上限）と
-縦の領域を奪い合った。2026-12-14 に `CURRENT` 層と `PROCESSINGS` の開閉をやめ、3 層へ統合した（mako 裁定 Q1〜Q4）。
+それまでは `PINNED · #1–#8` / `OTHERS` / `ATLASES` / `PROCs` / `PAUSED` と区画が増え、枠も多く、sub-lane が
+親の Repo から離れて表示されていた。見出しと枠をやめ、2 層に畳んだ。
 
-## 層（新 4 層: `#1..#8` / `ATLASES` / `PROCs` / `PAUSED`、2026-12-17）
+> ファイル名の `four-layers` は旧構成の名残。参照元が多いので変えていない。
+
+## 2 層
 
 | 層 | 場所 | 中身 |
 |---|---|---|
-| ① 1×8 ピンストリップ + フォーカス帯 | 最上部 | `#1〜#8` のピン枠を 1 行 8 等分のアイコンストリップで（`midi-pins.json` / `⌘1〜8` / MIDI ジャンプ / 空き枠 `+` で割当 / ホバー時の `✕` で解除）。状態はセルの外枠の色、名前と状態語（`you` / `run` / `ready` / `idle` / `offline`）は直下の 1 行フォーカス帯（下の節） |
-| ② ATLASES | 中央の単一共通スクロール上段（昇格済み Repo が 0 件のときは見出し自体を出さない） | Creo Atlas に紐付けた（昇格させた）Repo 群を Atlas グループ枠ごとに**位置固定**で束ねる。同じ枠内で稼働中 `●` Repo（Selected 時は 3 段ツリー、非選択は root 1 行）と停止中 `○` Repo（1 行 + `▶`）が隣接して並び、グループ見出し右端の `Actions` からインラインドロワーを開閉する |
-| ③ PROCs | 中央の単一共通スクロール下段（常時展開。`ATLASES` と同じ 1 本の `flex_1().min_h_0()` 縦スクロール領域を共有） | 未昇格の全稼働 Repo（熱対流 + FLIP 席替え）。選択中の Repo は定位置のまま **Selected カード**（3 段ツリー）として開き、非選択の Repo は root 行 1 本 |
-| ④ PAUSED | 下端の引き出し（既定は閉、`flex_shrink_0`、未昇格の停止中 Repo が 0 件なら出さない） | 未昇格の停止中 Repo |
+| ① 稼働リスト | 中央の 1 本の縦スクロール（見出し・外枠なし） | 起動中（楽観的な起動中を含む）の全 Repo。sub-lane は Repo の行の真下にツリーで直結する |
+| ② `Paused (N)` | 下端の引き出し（既定は閉、0 件なら出さない） | 停止中の全 Repo（Atlas の所属に関係なく） |
 
-### ① 1×8 ピンストリップ + 1 行フォーカス帯（2026-12-17、案 B-2）
+World の Repo は専用の Peek が持つので、どちらにも出さない。`partition_repos_and_lanes`（`lanes_panel.rs`）が
+この 2 つに分ける。lane はどれも一覧に 1 回だけ出る（ピンや Atlas の所属で重複も引き剥がしもしない）。
 
-Memory: mem_1Ci73dfoRHG2xy1p8cLqQQ。以前の `4×2` グリッドは狭いマスに 2 行の文字を詰めて切れやすく、
-縦も 36px のマスを 2 段使っていた。VP Board の試作で mako が案 B-2 を選んだ（`render_pin_deck` / `render_pin_deck_cell` /
-`render_pin_readout`、calculation は `lanes_layers.rs`）。
+## 並び — `#1–#8` 固定 → 状況 → 熱量
 
-- **ストリップ**: 1 行 8 等分（高さ 36px、間隔 3px）。左から `#1..#8` で、nanoKONTROL2 の 8 トラックと 1:1
-- **セルの中身**（文字は持たない）:
-  - 中央に Repo アイコン 20px（`.vp.kdl` の画像 / 組み込み / Luau。無い Repo は表示名の最初の英数字のモノグラム
-    = `pin_monogram`）。選択中・ホバー中は 1.0、それ以外は 0.72（`pin_icon_alpha`）。拍は取らない（8 個が同時に脈打たないように）
-  - sub-lane のピンはアイコン右下に 9px の角丸 `S` バッジ。Lead のピンはアイコン単体（同じ Repo の Lead と sub-lane を並べた時の見分け）
-  - 左上に極小のトラック番号 `1..8`（選択中はピン固有色、非選択は `text_tertiary` × 地の明度 `meta_alpha`）
-  - 下辺 2px のバー = ピン固有色（選択中は solid、非選択・offline は 0.28）。セルの中でピン固有色を使うのは、このバーと選択中のトラック番号だけ
-  - **外枠 = 状態**（`pin_deck_cell_border_tone` / `pin_border_tone_alpha`）。優先順は offline → needs_you → working → ready → 待機:
+Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `order_live_repos`）。
 
-    | 状態 | 色 | 不透明度（選択中 / 非選択） |
-    |---|---|---|
-    | needs_you | `semantic_error` | 1.0 / 1.0 |
-    | working | `semantic_info` | 1.0 / 0.65 |
-    | ready | `semantic_success` | 0.85 / 0.55 |
-    | 待機 | 選択中 `surface_border`、非選択 `surface_border_subtle` | 1.0 / 0.45 |
-    | offline | `surface_border_subtle`（セルごと `opacity(0.45)`） | 1.0 |
+1. **ピンを持つ Repo**: 番号の昇順（`1 → 8`）で先頭に固定する。`Need you` になっても熱量が変わっても動かない
+   （mako 裁定 2026-12-24「#1–#8は固定だな。」）。番号は Lead か sub-lane が持つ最小で、実在する lane のピンだけ見る
+2. **未ピンの Repo**: その下に、帯（`LiveBand`）→ 熱量の降順 → `ordered_repos` の順（daemon の並び。
+   `vp repos reorder` がそのまま効く）
 
-  - 状態は外枠が担うので、右上に常設の印（以前のパイロット球）は置かない。右上はホバー中だけ解除の `✕` を出す
-    （`occlude` しない。✕ に乗った時にセルの hover が外れて ✕ が消える、を避けるため。jump への伝播は
-    mouse down / click の `stop_propagation` で止める）
-  - 空き枠: 薄い枠 + 左上の番号 + 中央の `+` + 下辺の 0.28 のバー。クリックで `assign_active_lane_to_pin`
-- **フォーカス帯**（ストリップ直下の 1 行、16px）: `resolve_pin_readout` が 1 つだけ選ぶ。
-  ホバー中のスロット（`LanesPanelState.hovered_pin_slot`、セルの `on_hover` で `next_hovered_pin_slot`）→
-  選択中のピン → ガイド（`⌘1–8 でジャンプ ・ ホバーで詳細`）。ピン留め済みは `#n`（ピン固有色）+
-  `pin_display_label` のフル名 + 状態語（`pin_readout_word`: `you` = `semantic_error` / `run` = `semantic_info` /
-  `ready` = `semantic_success` / `idle`・`offline` = `text_tertiary`）。ホバー中の空き枠は「アクティブ Lane をピン留め」。
-  ピンが 1 つも無くホバーも無い時は帯ごと出さない（高さを使わない）
-- 維持したもの: クリックで `select_pin_by_number`、`⌘1..8` / MIDI ジャンプ、各ボタンの `aria_label`
-  （`Pin #n: <フル名> — <状態語> (⌘n)`、offline は `Pin #n: <フル名> (offline)`）、offline の `opacity(0.45)`
+   | 帯 | 条件（Repo のどれか 1 lane でも） |
+   |---|---|
+   | `Need you` | `is_lane_needs_you`（awaiting_input / 見ている session か root session の `requesting` / flow_state の `awaiting_user`・`blocked` / wire 未読） |
+   | `稼働中` | `is_lane_working` / 稼働中の Subagent / flow_state の `completed`・`ready` / process が生きている sub-lane を持つ |
+   | `Idle` | 上のどれでもない |
 
-### `ATLASES` 昇格層（`crates/vp-app/src/ui/lanes_atlases.rs`）
+   「process が生きている」は pid があるか state が `running`。engine を持たない軽量 worktree は daemon が
+   `spawning`・pid なしで載せるので数えない
 
-同じプロダクト（Creo Atlas）に属する兄弟 Repo（例: 本体・ポータル・プラグイン）が稼働中 `PROCs` と最下部 `PAUSED` に分断されるのを防ぐ昇格層（Memory: `mem_1Ci6nNNwjUsd4Dhep2y7Xu`）。
+Repo の中は Lead → sub-lane（名前順）。
 
-1. **単一共通スクロールと位置固定**:
-   - `ATLASES` と `PROCs` は別々のスクロール箱に分けず、中央の **1 本の共通縦スクロール（`lanes-processings-scroll`）** の中に上下に流す（Atlas が増えても `PROCs` が潰れない）。
-   - `ATLASES` 内のグループ順とグループ内の Repo 順（登録順）は**位置固定**で、熱対流や FLIP 席替えを行わない。グループ順は `vp-app.kdl` の `atlas-order "<鍵>" …`（`Settings::atlas_order`、Atlas 鍵 = 解決できた Atlas は ID、できない指定は `spec:<小文字>`）に書かれたグループがその順で先、残りは所属 Repo のうち `ordered_repos` 登録順で最初に来るものの順で後ろに並ぶ（`promote_to_atlases`）。各 Atlas グループは `ChevronDown` / `ChevronRight` で開閉でき、折りたたんだグループでも Selected カードの Repo だけは見失わないよう残す（`visible_atlas_members`。複数所属の Repo は Selected を開く枠でだけ残す）。
-   - **グループの並び替え**: 各グループ見出しに **ホバーした時だけ** 単色 Phosphor `ChevronUp` / `ChevronDown` が現れ（待機中の見出しは静かなまま。先頭の `↑`・末尾の `↓` は無効の薄い表示）、1 クリックで隣と入れ替えて `atlas-order` を即時保存する（`moved_atlas_order` → `move_atlas_group`）。保存するのは押した時点の表示順そのもの（書かれていなかったグループの位置も見たままで固定）で、今は所属 Repo の無い保存済みの鍵は後ろに残す。
-   - 停止した兄弟 Repo も `PAUSED` へ落ちず、同じ Atlas グループ枠内に `○` 1 行（行クリックで起動＆フォーカス、右端 `▶` でバックグラウンド起動）として留まる。
-   - 共通スクロール内で `ATLASES` の有無・開閉・インラインドロワー開閉により下段 `PROCs` の開始 Y 座標が変化したコマ（`atlas_layout_signature` / `compute_shared_scroll_layout`）では、その 1 コマだけ `PROCs` の FLIP グライドを抑止して旧座標からの跳びを防ぐ。視界外 reveal（`resolve_reveal_scroll_item_idx`）は `PROCs` と `ATLASES` の両方を解決する。
-2. **昇格の 2 階層正本と GUI / CLI 操作**:
-   - 実効の所属 Atlas 指定列（`effective_atlas_specs`、**先頭 = Primary**）は **VP ローカル設定（`repos.kdl` の `atlas` 属性、SurrealDB `repos.atlas` ミラー、`AtlasOverride` の 3 状態: 属性なし = `.vp.kdl` 継承 / `atlas=""` = 明示的解除 / `atlas="a,b"`（カンマ区切り）= その列で昇格）→ `<repo>/.vp.kdl` の `creo { atlas … }`** の優先順で解決する。ローカル設定は `.vp.kdl` の列と足し合わせず **完全に上書き** する。ID・表示名・path slug の違いは `resolve_atlas_by_spec`（`atlas_identity` / `atlas_keys_of`）で同一 Atlas グループへ束ねる。
-   - **Multi-Atlas 所属**: 1 つの Repo は複数の Atlas に所属できる（例: `plugin-creo-memories` = 本体の `creo-memories`（Primary）+ 横串の `plugins`）。`.vp.kdl` は `creo { atlas "creo-memories" "plugins" }`（1 行複数引数）と `atlas` の複数行の両方を受け、`repos.kdl` は 1 行のまま `atlas="creo-memories,plugins"`。正規化（trim・空要素除去・大小文字を無視した重複除去、先勝ち）の正本は `vp_paths::atlas_list`。daemon / Unison / sidebar IPC / DB はカンマ区切りの文字列のまま運ぶ（旧来の単一指定は 1 要素の列として読める）。Atlas 指定にカンマは使えない（`.vp.kdl` に書けば理由付きでその値だけ弾く。CLI の位置引数は `repos.kdl` と同じくカンマで分け、`--add` / `--remove` / `--primary` のカンマ入りはエラー）。Actions の自動スコープは、一部の値だけ不正でも残った Primary を使う（有効な所属が 1 つも無いときだけ理由を出す）。
-   - Repo は **所属する全 Atlas グループのメンバー** になり、1 つでも所属があれば `PROCs` / `PAUSED` から抜ける。ただし Selected カード（3 段ツリー）を開くのは 1 枠だけ（`expanded_atlas_key`）: その枠の中で Repo をクリックしたならその枠（`AtlasesViewState::selected_atlas_key` + `selected_atlas_repo`）、枠外（`⌘K`・`#1..#8` ピン・`PROCs`・外部からの選択、記録が別の Repo のもの）なら **Primary の枠**。他の所属枠では選択中でも 1 行のコンパクト行のまま。別の Repo を選ぶと `select_lane` がクリック枠の記憶を捨てる（同じ Repo を枠外から選び直したときはクリック枠のまま — 停止中の行の「起動してフォーカス」は枠の記憶の後に `select_lane` が届くため、同じ Repo では消さない）。視界外 reveal もこの枠を指す（`compute_shared_scroll_layout` の `home_keys`）。
-   - **Secondary 枠の主所属ヒント**: Secondary 枠（Primary ではない所属の枠）に並ぶ Repo の名前の右横に、Primary Atlas の表示名を地側の控えめなタグで添える（`primary_atlas_hint` → `render_primary_atlas_hint`）。
-   - **要素 ID と状態の鍵**: 同じ Repo が複数枠と `PROCs` に出ても GPUI の `ElementId` と `⋯` メニューの開閉が混線しないよう、行・カードは区画（`RowScope`: `procs` / `paused` / `atlas-<鍵>`）で ID を区切り、`⋯` の開閉は `atlas_scope_key(区画, repo_path)` を鍵にする（Atlas 枠の区画は `atlas_member_id_scope(鍵)`。高さの署名 `atlas_layout_signature` は同じ組み立ての `atlas_frame_menu_key` で見て、両者の一致はテストで固定している）。lane のインライン wire inbox / ローカル URL も開いた区画を覚え（`open_wire_scope` / `open_links_scope`、`inline_lane_panel_open_here`）、開いた枠にだけ出す。
-   - **Primary の責務**: 単一 Atlas を要する文脈 — Repo の `Actions` ボタンの自動スコープ（`effective_repo_actions_atlas_spec`）、`RepoManifest::creo_atlas` / `RepoBadge::creo_atlas`（= `creo_atlases.first()`）を読む Creo 連携先 — は先頭（Primary）だけを使う。
-   - GUI: Selected カード 1 段目右端、稼働フラット root 行右端、および停止中 Repo 行右端の `⋯`（`CreoIconName::DotsHorizontal`）コンテクストメニュー（`atlas_menu_entries` → `repo:set_atlas` → daemon `repos/set_atlas`）から、コミット不要で所属を編集できる。Creo の各 Atlas はチェックボックス式（単色 Phosphor `Check`）に **クリックで追加（末尾、Atlas ID で）/ 解除**、Primary には控えめな `主` バッジ、Secondary の右端に `主にする`。Creo 一覧に無い指定で所属している分も外せるよう後ろに並ぶ。下段に `すべて解除（PROCs へ戻す）`（所属があるとき）と `.vp.kdl に従う（…）`（ローカル設定があり `.vp.kdl` に所属があるとき）。所属が 0 件になる操作は、`.vp.kdl` に所属があれば `atlas=""`（明示的解除）、無ければ属性ごと消す。メニュー内にもゴミ箱アイコンは出さない。
-   - CLI: `vp repos atlas <path>` で確認、`vp repos atlas <path> <atlas>...`（列を一括設定、先頭 = Primary）、`--add <atlas>`（実効の列の末尾へ）/ `--remove <atlas>`（0 件になれば解除）/ `--primary <atlas>`（先頭へ、無ければ先頭に足す）/ `--off` / `--inherit` で変更できる（`AtlasOverride::apply`）。
-3. **Atlas 見出し直結のインライン `Actions` ドロワー**:
-   - 各 Atlas グループ見出し右端に `CreoIconName::Tray`（`lrail::section_icon(NavSection::Actions)` と同一正本）の `Actions`（未完了件数があるときは `Actions · N`）ボタンを **1 つだけ** 置く。
-   - クリックすると見出し直下にインライン `Actions` ドロワー（同時に 1 つ）が開閉し、`Lanes` 画面のまま兄弟 Repo を見ながらその Atlas への Quick Capture、未完了 Action の完了トグル、アクティブ lane の Chat Composer への `取り込む`（`CreoIconName::Chat`、`append_action_to_draft` 共通化）、および `Actions ペインで開く` ジャンプ（`open_for_atlas`）を行える。
-   - `ATLASES` 内の Selected Repo カード 2 段目ヘッダーからは重複する `Actions` ボタンを省き、`+` と `⏸` の 2 ボタンのみに削ぎ落とす（`focus_repo_header_actions_for(true)`。未昇格 `PROCs` の Selected カードは `Actions` / `+` / `⏸` の 3 ボタンを維持）。
+熱量は `session.json` の `repo_warmth`（repo path → `heat_score` / `last_heat_ms`）に永続し、読むときに
+半減期 4 時間で減衰させる。熱イベントは次の 4 つだけで、lane を選ぶ（チラ見の select_lane）だけでは上がらない。
 
-PROCs の常設ヘッダは高さ 26px の 1 行バー: `PROCs {count}` と、右に `● {n} you` /
-`{n} working` の集計（0 のときは出さない）。開閉のシェブロンもトグルも無い。集計は畳んだ sub-lane も含めた全 lane で数える。
-PAUSED の開閉は中央スクロールに影響しない（排他のアコーディオンは廃止）。昇格 Repo も稼働 Repo も 0 件のときは主領域に空表示（`+ Repo` / PAUSED からの再開の案内）を出し、PAUSED は下端に留まる。
+| 熱イベント | 観測する場所 | 加熱量 |
+|---|---|---|
+| `Paused` からの起床 | `resume_repo_and_focus` / `resume_repo_background` | 1.0 |
+| チャットのプロンプト送信 | `AppEvent::ConversationSubmit`（`app/mod.rs`） | 1.0 |
+| コンソール入力 | `AppEvent::TerminalWrite`（60 秒の窓でまとめる。alt-screen のホイールが送る矢印キーと画面クリアは見ているだけなので除く。キーボードの ↑↓ だけの入力も同じバイト列なので熱にならない（続く Enter で熱になる）。 | 0.5 |
+| needs_you の発生 | `handle_event_batch` の前後の差分（batch の前から知っていた lane だけ。lane と同じ batch で届いた needs_you は発生と数えない。wire 未読が lane より後の batch で届いた場合は発生と数える） | 0.75 |
 
-## 3 層統合 — Selected のインプレース展開（Q1〜Q4）
 
-- **Q1 定位置で開く**: 並び（ピン → needs_you → 熱対流、ホバー凍結、半拍の FLIP 席替え）は変えない。
-  `partition.focus()` の Repo は、その並びの位置のまま `render_focus_repo_card` の Selected カードとして描く
-  （上縁の `vp-rhythm` 彗星帯・3 段ツリー・セッションチップ・Subagent 枝・`Actions` / `+` / `⏸`・Local URLs・Wire・
-  `Tier` / `~dirty` / `↑↓`・ダブルクリック編集・選択リング `◉`）。選択中の Repo の二重表示は無くなる。
-  常時展開なので、ホバー凍結は `processings_hovered` だけで決める
-- **Q2 非選択は root 1 行**: 非選択の Repo は root（`lead`）行 1 本だけを描く。配下の sub-lane と `lead` の
-  稼働中 Subagent は、root 行のグルーピングドットで示す。ピン順で sub-lane が先に並んでも root 行を選び、
-  root が無ければ先頭行（起動中の仮置き行を含む）に倒す（`processings_group_view`）。
-  `ProcessingRepoGroup.rows` は描画で畳んでも全 lane を保持する — 並び替えの `min_pin_slot` / `needs_you` と
-  ヘッダの you / working 集計は、畳んだ sub-lane も入力にする。`#1..#8` ピン / `⌘1〜8` / `⌘K` で非選択 Repo の sub-lane を
-  直接選ぶと、その Repo が focus になって Selected カードが開き、その sub-lane に `◉` が点く
-- **Q3 視界外のときだけ寄せる**: Selected の Repo が別の Repo に切り替わったら reveal を予約し、次のコマで
-  前のコマの layout（Selected カードの高さが出た後）を測って `reveal_scroll_offset`（`lanes_layers.rs`）で判定する。
-  カードの見出し（上端から 28px = `REVEAL_HEAD_PX`）が見えていればスクロール位置を動かさない。上に外れていれば
-  上端を合わせ、下に外れていれば収まるカードは下端、viewport より高いカードは上端を合わせる（可動域に収める）。
-  測れないまま 8 コマ続いたら諦める。最初の描画と、同じ Repo の中での lane の切り替えでは寄せない
-  （高いカードの中で sub-lane をクリックするたびに上端へ跳ぶのを避ける）
-- **Q4 FLIP の高さ整合**: 席替えの旧位置は前のコマの `processings_scroll.bounds_for_item(idx)`（scroll の子 1 つ = Repo 1 つ）。
-  Selected が切り替わったコマは、開くカードと畳む行の高さが入れ替わって旧位置（古い高さ）からの席替えが跳ぶので、
-  そのコマは滑らせずに即座に入れ替える（走っていた席替えも消す）。ツリーの開閉は並びを変えないので席替えを起こさない
+`currents_order` は daemon の並びの写し（[design 24](24-vp-spine.md): 並びの正本は daemon）。
+`Paused`・`⌘K`・MIDI の順もこれに揃う。
+
+### 並びを動かさない時・滑らせる時
+
+- **凍結**: 一覧にカーソルが乗っている間と、Atlas ポップオーバーを開いている間は並びを凍結する。
+  外れた時、またはピン / `⏸` を操作した時に最新の並びへ反映する
+- **席替え（FLIP）**: 並びが変わったら `vp-rhythm` の半拍（既定 82.7 BPM → 363ms）で滑らせる。スクロールの直下の子は
+  Repo の塊だけなので、並びの index がそのまま `bounds_for_item` の index になる
+- **滑らせないコマ**: reduced motion、選択が変わったコマ、塊の行の構成が変わったコマ（`BlockShape`:
+  見えている行数・`+ Sub` フォームと、選択中の lane の詳細の行構成 `DetailShape`）。測った高さが古く、跳ぶため
+- **視界外だけ寄せる**: 選択が別の lane へ移ったら、次のコマで**選択中の行そのもの**の位置（`selected_row_probe`）を測り、
+  その行の 1 行目が見えていなければ寄せる（`reveal_scroll_offset`）。sub-lane の多い Repo の下の方の行でも届く。
+  最初の描画では寄せない。測れないまま 8 コマ続いたら諦める
+
+## 行 — 選択中の 1 lane だけ詳しく
+
+枠線・カード・上辺のバー・枠付きの `#N`・Atlas のピルは使わない。面を持つのは選択中の行とホバー中の行だけ。
+
+| | 非選択の lane（Lead も sub-lane も） | 選択中の 1 lane |
+|---|---|---|
+| 高さ | 1 行（27px） | 同じ 1 行目 + その下に詳細 |
+| 左 | `#N`（ピンがある時）→ `PresenceDot` → Repo アイコン（Lead）→ 名前 | 同じ。dot に選択リング `◉`、session 名をダブルクリックで編集 |
+| 右 | Atlas アイコン（Lead）→ 状態語 | Atlas アイコン（Lead） |
+| 詳細 | 出さない | now / 状態語 / Board 未読、`Compass`・agent · model・⑂ branch、`Tier`・`~dirty`・`↑↓`・`merged`、session チップ（2 つ以上の時）、操作、稼働中 Subagent の枝、Wire / Local URLs |
+
+- 上の表の Lead は、Repo の行を兼ねる 1 行（sub-lane が無いか畳んでいる時）。sub-lane が見えている間は、
+  Repo の見出し行と Lead の子行に分かれる（下の「sub-lane のツリー」）
+- 名前は Lead が Repo の表示名、sub-lane が session 名（無ければ sub-lane 名）
+- 選択中が sub-lane でも、Lead は控えめな子行として子枝の先頭に残る。Devices 表示中はどの行も選択中にしない
+- 操作はピンの割当 / 解除・Wire・Local URLs・再起動。Lead はさらに `+ Sub` と `⏸`、sub-lane は `⋯`（削除の 2 段確認）
+- 選んでも 1 行目の位置と高さは変わらない
+- `#N` は、Lead のどれかがピンを持つ時だけ全 Repo の行に列を空けて dot と幹の X を揃える（`LiveTreeLayout`）。
+  sub-lane の `#N` はその行の先頭に出す
+- **右クリック**: ピン済みの行の 1 行目で、ピンを外す。その行で session 名を編集している間は、入力欄の右クリックで
+  外れないように無効（入力欄の無い見出し行では常に効く）。割当は選択中の行のピンボタンで
+  行う（`⌘1–8` と Titlebar のピンはそのまま）
+
+### 状態語（`quiet_signal`）
+
+非選択の行の右端に、枠なしの 1 語だけを出す。
+
+| 語 | 意味 | 色 |
+|---|---|---|
+| `you` | 応答待ち・`blocked` | `semantic_warning` |
+| `W{n}` | 未読 wire | `semantic_warning` |
+| `stuck` / `asking` | 行き詰まり・確認待ち | `semantic_warning` |
+| `run` | 動いている（Subagent だけが動いている時も） | `semantic_info`（控えめ） |
+| `ready` | 出荷待ち | `semantic_success` |
+| なし | 待機中・停止 | — |
+
+上ほど優先。警告色の語が出る lane は、非選択でも `PresenceDot` を明度 1.0 で灯す。
+
+### sub-lane のツリー
+
+sub-lane がある Repo は、選択していなくても 1px の枝（`├` / `╰`）で開いて見せる。開いている間は、親行を
+Repo の見出しに譲り、Lead を子枝の先頭に並べる（`is_split_tree`。mako 裁定 2026-12-24「Q2は２で」。
+sub-lane を選んだ時に Lead が消えたように見えたため）。
+
+```text
+#1 ● [icon] Vantage Point ⌄          [Atlas]   ← Repo の見出し行
+   ├─ ◉ 🧭 lead                                ← Lead（選択中ならここに詳細を開く）
+   ├─ ● chat-fork                       run
+   ╰─ ● lanes-pin-lead-fix               W1
+```
+
+- **見出し行**: `#N`（Lead のピン。右クリックで外す）・dot・Repo アイコン・Repo 名・シェブロン・Atlas アイコン。
+  クリックで Lead へ移る。選択の面・リング・詳細・状態語は持たない。dot は Repo の lane のうち最も急ぐ状態
+  （応答待ち → 稼働中 → Repo の状態、`repo_header_presence`）
+- **Lead の子行**: `Compass` と session 名（無ければ `lead`）。`#N` は見出し行にあるので繰り返さない。
+  選択中の詳細・session 名の編集・Subagent の子枝は sub-lane の行と同じ形で、操作は Lead のもの（`+ Sub` / `⏸`）
+- **畳む**: 見出し行のシェブロン（ホバー時だけ見える）で畳むと、Lead の 1 行に戻る。畳んでいる間のシェブロンは、
+  隠れた本数を添えて常に出す。sub-lane が選択中か `needs_you` の間は、畳んでいても必ず開き、畳めないので
+  シェブロンも出さない（`subs_view` の `ForcedOpen`）
+
+Lead の lane がまだ届いていない Repo は「起動中…」の仮の行を出し、`+ Sub` / `⏸` はホバー時に出す。
+
+## Atlas アイコンとポップオーバー（`lanes_atlases.rs`、案 B）
+
+Atlas は一覧を区切る枠ではなく、**兄弟 Repo への近道**として Repo 行のアイコン（Phosphor `Globe`）に置く。
+
+- **出し方**（`atlas_icon_rest_alpha`）: 同じ Atlas に自分以外の Repo（稼働中・`Paused` を問わない）が居る行は薄く常時。
+  居ない行は選択中かホバー中だけ。選択・ホバー・展開で明るくする
+- **ポップオーバー**: 所属する Atlas ごとに見出し（`Atlas · <名前>` と、その Atlas に絞った `Actions` ペインを開く
+  `Actions · N`）と兄弟 Repo（稼働中 → `Paused`、それぞれ登録順）
+  - 稼働中: その Repo の Lead へ移る（lane がまだ無ければ届き次第）
+  - `Paused`: `起動 ▶` を添え、`resume_repo_and_focus` で起こして移る
+  - どの Atlas にも属さない Repo では「Atlas 未設定」と、Repo から開く `Actions` だけ
+- 下部の「所属 Atlas を編集…」で、チェックボックス式の追加 / 解除・`主`（Primary）・`主にする`・すべて解除・
+  `.vp.kdl` に従う、を行う（`atlas_menu_entries` → `repo:set_atlas`）
+- `Paused` の行にも同じアイコンを出す
+- 行の高さを変えないよう `deferred` + `anchored` で浮かせる。native の子 WebView は浮き要素より上に描かれるので、
+  幅はサイドバーに収めて Center へはみ出させない。外側を押すと閉じる。自分のボタンを押して閉じた時に
+  同じクリックで開き直さないよう、押下を突き合わせる（`AtlasPopoverState`）
+
+### 所属の正本
+
+- 実効の所属列（`effective_atlas_specs`、先頭 = Primary）は **`repos.kdl` の `atlas` 属性 → `<repo>/.vp.kdl` の
+  `creo { atlas … }`** の順で決まる。ローカル設定は 3 状態で、属性なし = `.vp.kdl` を継承、`atlas=""` = 明示的に解除、
+  `atlas="a,b"` = その列で完全に上書き（足し合わせない）
+- 複数の Atlas に所属でき、所属する全 Atlas の兄弟として現れる。`.vp.kdl` は 1 行複数引数と `atlas` の複数行の両方を受ける。
+  正規化（trim・空要素除去・大小文字を無視した重複除去）の正本は `vp_paths::atlas_list`。Atlas 指定にカンマは使えない
+- ID・表示名・path slug の違いは `atlas_identity` が同じ Atlas に束ねる
+- 単一の Atlas を要する文脈（Repo から開く `Actions` の自動スコープ、`RepoBadge::creo_atlas`）は Primary だけを使う
+- CLI は `vp repos atlas <path> …`（`--add` / `--remove` / `--primary` / `--off` / `--inherit`）
+- `vp-app.kdl` の `atlas-order` は、ポップオーバーの見出しの順に使う（書かれた鍵が先、残りは登録順。
+  `promote_to_atlases`）。GUI の並び替え（見出しの `↑` / `↓`）は Atlas の枠と一緒に撤去したので、変えるなら
+  ファイルを書く
 
 ## 表示名（Q8 = B）
 
@@ -121,10 +175,10 @@ PAUSED の開閉は中央スクロールに影響しない（排他のアコー�
 - それ以外は `-` / `_` で分け、各語の先頭 1 文字だけを大文字にして空白で繋ぐ
   （`vantage-point` → `Vantage Point`、`creo-ui` → `Creo Ui`、`8-control` → `8 Control`）
 
-ピンの名前（`pin_display_parts` / `pin_display_label`。1×8 ストリップではフォーカス帯と `aria_label` に出す）は、
+ピンの名前（`pin_display_parts` / `pin_display_label`。Titlebar のピンに出す）は、
 root（`lead`）lane なら図 = Repo の表示名、地 = セッション名（無ければなし。`lead` ばかり並ぶのを避ける）。
 sub-lane なら図 = セッション名（無ければ sub-lane 名）、地 = Repo の表示名。
-CURRENT の見出し、PROCESSINGS / PAUSED の行、`⌘K` Switcher も表示名を使う。Switcher の絞り込みは
+稼働リスト・`Paused` の行、`⌘K` Switcher も表示名を使う。Switcher の絞り込みは
 表示名と元の slug、セッション名に当てる。
 
 ## Repo アイコンと `.vp.kdl`（2026-12-14、mako 裁定 Q1〜Q4）
@@ -229,12 +283,12 @@ script の形は `function render(ctx) return { … } end` か `return function(
 |---|---|
 | `state` | `"idle"` / `"working"` / `"needs_you"` / `"paused"` |
 | `sub_count` | その Repo の sub-lane の数 |
-| `active` | 選択中 / フォーカス中か（CURRENT と Workspace ヘッダは常に `true`、PROCESSINGS は選択中の行、⌘K は選択中の候補） |
+| `active` | 選択中 / フォーカス中か（Workspace ヘッダは常に `true`、Lanes は Lead が選択中か、⌘K は選択中の候補） |
 | `theme` | `"dark"` / `"light"` |
 | `rhythm` | `{ active, phase }`。`vp-rhythm` が動いている時（稼働中・応答待ちで reduced motion でない）だけ `active = true` と拍の位置 `0.0..1.0`。それ以外・`paused`・⌘K は `active = false, phase = 0.0` |
 
-状態の出どころ: CURRENT は上縁の彗星と同じ activity（どれかの lane が応答待ち → 稼働中 → 待機）、
-PROCESSINGS と Workspace ヘッダはその行 / 表示中の lane、PAUSED は `paused`、⌘K は候補の状態（停止中の
+状態の出どころ: Lanes の Repo の行（Lead の 1 行 / 見出し行）と Workspace ヘッダは Lead / 表示中の lane（応答待ち → 稼働中 → 待機）、
+`Paused` の行は `paused`、⌘K は候補の状態（停止中の
 Repo は `paused`）。
 
 戻り値は図形の配列（座標は `0.0..=1.0` に正規化、角度は radian・右が 0・時計回りが正）:
@@ -291,8 +345,8 @@ sandbox（`vp-midi-script` の runtime に倣う）:
 - 構文・実行・上限超過・戻り値の型の失敗は `tracing::warn!` を読み込みごとに 1 回だけ出し（時間の超過で止めた時は
   もう 1 回）、何も描かない
 
-省 CPU（0 RAF）: アイコン自身は timer も `request_animation_frame` も持たない。拍の位置は CURRENT の
-上縁の彗星など、他の部品が要求したフレームに相乗りした時だけ進む（待機中・`paused`・reduced motion では
+省 CPU（0 RAF）: アイコン自身は timer も `request_animation_frame` も持たない。拍の位置はツリーの枝や
+Composer 上縁の横帯など、他の部品が要求したフレームに相乗りした時だけ進む（待機中・`paused`・reduced motion では
 フレームが来ないので静止）。評価結果は `(state, sub_count, active, theme, 拍の位置を 256 段に量子化したもの)`
 ごとにキャッシュし、同じ状態での再描画や、同じ鍵になる別の面では VM を回さない（`active` が違う面は鍵も
 違うので、それぞれ 1 回ずつ評価する）。script に渡す `phase` も
@@ -323,41 +377,22 @@ end
 ```
 
 対象外: World 3D の `model`（`.glb` / `.gltf`）の描画、SVG パス文字列とテキスト、Luau アイコン専用の
-timer / RAF、Titlebar ピル・`LaneSwitchHud` への表示。1×8 ピンストリップのアイコンは静止（拍を取らない）で描く。
+timer / RAF、Titlebar ピル・`LaneSwitchHud` への表示。Titlebar のピンのアイコンは静止（拍を取らない）で描く。
 
-### 置き場所 — 縦マスター基準線（Keyline）と Repo アイコンサイズ
+### 置き場所と大きさ
 
-`PresenceDot`（状態色・選択リング `◉`・第 1 段の幹 `TREE_L1_TRUNK_X = 5px` の起点）は左端のまま動かさず、
-アイコンは Repo 名の直前に置く。`.vp.kdl` か `icon` が無い Repo には何も出さない（文字だけ）。
-Selected カードのアイコン一辺は Live Editor の `sidebar.repo_icon.size`（既定 `26px`、`14..=36px`、`1px` 刻み。
-`vp-sidebar` と `vp-ui` > `vp-ui-repo-icon` から調整可）を正本とし、右カラム開始位置 `keyline_x`（[`FocusTreeLayout::compute`]:
-アイコンあり `20 + icon_px`、アイコンなし `34px`、最小サイドバー幅 200px でも本文幅 `120px` 以上を確保）を
-**縦マスター基準線** として全体を揃える。
-
-- **Repo ヘッダー**: 右カラム 1 段目はフル幅の Repo 表示名 + 右端 `⋯`（Phosphor `DotsHorizontal`、Creo Atlas への昇格・移動・解除メニュー）、2 段目は左に `stalled` ピルまたは子ドットカプセル、右に
-  未昇格 `PROCs` では `Actions`（L-Rail の `NavSection::Actions` と同一正本の Phosphor `Tray`、Repo の Atlas を
-  ID・名前・slug 大小文字非依存で自動スコープした `Actions` ペインとワンクリック往復し、未完了 Action を Chat Composer へ取り込める）/
-  `+` / `⏸` の 3 ボタン、`ATLASES` 昇格中はグループ見出しの `Actions` と重複させず `+` / `⏸` の 2 ボタンスリム構成（Repo の `↻` と `🗑`、および停止行の `🗑` は廃止）。
-- **Lead カード**: ツリー開閉シェブロンをタイトル右隣へ移し、`l1_gutter_w = keyline_x - 18.0`（枠線 1 + 左 pad 3 + dot 8 + gap 6 = 18）で
-  セッションタイトル・status 行・地メタ行・地トークン・セッションチップの全文字頭を `keyline_x` に揃える。
-  第 1 段の幹（ヘッダー stub と `+ Sub` インラインフォーム横の継続幹）は Lead が居るとき Lead の `BranchFlags` を共有し、途切れも色変わりも起こさない。
-- **Sub-lane カード**: `l2_gutter_w = keyline_x - l1_gutter_w`（`18.0px`、幹 `TREE_L2_TRUNK_X = 8.0px` = Lead `◎` 中心の真下）で
-  カード枠左端を `keyline_x` に揃える。サイドバーの常時表示から裸のゴミ箱アイコンを廃し、削除動線は Sub-lane の `⋯`（Phosphor `DotsHorizontal`）
-  コンテクストメニュー内の `Sub-lane を削除` → `削除 / 戻す` 2 段確認に限定する。
+`.vp.kdl` か `icon` が無い Repo には何も出さない（文字だけ）。一辺は Live Editor の `sidebar.repo_icon.size`
+（既定 `26px`、`14..=36px`）から決める。
 
 | 面 | 位置 | 一辺 |
 |---|---|---|
-| Selected カードの Project ヘッダ | 左カラム `● [icon]`（幅 `keyline_x`）+ 右 2 段（Repo 名 / 操作バー） | `sidebar.repo_icon.size`（既定 26、`14..=36`） |
-| `PROCESSINGS` root / starting 行 | 図の Repo 名の前（行のネオンの文字色） | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
-| `PROCESSINGS` sub-lane 行 | 地の Repo 名の前 | `(size × 0.5).round().clamp(11.0, 15.0)`（既定 13） |
-| `PAUSED` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
+| 稼働リストの Repo の行（Lead の 1 行 / 見出し行） / `Paused` 行 | Repo 名の前 | `(size × 0.65).round().clamp(13.5, 20.0)`（既定 17） |
 | `⌘K` Switcher | root = 図の前 13.5、停止中 = `▶ [icon] Repo 名` 13.5 / sub-lane = 地の前 11 | 固定（13.5 / 11） |
 | `Workspace` ヘッダ | 地クラスタ `Compass → icon → Repo 名` | 11.5 |
 
-Titlebar 中央ピル・`LaneSwitchHud` には出さない（密度と可読性を優先、Q3）。1×8 ピンストリップは
-アイコンが主役なので 20px で出す（2026-12-17、案 B-2。上の ① の節）。
-`.vp.kdl` の `name` はアイコンを出す面にだけ効く（ピンのモノグラムは `name` を使うが、フォーカス帯の名前・
-Titlebar・HUD は従来の `display_repo_name`）。
+Titlebar 中央ピル・`LaneSwitchHud` には出さない（密度と可読性を優先、Q3）。
+`.vp.kdl` の `name` はアイコンを出す面にだけ効く（ピンのモノグラムは `name` を使うが、Titlebar・HUD は
+従来の `display_repo_name`）。
 
 ### キャッシュ — 描画のたびに fs に触らない
 
@@ -379,10 +414,10 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 - GUI の解決は `resolve_lane_custom_session_title`（`crates/vp-app/src/ui/workspace.rs`）。対象は UI で
   今見ている session（セッションチップの切替に連動）で、registry の `title` → Claude Console の明示
   `/rename`（transcript の `customTitle`）の順。ACP などの自動生成タイトルは拾わない
-- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる。sub-lane はセッション名が図、
-  地が Repo の表示名。CURRENT の見出し、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
+- 図・地: root は Repo の表示名が図のまま、地の `lead` 枠がセッション名になる（Lanes で子枝に並ぶ Lead は、sub-lane と同じくセッション名が図）。sub-lane はセッション名が図、
+  地が Repo の表示名（Lanes では上の見出し行が Repo を示すので、地は出さない）。Lanes の選択中の行、Workspace ヘッダ、titlebar、切替 HUD は lane 名枠をそのまま置き換える
 - 変更の入口は 3 つで、どれも daemon の `session_set_title` に流れる（session 省略時は focused）:
-  CURRENT / Workspace ヘッダのタイトルのダブルクリック編集（Enter で確定・Escape で破棄、IME 変換中は無視）、
+  Lanes の選択中の行 / Workspace ヘッダのタイトルのダブルクリック編集（Enter で確定・Escape で破棄、IME 変換中は無視）、
   chat の `/rename <名前>`（engine へは送らない。引数なし・`--clear` で解除）、`vp lane rename`
 - GUI は楽観更新し、失敗したら自分が書いた値のままのときだけ元に戻す。成功時の正規化後の値は daemon が
   `Diff::Update` を契機に再配信する lane snapshot（`build_lanes_snapshot` が registry から投影）で届く
@@ -391,17 +426,16 @@ lane の名前枠（`lead` / slug が出ていた所）には、利用者が明�
 ### root（Lead）lane の印 — 地側の `Compass`
 
 root（Lead）lane を示す印は `CreoIconName::Compass`（mako 裁定「地側かな」、Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`）。
-どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。不透明度は、消灯で
-減光する Lanes の行（PROCESSINGS / CURRENT）では行の地に従い、減光の無い面（Switcher / Workspace /
-titlebar / HUD / セッションチップ・タブ）では 1.0。
+どの面でも図（白いタイトル）にせず、地（`text_tertiary`、控えめなサイズ）に置く。Lanes で出すのは、子枝の Lead の
+1 行目（選択によらず）と、選択中の Lead の詳細。
 描画は共通の `render_lead_compass`（`lanes_panel.rs`）。root の判定は `is_sub_lane` の否定（旧 root 名も root）で、
 live lane が無いピン先・切替先はアドレス末尾の lane 名で決める（`lane_target_is_root`）。
 
 | 面 | 置き場所 | サイズ |
 |---|---|---|
-| PROCESSINGS の root 行 | 1 行目の図（Repo 表示名）の右の地ラベル（セッション名 / `lead`）の先頭 | 10px |
 | `⌘K` Switcher の root 候補 | 図の横の地ラベルの先頭（停止中の Repo には出さない） | 10.5px |
-| CURRENT の root 行 | 地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では 2 行目の status 地行の先頭 | 10.5px |
+| Lanes の子枝の Lead（sub-lane が見えている時） | 1 行目の dot と session 名の間 | 10.5px |
+| Lanes の選択中の Lead | 詳細の地メタ行（agent · model · ⑂ branch）の先頭。地メタ行が出ない設定では状態行の先頭 | 10.5px |
 | Workspace ヘッダ | ①（地）Repo 名と同じ地クラスタの先頭 | 11px |
 | titlebar の中央ピル・切替 HUD | 地ラベル（Repo 表示名）の先頭。`TitlebarLanePillModel` / `LaneSwitchHudPayload` の `is_root_lane` で決める | 10.5px |
 
@@ -410,95 +444,25 @@ live lane が無いピン先・切替先はアドレス末尾の lane 名で決�
 印も `Compass`（以前の緑の `★` は外した）。「Lead に昇格」チップと読むだけの `Lead` の印は文字列の `★` を外し、
 アイコンに `Compass` を渡す（Workspace のコンソール toolbar と chat の Status Header）。
 
-## Selected カード（旧 CURRENT）の lane 行
+## 選択と明度
 
-now / 状態語 / agent・model / branch / Wire inbox / Local URLs / Pin / Restart / Sub-lane の `⋯` メニュー削除（Lead 行には削除動線を出さず、通常時に裸のゴミ箱アイコンは 0 個）に加えて:
+選択の緑は面積を最小にする（mako 裁定「BかAだな。Bから見てみたい」、Todo `mem_1ChzLF5sppqfVZyqd6uSXw`）。
 
-- `SubStatusWire` の地トークン: `Tier {diff_tier}`、`~{dirty_count}`、`↑{ahead}`、`↓{behind}`、`merged`（0 と欠けは出さない）
-- セッションが 2 つ以上ある lane はセッションチップ（`#1 Chat` / `#2 Console`。`tui` が Console）。
-  通常クリックは solo、`⌘+クリック` は並列トグル。layout は `VpShell::click_session_tab` に任せる
-- chat セッション（`tui` 以外）で稼働中の Subagent を lane の子枝として出す（`ChatState::subagent_overviews(Running)`）。
-  完了すると次の描画で消える。クリックするとその lane・session へ移り、Rsidebar の Subagents を開く
-
-## PROCESSINGS の並び
-
-1. ピンを持つ Repo が最上段（その Repo のピンの最小番号の昇順）
-2. ピンの無い Repo は needs_you の帯が先、帯の中は熱量の降順。needs_you は `is_lane_needs_you`
-   （awaiting_input / flow_state の `awaiting_user`・`blocked` / wire 未読）で、熱イベントの「needs_you の発生」も同じ定義
-3. 同点は `ordered_repos` の順（daemon の並び。`vp repos reorder` がそのまま効く）
-4. Repo の中の lane はピン番号の昇順 → lead → sub-lane（名前順）
-
-熱量は `session.json` の `repo_warmth`（repo path → `heat_score` / `last_heat_ms`）に永続し、読むときに
-半減期 4 時間で減衰させる。熱イベントは次の 4 つだけで、lane を選ぶ（チラ見の select_lane）だけでは上がらない。
-
-| 熱イベント | 観測する場所 | 加熱量 |
-|---|---|---|
-| PAUSED からの起床 | `resume_repo_and_focus` / `resume_repo_background` | 1.0 |
-| チャットのプロンプト送信 | `AppEvent::ConversationSubmit`（`app/mod.rs`） | 1.0 |
-| コンソール入力 | `AppEvent::TerminalWrite`（60 秒の窓でまとめる。alt-screen のホイールが送る矢印キーと画面クリアは見ているだけなので除く。キーボードの ↑↓ だけの入力も同じバイト列なので熱にならない（続く Enter で熱になる）。 | 0.5 |
-| needs_you の発生 | `handle_event_batch` の前後の差分（batch の前から知っていた lane だけ。lane と同じ batch で届いた needs_you は発生と数えない。wire 未読が lane より後の batch で届いた場合は発生と数える） | 0.75 |
-
-`currents_order` は従来どおり daemon の並びの写し（[design 24](24-vp-spine.md): 並びの正本は daemon）。
-PAUSED・`⌘K`・MIDI の順もこれに揃う。
-
-ホバー中は並びを凍結する。カーソルが外れたとき、またはピン / `⏸` を操作したときに最新の並びへ反映する。
-並びが変わったら、`vp-rhythm` の半拍（既定 82.7 BPM → 363ms、Live Editor の `rhythm.bpm` に連動）で席替えする（FLIP。
-前のコマで測った位置から `Δy → 0`、イージング `1 - (1 - u)^2.15`、途中で反転しても見えている位置から
-滑り直す）。reduced motion と、Selected が切り替わったコマでは即座に入れ替える。PROCESSINGS は常時展開で開閉しない。
-
-## 通電ネオン ON / 消灯ネオン管（Q5 / Q7 = A、選択表現は案 B で最小面積化）
-
-ピン・CURRENT・PROCESSINGS のどこでも、光るのは選択中の 1 lane だけ（1×8 ピンの外枠の状態色は選択ではなく lane の状態の信号。① の節）。選択の緑は面積を最小にする
-（mako 裁定「BかAだな。Bから見てみたい」、Todo `mem_1ChzLF5sppqfVZyqd6uSXw`）。
-
-- 選択中（CURRENT・PROCESSINGS の行）: 行の面・枠・タイトルに緑は使わない。無彩色の暗面
-  （`surface_bg_emphasis`）、無彩色の枠（`surface_border`）、純白のタイトル（`text_primary`）。lane の選択を
-  示す緑は、Status Dot（`PresenceDot`）を囲む `brand_primary` の 1px の外周リング（`◉`）1 本だけ
-  （Todo `mem_1ChzTiY3zCd9Cr4QGV9Xy4`。それまでの左縁の短冊 LED は撤去した）。リングは dot から
-  `DOT_SELECTION_RING_OUTSET_PX`（2.5px）張り出し、内側に暗い隙間を挟む（8px の dot なら外径 13px）。
-  描画は `render_lane_presence_dot`（`lanes_panel.rs`）で、dot の箱に重ねるだけなので、選択の有無で行の幅・
-  高さ・第 2 段の幹の X（`TREE_L2_TRUNK_X`）は動かない。張り出しは行の左 padding（lead 3px / sub 4px）の内側に
-  収まり、dot に接する `overflow_hidden` の箱は負の margin と同量の padding で張り出しぶん左へ広げて切らせない
-  （その箱の幅は `flex_1` か親の stretch に任せる。`w_full` と併用すると右端が張り出しぶん縮む）。
-  CURRENT で dot の真下から子へ下ろす縦幹は、通電中だけリングの下端から生やす（`dot_ring_stub_drop`）。
-  CURRENT のツリーの枝の通電色はそのまま
-- 選択中（1×8 ピンのセル）: 面・枠に緑は使わない。暗面は行と同じで、選択を示すのはトラック番号と下辺 2px のバーの
-  ピン固有色、アイコンの不透明度 1.0。セルの外枠は選択ではなく lane の状態を表す（① の節）
-- 選択の表現とは別の信号は、選択中の行の中でも自分の色を持つ: 稼働中 Subagent のドット
-  （`brand_primary`、下の「子の状態・数のグルーピングドット」）と、セッションチップの選択中の 1 つ
-  （`brand_primary_subtle` の面・`brand_primary` の枠・緑ティントの文字。lane ではなく session の選択）
-- 非選択: 枠を消さず、未点灯のガラス管の輪郭（`surface_border_subtle` × 0.45）と暗面（`surface_bg_subtle` × 0.28）を残す。
-  タイトルは `text_secondary` × 0.78、地メタは 0.52、PresenceDot とバッジは 0.48。ホバーで予熱
-  （`surface_bg_emphasis` × 0.65 / `surface_border` × 0.75。選択中の 1.0 と半段の差をつける）
-- パイロット球: 非選択でも needs_you か wire 未読がある lane は、PresenceDot と `you` / `W{n}` だけ明度 1.0
-- CURRENT のツリーカードの左端に常時引いていた `brand_primary` のバーは外した（Repo 全体が点灯して見えないように）
-
-## 子の状態・数のグルーピングドット
-
-親の行に、子の状態と数を極細のカプセルに入れたドットで並べる（数字の代わり）。カプセルは最大 2 つで、
-0 件の側は出さない。両方 0 件なら何も出さない（`ChildDotsSummary::is_empty`）。
-
-| カプセル | 1 粒 | 色 |
-|---|---|---|
-| sub-lane | sub-lane 1 本（径 4.5px） | needs_you か wire 未読 = `semantic_warning`（非選択でも 1.0）、working = `semantic_info`（選択中 1.0 / 非選択 0.85）、待機 = `text_tertiary`（選択中 0.55 / 非選択 0.38） |
-| 稼働中 Subagent | Subagent 1 件（径 3.0px） | `brand_primary`（選択中 0.92 / 非選択 0.75） |
-
-- sub-lane のドットは重要度順（needs_you → working → 待機）に並べる（`ChildDotTone` の `Ord`）
-- 上限は 5 粒。超えた分は `+n` を `text_tertiary` で添える
-- カプセル: `surface_bg_subtle` × 0.55 の面、`surface_border_subtle` × 0.65 の枠、高さ 12px
-
-| 面 | 中身 |
-|---|---|
-| CURRENT の Repo 見出し | sub-lane カプセルだけ（以前の lane 数の数字を置き換える。stalled のときは `stalled` のまま） |
-| CURRENT の `lead` 行 | sub-lane を `▸` で折りたたんでいる間だけ、隠れている sub-lane と、その配下の稼働中 Subagent の総数 |
-| PROCESSINGS の行 | root 行 = その Repo の全 sub-lane + `lead` 自身の稼働中 Subagent。sub-lane 行 = その sub-lane 自身の稼働中 Subagent |
+- 選択中の lane: 無彩色の暗面（`surface_bg_emphasis`）と純白のタイトル。緑は `PresenceDot` を囲む `brand_primary` の
+  1px の外周リング（`◉`）だけ。リングは dot から 2.5px（`DOT_SELECTION_RING_OUTSET_PX`）張り出すが、行の左 padding
+  （4px）に収まり、レイアウトは動かない。dot の真下から下ろす幹は、リングの下端から生やす（`dot_ring_stub_drop`）
+- 非選択の lane: タイトルは `text_secondary` × 0.78、dot は 0.48。ホバーで `surface_bg_emphasis` × 0.55 の面
+- session チップの選択中の 1 つは `brand_primary_subtle` の面（lane ではなく session の選択）。通常クリックは solo、
+  `⌘+クリック` は並列トグル（`VpShell::click_session_tab`）
+- 稼働中の Subagent（`tui` 以外の session）は、選択中の lane の子枝に出す。クリックでその session へ移り、
+  Rsidebar の Subagents を開く
 
 ## `vp-rhythm` — 向き・重力・拍の統一（2026-12-14、mako 裁定）
 
-画面のアンビエントな動き（Composer 上縁・`CURRENT` 上縁の横帯、ツリーの枝、PROCESSINGS の席替え）は、
+画面のアンビエントな動き（Composer 上縁の横帯、ツリーの枝、稼働リストの席替え）は、
 `vp-rhythm` の 3 つの軸で決まる。実装は `crates/vp-app/src/ui/ambient_path.rs`（`AmbientTuning`）。
 
-経緯: 以前は `CURRENT` 上縁だけが右→左に走っていた（mako「これだけ逆方向、微妙だった」）。
+経緯: 以前は Lanes の旧 `CURRENT` カードの上縁だけが右→左に走っていた（mako「これだけ逆方向、微妙だった」）。
 「右と下に向かうってベクトルを rhythm で統一」「（重）力をパラメータ化したら誘導に使える」
 「拍こそパラメータしたい」を受けて、向き・重力・拍を分けてノブにした。
 
@@ -508,8 +472,8 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 - `AmbientPolyline::oriented` が、始点 → 終点の正味の変位 `(dx, dy)` を軸の符号 `(sx, sy)` に射影し、
   `dx·sx + dy·sy < 0` なら折れ線を反転する（射影が 0 なら縦が `Up` のときだけ反転）。L 字の枝は縦横の
   変位の大きいほうが勝つ
-- Composer 上縁（`render_sweep_band`）と `CURRENT` 上縁（`render_current_top_comet`）は同じ正規の折れ線
-  `horizontal(h/2, 0, w).oriented(..)` を使う。既定ではどちらも左端から右端へ走る（`CURRENT` も左→右に統一）
+- Composer 上縁（`render_sweep_band`）は正規の折れ線 `horizontal(h/2, 0, w).oriented(..)` を使う。既定では
+  左端から右端へ走る（Lanes のカード上縁の彗星は、カードと一緒に 2026-12-24 に撤去した）
 - ツリーの枝は幹から下って右へ折れる描き順なので、既定の向きでは反転しない
 
 ### 重力 — `gravity: -1.0..=+1.0`、既定 `-1.0`（Subdued Settle）
@@ -526,14 +490,14 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 
 | 部品 | 通過 | 休止 |
 |---|---|---|
-| 横帯（Composer 上縁 / `CURRENT` 上縁） | `rhythm.band.sweep_beats` = 8 拍（≈ 5.804 秒） | `rhythm.band.rest_beats` = 4 拍（≈ 2.902 秒） |
+| 横帯（Composer 上縁） | `rhythm.band.sweep_beats` = 8 拍（≈ 5.804 秒） | `rhythm.band.rest_beats` = 4 拍（≈ 2.902 秒） |
 | ツリーの枝 | `rhythm.branch.sweep_beats` = 4 拍 | `rhythm.branch.rest_beats` = 2 拍 |
 
 - 枝の遅れも拍で数える: 行の枝 = 1/4 拍、`lead` から下ろす子の幹 = 1/2 拍、Subagent の枝 = `1/8 × (i + 1)` 拍。
   遅れは `elapsed - delay` で効くので、親 → 子へ光が実際に遅れて伝わる
-- PROCESSINGS の席替え（FLIP）は `flip_glide_duration_for_bpm(bpm)` = ライブの `bpm` の半拍
+- 稼働リストの席替え（FLIP）は `flip_glide_duration_for_bpm(bpm)` = ライブの `bpm` の半拍
   （82.7 BPM で ≈ 363ms）。作った時点の長さを `FlipTrack.duration` に持つ
-- 横帯は共有クロック `AMBIENT_EPOCH`・位相 0 で、Composer 上縁と `CURRENT` 上縁が同じ瞬間に走る
+- 横帯は共有クロック `AMBIENT_EPOCH`・位相 0 で走る
 - 以前の倍率ノブ `ambient.sweep.speed`（既定 2.3x）は廃止した。既定値どうしで比べると、横帯は以前より
   2.3 倍ゆっくり走る（8 拍そのまま）。速さは `bpm` と拍数で決める
 
@@ -546,7 +510,6 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 | 面 | `NeedsYou` の条件 |
 |---|---|
 | lane 行の枝 / `lead` の子の幹 / 稼働中 Subagent への幹 | その lane が `is_lane_needs_you`（Subagent の枝そのものは常に `Active`） |
-| `CURRENT` 上縁 | `CURRENT` の Repo のどれかの lane が `is_lane_needs_you`（そうでなく working / 稼働中 Subagent があれば `Active`） |
 | Composer 上縁 | その chat の lane が needs_you（lane 一覧に無ければ key で引ける応答待ち・未読 wire）、または会話が `Awaiting` |
 
 通常の稼働（`Active`）はユーザー設定の重力（既定 `-1.0`）。`Calm` / `Focused` は従来どおり描かず、
@@ -575,7 +538,7 @@ PAUSED・`⌘K`・MIDI の順もこれに揃う。
 ## 検証
 
 calculation は `lanes_atlases.rs` / `lanes_layers.rs` / `lanes_tree.rs` / `lanes_panel.rs` / `actions_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
-WKWebView ではなく GPUI の描画なので、実機での見た目（ネオン・席替え・ホバー凍結）は別途確認する。
+WKWebView ではなく GPUI の描画なので、実機での見た目（行の密度・席替え・ホバー凍結・ポップオーバー）は別途確認する。
 
 ## Status log
 
@@ -600,3 +563,10 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（ネオ�
 - 2026-12-17: ① を `4×2` グリッドから 1×8 アイコンストリップ + 1 行フォーカス帯へ（案 B-2、mem_1Ci73dfoRHG2xy1p8cLqQQ）。
   セルは Repo アイコン 20px + sub-lane の `S` バッジ + 左上の番号 + 外枠の状態色 + 下辺のピン固有色バー。名前と状態語は
   ホバー中 → 選択中のピンの順でフォーカス帯へ。旧マスの 2 行テキストと子ドット（コンパクト版）は撤去。GPUI 実機での見た目は未確認
+- 2026-12-23: 上段 `PINNED · #1–#8` + 下段 `OTHERS`（`ATLASES` / `PROCs`）へ再整理（#1481）
+- 2026-12-24: 2 層フラットへ作り直し（mem_1CiLHMPytYHfNMNvdsc9R2）。`PINNED` / `OTHERS` / `ATLASES` / `PROCs` の見出しと
+  枠・Selected カード・Atlas のインライン `Actions` ドロワー・子の状態ドットのカプセル・カード上縁の彗星を撤去。
+  sub-lane を親の Lead 行に直結し、詳細は選択中の 1 lane だけに。Atlas は兄弟 Repo へ飛ぶポップオーバーになった。
+  GPUI 実機での見た目は未確認
+- 2026-12-24: `#1–#8` を帯より優先して先頭に固定し、sub-lane が見えている Repo は見出し行 + Lead の子行に分けた
+  （mem_1CiLSGWs3H64X3p1DbBTeM）。GPUI 実機での見た目は未確認
