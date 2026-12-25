@@ -4,6 +4,7 @@ pub mod actions_panel;
 mod activity;
 pub mod agent_skills;
 pub mod ambient_path;
+pub mod board_kanban;
 pub mod board_pane;
 pub mod bokka_bot;
 pub mod bokka_chat;

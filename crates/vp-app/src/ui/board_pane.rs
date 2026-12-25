@@ -29,6 +29,7 @@ use gpui::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::board_kanban::{KanbanCardCache, KanbanCardView};
 use super::buffer::{BufferRenderContext, ContentBuffer, MarkdownBuffer};
 use super::{NavSection, VpShell};
 use crate::chat::markdown::{MarkdownBlock, SelectableTextCache, parse_markdown};
@@ -133,19 +134,22 @@ const SVG_ZOOM_SPLIT_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg"
 const SVG_ZOOM_WIDE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H120v24a8,8,0,0,1-16,0V120H80a8,8,0,0,1,0-16h24V80a8,8,0,0,1,16,0v24h24A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
 /// Phosphor `magnifying-glass-minus`
 const SVG_ZOOM_MAXIMIZED_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#000000"><path d="M152,112a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h64A8,8,0,0,1,152,112Zm77.66,117.66a8,8,0,0,1-11.32,0l-50.06-50.07a88.11,88.11,0,1,1,11.31-11.31l50.07,50.06A8,8,0,0,1,229.66,229.66ZM112,184a72,72,0,1,0-72-72A72.08,72.08,0,0,0,112,184Z"/></svg>"##;
-/// Phosphor `chalkboard-simple`（Pane Header の Board トグル）
-const SVG_CHALKBOARD_SIMPLE_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" d="M240 192h-8v-24a8 8 0 0 0-8-8h-64a8 8 0 0 0-8 8v24H40V56h176v80a8 8 0 0 0 16 0V56a16 16 0 0 0-16-16H40a16 16 0 0 0-16 16v136h-8a8 8 0 0 0 0 16h224a8 8 0 0 0 0-16m-72-16h48v16h-48Z"/></svg>"##;
+/// Twin-Leg Billboard（自作、256×256）。2 本支柱とベースの看板。線幅は Phosphor Regular と同じ 16 で、
+/// 看板の面と脚の間を `evenodd` で抜く。
+const SVG_BILLBOARD_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" fill-rule="evenodd" d="M40,40H216a16,16,0,0,1,16,16V144a16,16,0,0,1-16,16H192V200H208a8,8,0,0,1,0,16H48a8,8,0,0,1,0-16H64V160H40a16,16,0,0,1-16-16V56A16,16,0,0,1,40,40ZM40,56H216V144H40ZM80,160H176V200H80Z"/></svg>"##;
+/// 全体カンバン Grid のトグル（自作、256×256）。2×2 の枠。
+const SVG_KANBAN_GRID_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" fill-rule="evenodd" d="M56,40H104a16,16,0,0,1,16,16V104a16,16,0,0,1-16,16H56a16,16,0,0,1-16-16V56A16,16,0,0,1,56,40ZM56,56H104V104H56ZM152,40H200a16,16,0,0,1,16,16V104a16,16,0,0,1-16,16H152a16,16,0,0,1-16-16V56A16,16,0,0,1,152,40ZM152,56H200V104H152ZM56,136H104a16,16,0,0,1,16,16V200a16,16,0,0,1-16,16H56a16,16,0,0,1-16-16V152A16,16,0,0,1,56,136ZM56,152H104V200H56ZM152,136H200a16,16,0,0,1,16,16V200a16,16,0,0,1-16,16H152a16,16,0,0,1-16-16V152A16,16,0,0,1,152,136ZM152,152H200V200H152Z"/></svg>"##;
 /// Phosphor `terminal-window`（Pane Header の Open in Terminal）
 const SVG_TERMINAL_WINDOW_BYTES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="#000000" d="M128 128a8 8 0 0 1-3 6.25l-40 32a8 8 0 1 1-10-12.5L107.19 128L75 102.25a8 8 0 1 1 10-12.5l40 32a8 8 0 0 1 3 6.25m48 24h-40a8 8 0 0 0 0 16h40a8 8 0 0 0 0-16m56-96v144a16 16 0 0 1-16 16H40a16 16 0 0 1-16-16V56a16 16 0 0 1 16-16h176a16 16 0 0 1 16 16m-16 144V56H40v144z"/></svg>"##;
-static SVG_CHALKBOARD_SIMPLE: LazyLock<Arc<[u8]>> =
-    LazyLock::new(|| Arc::from(SVG_CHALKBOARD_SIMPLE_BYTES));
+static SVG_BILLBOARD: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_BILLBOARD_BYTES));
+static SVG_KANBAN_GRID: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from(SVG_KANBAN_GRID_BYTES));
 static SVG_TERMINAL_WINDOW: LazyLock<Arc<[u8]>> =
     LazyLock::new(|| Arc::from(SVG_TERMINAL_WINDOW_BYTES));
 
-/// Board アイコン（Phosphor `chalkboard-simple`、テーマ色で tint するアルファマスク）。
+/// Board アイコン（Twin-Leg Billboard、テーマ色で tint するアルファマスク）。
 #[must_use]
 pub(crate) fn board_icon_svg() -> Arc<[u8]> {
-    Arc::clone(&SVG_CHALKBOARD_SIMPLE)
+    Arc::clone(&SVG_BILLBOARD)
 }
 
 /// Terminal アイコン（Phosphor `terminal-window`、テーマ色で tint するアルファマスク）。
@@ -726,18 +730,22 @@ pub fn classify_render_mode(item: &BoardItem) -> BoardRenderMode {
     }
 }
 
+/// 子 WebView を見せてよいか。native の view は GPUI の要素より手前に描かれるので、浮き要素
+/// （`overlay_open`）や全体カンバン Grid（`grid_open`）を出している間は隠す。
 #[must_use]
 pub fn should_show_child_webview(
     board_open: bool,
     active_section: NavSection,
     has_active_lane: bool,
     overlay_open: bool,
+    grid_open: bool,
     render_mode: Option<BoardRenderMode>,
 ) -> bool {
     board_open
         && active_section == NavSection::Lanes
         && has_active_lane
         && !overlay_open
+        && !grid_open
         && matches!(render_mode, Some(BoardRenderMode::ChildWebView(_)))
 }
 
@@ -822,7 +830,7 @@ pub(crate) const METHOD_CREORIZE: &str = "board_creorize";
 pub(crate) const METHOD_CREO_PUSH: &str = "board_creo_push";
 pub(crate) const METHOD_CREO_PULL: &str = "board_creo_pull";
 
-/// メタ情報ラインに出す Creo の状態（data）。
+/// ヘッダに出す Creo の状態（data）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreoChipState {
     /// 未保存（`Creorize` ボタン）
@@ -1014,45 +1022,6 @@ pub fn creo_busy_label(method: &str) -> &'static str {
     }
 }
 
-#[must_use]
-pub fn item_label(item: &BoardItem, index: usize) -> String {
-    if let Some(title) = item.title.as_deref().filter(|s| !s.trim().is_empty()) {
-        return format!("#{} {}", index + 1, truncate_label(title.trim(), 24));
-    }
-    if is_browser_content_type(&item.content_type) {
-        if let Ok(spec) = parse_browser_item_spec(&item.content) {
-            let label = spec
-                .title
-                .unwrap_or_else(|| format_browser_host_label(&spec.url));
-            return format!("#{} {}", index + 1, truncate_label(&label, 24));
-        }
-        return format!("#{} {}", index + 1, content_type_badge(item));
-    }
-    if item.content_type.trim().eq_ignore_ascii_case("image") {
-        if let Some(name) = item
-            .source_path
-            .as_deref()
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-        {
-            return format!("#{} {}", index + 1, truncate_label(name, 24));
-        }
-        return format!("#{} {}", index + 1, content_type_badge(item));
-    }
-    let first_line = item
-        .content
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("<!") && !l.starts_with("<html"))
-        .map(|l| l.trim_start_matches('#').trim())
-        .filter(|l| !l.is_empty());
-    match first_line {
-        Some(line) => format!("#{} {}", index + 1, truncate_label(line, 20)),
-        None => format!("#{} {}", index + 1, content_type_badge(item)),
-    }
-}
-
 fn truncate_label(s: &str, max_chars: usize) -> String {
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -1064,7 +1033,7 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// History サムネ帯（フィルムストリップ）: 構造シルエット分類と Cursor 配色（純関数）
+// カンバンカード: 構造シルエット分類と配色（純関数。タイトル・サマリは `board_kanban`）
 // ---------------------------------------------------------------------------
 
 /// サムネ左のミニ図版が表す構造シルエット。本文を縮小描画せず、形だけを伝える。
@@ -1077,6 +1046,7 @@ pub enum BoardThumbnailKind {
     Browser,
     UiLayout,
     Code,
+    Log,
     Document,
 }
 
@@ -1110,7 +1080,7 @@ fn contains_diff_hunk(src: &str) -> bool {
 }
 
 /// Board item の構造シルエットを決める。判定は上から順に優先する
-/// （Diff → Table → Diagram → UiLayout → Code → Document）。
+/// （Diff → Table → Image → Browser → Diagram → UiLayout → Log → Code → Document）。
 #[must_use]
 pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     let ct = item.content_type.trim().to_ascii_lowercase();
@@ -1157,7 +1127,10 @@ pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     if ct == "html" {
         return BoardThumbnailKind::UiLayout;
     }
-    if matches!(ct.as_str(), "json" | "code" | "log") {
+    if ct == "log" {
+        return BoardThumbnailKind::Log;
+    }
+    if matches!(ct.as_str(), "json" | "code") {
         return BoardThumbnailKind::Code;
     }
     // Markdown は本文の半分以上がコードブロックなら Code 主体とみなす。
@@ -1175,7 +1148,7 @@ pub fn classify_board_thumbnail(item: &BoardItem) -> BoardThumbnailKind {
     BoardThumbnailKind::Document
 }
 
-/// サムネ下段の種別サブラベル（入れ物 · 構造）。Markdown は構造を、その他は型名を示す。
+/// カードの眉に出す種別（入れ物 · 構造）。Markdown は構造を、その他は型名を示す。
 #[must_use]
 pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
     let ct = item.content_type.trim().to_ascii_lowercase();
@@ -1187,6 +1160,7 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
             BoardThumbnailKind::Diagram => "MD · Mermaid",
             BoardThumbnailKind::Code => "MD · Code",
             BoardThumbnailKind::UiLayout
+            | BoardThumbnailKind::Log
             | BoardThumbnailKind::Image
             | BoardThumbnailKind::Browser
             | BoardThumbnailKind::Document => "Markdown",
@@ -1199,7 +1173,7 @@ pub fn board_thumbnail_sublabel(item: &BoardItem) -> String {
         }
         return "Browser".to_string();
     }
-    // 型名は 3 段目のピル（content_type_badge）と揃え、ピルが Text に丸める diff / patch / log だけ名乗り直す。
+    // 型名は content_type_badge と揃え、そちらが Text に丸める diff / patch / log だけ名乗り直す。
     let type_label = match ct.as_str() {
         "diff" | "patch" => return "Diff".to_string(),
         "log" => "Log",
@@ -1226,9 +1200,9 @@ pub struct BoardThumbnailCardStyle {
 }
 
 /// 非選択カードの減光率。
-const THUMB_IDLE_OPACITY: f32 = 0.62;
+const THUMB_IDLE_OPACITY: f32 = 0.8;
 /// 非選択カードを hover した時の減光率（押せる手触りを出す）。
-const THUMB_HOVER_OPACITY: f32 = 0.88;
+const THUMB_HOVER_OPACITY: f32 = 0.94;
 
 #[must_use]
 pub fn board_thumbnail_card_style(
@@ -1261,6 +1235,23 @@ pub fn board_thumbnail_card_style(
             THUMB_IDLE_OPACITY
         },
         stage_bg: theme.surface_bg_subtle,
+    }
+}
+
+/// 種別のアクセント色（カード左端の帯・ミニ図版の要所）。`brand_primary` は未読と操作の色なので使わない。
+/// Diff は図版自体が増減の色を持ち、文章・コード・ログは中立色にして、図と表と画面を先に目に入れる。
+#[must_use]
+pub fn board_thumbnail_accent(kind: BoardThumbnailKind, theme: &CreoTheme) -> Rgb {
+    match kind {
+        BoardThumbnailKind::UiLayout => theme.semantic_info,
+        BoardThumbnailKind::Diagram => theme.brand_secondary,
+        BoardThumbnailKind::Table => theme.semantic_success,
+        BoardThumbnailKind::Image => theme.semantic_warning,
+        BoardThumbnailKind::Browser => theme.brand_tertiary,
+        BoardThumbnailKind::Diff
+        | BoardThumbnailKind::Code
+        | BoardThumbnailKind::Log
+        | BoardThumbnailKind::Document => theme.text_tertiary,
     }
 }
 
@@ -2382,10 +2373,14 @@ pub(crate) struct BoardUiState {
     pub(crate) copied_item_id: Option<String>,
     pub(crate) last_fetched_lane: Option<String>,
     pub(crate) scroll: ScrollHandle,
-    /// History サムネ帯（横 1 列フィルムストリップ）の横スクロール位置。
+    /// カンバンの棚（横 1 列）の横スクロール位置。
     pub(crate) history_scroll: ScrollHandle,
-    /// 最後にサムネ帯を寄せた先（lane + item id）。選択が変わった時だけ scroll_to_item する。
+    /// 最後に棚を寄せた先（lane + item id）。選択が変わった時だけ scroll_to_item する。
     pub(crate) history_scrolled_to: Option<String>,
+    /// 全体カンバン Grid を開いているか（開いている間は棚と本文の代わりに Grid を出す）
+    pub(crate) grid_open: bool,
+    /// カードの表示内容（タイトル・サマリ）の保持
+    pub(crate) kanban_cards: KanbanCardCache,
     pub(crate) text_cache: SelectableTextCache,
     pub(crate) webview_host: Rc<RefCell<BoardWebViewHost>>,
     pub(crate) drawio: DrawioBoardState,
@@ -2646,6 +2641,8 @@ impl BoardUiState {
             scroll: ScrollHandle::new(),
             history_scroll: ScrollHandle::new(),
             history_scrolled_to: None,
+            grid_open: false,
+            kanban_cards: KanbanCardCache::default(),
             text_cache: SelectableTextCache::default(),
             webview_host: Rc::new(RefCell::new(BoardWebViewHost::new(rt_handle))),
             drawio: DrawioBoardState::default(),
@@ -2663,6 +2660,23 @@ impl BoardUiState {
         proxy: crate::event_proxy::EventLoopProxy<crate::events::AppEvent>,
     ) {
         self.webview_host.borrow_mut().set_event_proxy(proxy);
+    }
+
+    /// 棚 ⇔ Grid を切り替える。
+    pub(crate) fn toggle_grid(&mut self) {
+        self.grid_open = !self.grid_open;
+        if self.grid_open {
+            // Grid の上に WebView が残らないよう、この frame で先に隠す。
+            self.hide_webview();
+        }
+    }
+
+    /// カードを選ぶ。Grid を開いていれば畳んで、選んだ item を見せる。
+    pub(crate) fn select_item(&mut self, lane_addr: &str, item_id: &str) {
+        self.selected_item_by_lane
+            .insert(lane_addr.to_string(), item_id.to_string());
+        self.confirm_clear = false;
+        self.grid_open = false;
     }
 
     pub(crate) fn focus_parent(&self) {
@@ -2775,16 +2789,31 @@ fn render_width_toggle(
         }))
 }
 
-/// サムネカードの基準外寸（横長コンパクト）。
-const THUMB_CARD_W: f32 = 136.0;
-const THUMB_CARD_H: f32 = 46.0;
+/// カンバンカードの外寸。棚は縦幅を節約し、Grid はサマリを 2 行見せる。
+const CARD_W: f32 = 208.0;
+const SHELF_CARD_H: f32 = 60.0;
+const GRID_CARD_H: f32 = 76.0;
+/// 眉・サマリ / タイトルの行高。既定の行高（文字の約 1.6 倍）だと 3 行が棚カードからはみ出す。
+const CARD_SMALL_LINE_H: f32 = 14.0;
+const CARD_TITLE_LINE_H: f32 = 18.0;
+/// カードの上下の内側余白。
+const CARD_PAD_Y: f32 = 5.0;
 /// 左ミニ図版ステージの外寸。
 const THUMB_STAGE_W: f32 = 42.0;
 const THUMB_STAGE_H: f32 = 34.0;
-/// フィルムストリップの高さ（カード + 上下の余白）。
-const THUMB_STRIP_HEIGHT: f32 = THUMB_CARD_H + 10.0;
+/// 棚の高さ（カード + 上下の余白）。
+const SHELF_HEIGHT: f32 = SHELF_CARD_H + 12.0;
 
-/// メタ情報ラインの Creo 操作（未保存 = `Creorize` ボタン / 保存済み = `mem_…` チップ + 共有メニュー）。
+/// カードの置き場所（data）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KanbanLayout {
+    /// 普段の横 1 列
+    Shelf,
+    /// 全体一覧
+    Grid,
+}
+
+/// ヘッダの Creo 操作（未保存 = `Creorize` ボタン / 保存済み = `mem_…` チップ + 共有メニュー）。
 fn render_creo_control(
     shell: &VpShell,
     item: &BoardItem,
@@ -2987,7 +3016,8 @@ fn thumb_bar(w: f32, h: f32, color: Rgb) -> gpui::Div {
 
 /// 構造シルエットのミニ図版（純 GPUI の矩形のみ。子 WebView は使わない）。
 fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui::Div {
-    let ink = with_alpha(theme.text_tertiary, 150);
+    let accent = board_thumbnail_accent(kind, theme);
+    let ink = with_alpha(accent, 190);
     let faint = with_alpha(theme.text_tertiary, 80);
     let line = with_alpha(theme.text_tertiary, 110);
     let col = || div().flex().flex_col().gap(logical_px(3.0));
@@ -3108,7 +3138,7 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
                     .child(
                         CreoIcon::new(CreoIconName::Globe)
                             .size(CreoIconSize::Xs)
-                            .color(to_hsla(theme.text_tertiary)),
+                            .color(to_hsla(accent)),
                     ),
             ),
         BoardThumbnailKind::UiLayout => div()
@@ -3148,6 +3178,21 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
                 .child(indented(5.0, 16.0, faint))
                 .child(indented(0.0, 6.0, ink))
         }
+        BoardThumbnailKind::Log => {
+            // 時刻の列 + 本文の列（コードの字下げと見分ける）
+            let entry = |w: f32| {
+                div()
+                    .flex()
+                    .gap(logical_px(3.0))
+                    .child(thumb_bar(6.0, 2.5, ink))
+                    .child(thumb_bar(w, 2.5, faint))
+            };
+            col()
+                .child(entry(20.0))
+                .child(entry(14.0))
+                .child(entry(22.0))
+                .child(entry(17.0))
+        }
         BoardThumbnailKind::Document => col()
             .child(thumb_bar(22.0, 4.0, ink))
             .child(thumb_bar(30.0, 2.5, faint))
@@ -3155,12 +3200,15 @@ fn render_thumbnail_figure(kind: BoardThumbnailKind, theme: &CreoTheme) -> gpui:
     }
 }
 
-/// History サムネカード（横長コンパクト 136×46）。左に構造シルエット、右に 2 行テキスト、
+/// カンバンカード。左にアクセント帯と構造シルエット、右に 眉（種別 · 接頭辞）/ 固有タイトル / サマリ、
 /// 右上にカード hover・選択中・削除ボタン自身のキーボードフォーカス時だけ浮き出る削除ボタン。
-fn render_board_thumbnail_card(
+#[allow(clippy::too_many_arguments)]
+fn render_kanban_card(
     item: &BoardItem,
+    view: &KanbanCardView,
     idx: usize,
     is_selected: bool,
+    layout: KanbanLayout,
     lane_addr: &str,
     lane_name: &str,
     theme: &CreoTheme,
@@ -3169,7 +3217,7 @@ fn render_board_thumbnail_card(
     let style = board_thumbnail_card_style(theme, is_selected, false);
     let hover_style = board_thumbnail_card_style(theme, is_selected, true);
     let group = SharedString::from(format!("board-thumb-{idx}"));
-    let kind = classify_board_thumbnail(item);
+    let accent = board_thumbnail_accent(view.kind, theme);
 
     let sel_lane = lane_addr.to_string();
     let sel_lane_name = lane_name.to_string();
@@ -3189,33 +3237,48 @@ fn render_board_thumbnail_card(
         .items_center()
         .justify_center()
         .overflow_hidden()
-        .child(render_thumbnail_figure(kind, theme));
+        .child(render_thumbnail_figure(view.kind, theme));
 
+    let eyebrow = match view.prefix.as_deref() {
+        Some(prefix) => format!("{} · {prefix}", view.type_label),
+        None => view.type_label.clone(),
+    };
+    let summary = div()
+        .w_full()
+        .text_size(logical_px(10.0))
+        .line_height(logical_px(CARD_SMALL_LINE_H))
+        .text_color(to_rgba(theme.text_secondary))
+        .child(SharedString::from(view.summary.clone()));
     let text = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(logical_px(1.0))
-        // 右上の削除ボタンとタイトルが重ならない余白
-        .pr(logical_px(12.0))
         .child(
             div()
                 .w_full()
+                // 右上の削除ボタンと重ならない余白
+                .pr(logical_px(14.0))
                 .truncate()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .font_weight(style.title_weight)
-                .text_color(to_rgba(style.title_color))
-                .child(SharedString::from(item_label(item, idx))),
+                .text_size(logical_px(10.0))
+                .line_height(logical_px(CARD_SMALL_LINE_H))
+                .text_color(to_rgba(theme.text_tertiary))
+                .child(SharedString::from(eyebrow)),
         )
         .child(
             div()
                 .w_full()
                 .truncate()
-                .text_size(logical_px(10.0))
-                .text_color(to_rgba(theme.text_tertiary))
-                .child(SharedString::from(board_thumbnail_sublabel(item))),
-        );
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                .line_height(logical_px(CARD_TITLE_LINE_H))
+                .font_weight(style.title_weight)
+                .text_color(to_rgba(style.title_color))
+                .child(SharedString::from(view.title.clone())),
+        )
+        .child(match layout {
+            KanbanLayout::Shelf => summary.truncate(),
+            KanbanLayout::Grid => summary.line_clamp(2),
+        });
 
     // 削除ボタン: 非選択の平常時は透明、カード hover・選択中・削除ボタン自身のフォーカスで浮き出る。
     let del_hover_bg = to_rgba(theme.surface_bg_emphasis);
@@ -3258,14 +3321,19 @@ fn render_board_thumbnail_card(
         .id(SharedString::from(format!("board-item-{idx}")))
         .group(group)
         .role(Role::Button)
-        .aria_label(SharedString::from(item_label(item, idx)))
+        .aria_label(SharedString::from(view.full_title.clone()))
         .focusable()
         .tab_stop(true)
         .relative()
         .flex_shrink_0()
-        .w(logical_px(THUMB_CARD_W))
-        .h(logical_px(THUMB_CARD_H))
-        .p(logical_px(5.0))
+        .w(logical_px(CARD_W))
+        .h(logical_px(match layout {
+            KanbanLayout::Shelf => SHELF_CARD_H,
+            KanbanLayout::Grid => GRID_CARD_H,
+        }))
+        .py(logical_px(CARD_PAD_Y))
+        .pl(logical_px(9.0))
+        .pr(logical_px(6.0))
         .rounded(logical_px(tokens::RADIUS_S))
         .bg(to_rgba(style.bg))
         .border_1()
@@ -3277,6 +3345,16 @@ fn render_board_thumbnail_card(
         .cursor_pointer()
         .hover(move |s| s.border_color(hover_border).opacity(hover_opacity))
         .focus_visible(move |s| s.border_color(focus_ring).opacity(1.0))
+        .child(
+            div()
+                .absolute()
+                .left(logical_px(2.0))
+                .top(logical_px(8.0))
+                .bottom(logical_px(8.0))
+                .w(logical_px(3.0))
+                .rounded(logical_px(1.5))
+                .bg(to_rgba(accent)),
+        )
         .child(stage)
         .child(text)
         .child(delete_btn)
@@ -3284,6 +3362,50 @@ fn render_board_thumbnail_card(
             shell.select_board_item(&sel_lane, &sel_lane_name, &sel_id, cx);
         }))
         .into_any_element()
+}
+
+/// 棚 ⇔ Grid のトグル。開いている間は選択ハイライト。
+fn render_grid_toggle(
+    grid_open: bool,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> impl IntoElement {
+    let hover_bg = to_rgba(theme.surface_bg_emphasis);
+    let focus_ring = to_rgba(theme.focus_ring_color);
+    div()
+        .id("board-grid-btn")
+        .role(Role::Button)
+        .aria_label(if grid_open {
+            "カンバンを横 1 列の棚に戻す"
+        } else {
+            "カンバンを全体一覧に展開する"
+        })
+        .focusable()
+        .tab_stop(true)
+        .flex_shrink_0()
+        .w(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .h(logical_px(tokens::LAYOUT_TARGET_FOCUS))
+        .rounded(logical_px(tokens::RADIUS_XS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(grid_open, |d| d.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg))
+        .focus_visible(move |s| s.border_2().border_color(focus_ring))
+        .child(
+            CreoIcon::from_svg_bytes(Arc::clone(&SVG_KANBAN_GRID))
+                .size(CreoIconSize::S)
+                .color(to_hsla(if grid_open {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                })),
+        )
+        .on_click(cx.listener(|shell, _ev, _win, cx| {
+            shell.board_ui.toggle_grid();
+            cx.notify();
+        }))
 }
 
 fn render_add_browser_drawer(
@@ -3650,6 +3772,7 @@ pub(crate) fn render_board_pane(
             snapshot.items.iter().map(|it| it.id.as_str()).collect();
         shell.board_ui.drawio.retain_items(&alive);
         shell.board_ui.browser.retain_items(&alive);
+        shell.board_ui.kanban_cards.retain_items(&alive);
     }
     // browser: 選択中アイテムの URL を検証し、有効なら直近遷移 URL または item.content 由来の URL を決める。
     let browser_view: Option<Result<String, String>> = match selected.as_ref() {
@@ -3736,11 +3859,17 @@ pub(crate) fn render_board_pane(
         || shell.lane_switcher.open
         || shell.settings_panel.is_open()
         || creo_menu_open;
+    if snapshot.items.is_empty() {
+        // 空の Grid を残さない（トグルも出ないので戻れなくなる）。
+        shell.board_ui.grid_open = false;
+    }
+    let grid_open = shell.board_ui.grid_open;
     let can_show_webview = should_show_child_webview(
         shell.board_ui.open,
         shell.active_section,
         true,
         overlay_open,
+        grid_open,
         render_mode,
     );
     let browser_invalid = matches!(browser_view.as_ref(), Some(Err(_)));
@@ -3762,11 +3891,30 @@ pub(crate) fn render_board_pane(
     let width_mode = shell.board_ui.width_mode;
     let item_count = snapshot.items.len();
 
-    // 1. Header toolbar
+    // 1. Header toolbar — item への操作は幅が足りなければ折り返す（最小幅 320px でも切れない）。
     let mut actions = div()
+        .flex_1()
+        .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
+        .justify_end()
         .gap(logical_px(tokens::SPACING_XS));
+
+    if let Some(ref item) = selected {
+        let freshness = format_freshness(item);
+        if !freshness.is_empty() {
+            actions = actions.child(
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_tertiary))
+                    .child(SharedString::from(freshness)),
+            );
+        }
+        if is_creorizable(item) {
+            actions = actions.child(render_creo_control(shell, item, &lane_name, &theme, cx));
+        }
+    }
 
     {
         let add_repo_path = repo_path.to_string();
@@ -3906,7 +4054,15 @@ pub(crate) fn render_board_pane(
         }
     }
 
-    actions = actions
+    // 表示の切替と閉じるは、折り返しに巻き込まず右端に固定する。
+    let view_controls = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(logical_px(tokens::SPACING_XS))
+        .when(item_count > 0, |d| {
+            d.child(render_grid_toggle(grid_open, &theme, cx))
+        })
         .child(render_width_toggle(width_mode, &theme, cx))
         .child(
             div()
@@ -3958,11 +4114,12 @@ pub(crate) fn render_board_pane(
         .gap(logical_px(tokens::SPACING_XS))
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
                 .child(
-                    CreoIcon::new(CreoIconName::Sparkles)
+                    CreoIcon::from_svg_bytes(board_icon_svg())
                         .size(CreoIconSize::S)
                         .rgb(theme.brand_primary),
                 )
@@ -3979,27 +4136,69 @@ pub(crate) fn render_board_pane(
                         .size(CreoPillSize::S),
                 ),
         )
-        .child(actions);
+        .child(actions)
+        .child(view_controls);
 
-    // 2. History Stack Strip (when items exist) — 高さ固定・横 1 列スクロールのフィルムストリップ。
-    //    件数が増えても縦に膨らまず、本文領域の縦幅を削らない。
-    //    カードは帯の直下に並べる（ScrollHandle::scroll_to_item は直下の子を item として数える）。
-    let history_strip = if !snapshot.items.is_empty() {
-        let selected_id = selected.as_ref().map(|it| it.id.as_str());
-        let selected_idx =
-            selected_id.and_then(|id| snapshot.items.iter().position(|it| it.id == id));
+    // 2. カンバン — 普段は高さ固定・横 1 列スクロールの棚。Grid 展開中は棚の代わりに本文の場所へ全カードを並べる。
+    let selected_idx = selected
+        .as_ref()
+        .and_then(|sel| snapshot.items.iter().position(|it| it.id == sel.id));
+    let layout = if grid_open {
+        KanbanLayout::Grid
+    } else {
+        KanbanLayout::Shelf
+    };
+    let mut cards = Vec::with_capacity(item_count);
+    for (idx, item) in snapshot.items.iter().enumerate() {
+        let view = shell.board_ui.kanban_cards.view(item);
+        cards.push(render_kanban_card(
+            item,
+            &view,
+            idx,
+            selected_idx == Some(idx),
+            layout,
+            &lane_addr,
+            &lane_name,
+            &theme,
+            cx,
+        ));
+    }
+    if grid_open {
+        let grid = div()
+            .id("board-kanban-grid")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .p(logical_px(tokens::SPACING_S))
+                    .flex()
+                    .flex_wrap()
+                    .gap(logical_px(tokens::SPACING_S))
+                    .children(cards),
+            );
+        return board_pane_frame(shell, header, repo_path, &lane_addr, &lane_name, &theme, cx)
+            .child(grid)
+            .into_any_element();
+    }
+    let shelf = (!cards.is_empty()).then(|| {
         // 選択（新着への cursor 追従を含む）が変わった時だけ、そのカードを見える位置へ寄せる。
-        let key = selected_id.map(|id| format!("{lane_addr}\u{1f}{id}"));
+        let key = selected
+            .as_ref()
+            .map(|sel| format!("{lane_addr}\u{1f}{}", sel.id));
         if key != shell.board_ui.history_scrolled_to {
             if let Some(idx) = selected_idx {
                 shell.board_ui.history_scroll.scroll_to_item(idx);
             }
             shell.board_ui.history_scrolled_to = key;
         }
-        let mut strip = div()
-            .id("board-history-strip")
+        // カードは棚の直下に並べる（ScrollHandle::scroll_to_item は直下の子を item として数える）。
+        div()
+            .id("board-kanban-shelf")
             .w_full()
-            .h(logical_px(THUMB_STRIP_HEIGHT))
+            .h(logical_px(SHELF_HEIGHT))
             .flex_shrink_0()
             .px(logical_px(tokens::SPACING_S))
             .bg(to_rgba(theme.surface_bg_subtle))
@@ -4011,75 +4210,8 @@ pub(crate) fn render_board_pane(
             .items_center()
             .gap(logical_px(tokens::SPACING_XS))
             .overflow_x_scroll()
-            .track_scroll(&shell.board_ui.history_scroll);
-        for (idx, item) in snapshot.items.iter().enumerate() {
-            let is_selected = selected_idx == Some(idx);
-            strip = strip.child(render_board_thumbnail_card(
-                item,
-                idx,
-                is_selected,
-                &lane_addr,
-                &lane_name,
-                &theme,
-                cx,
-            ));
-        }
-        Some(strip)
-    } else {
-        None
-    };
-
-    // 3. Item Metadata Bar (content type, render mode, freshness)
-    let meta_bar = selected.as_ref().map(|item| {
-        let mode_pill = match classify_render_mode(item) {
-            BoardRenderMode::NativeGpui => ("GPUI", CreoPillVariant::Success),
-            BoardRenderMode::ChildWebView(_) => ("WebView", CreoPillVariant::Brand),
-        };
-        let freshness = format_freshness(item);
-        let bar = div()
-            .w_full()
-            .px(logical_px(tokens::SPACING_S))
-            .py(logical_px(4.0))
-            .border_b_1()
-            .border_color(to_rgba(theme.surface_border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(logical_px(tokens::SPACING_XS))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        CreoPill::new(content_type_badge(item))
-                            .variant(CreoPillVariant::Info)
-                            .shape(CreoPillShape::Square)
-                            .size(CreoPillSize::S),
-                    )
-                    .child(
-                        CreoPill::new(mode_pill.0)
-                            .variant(mode_pill.1)
-                            .size(CreoPillSize::S),
-                    ),
-            );
-        // 右側: Creo（`Creorize` / `mem_…` チップ）→「更新」の順。
-        let mut right = div()
-            .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_XS));
-        if is_creorizable(item) {
-            right = right.child(render_creo_control(shell, item, &lane_name, &theme, cx));
-        }
-        if !freshness.is_empty() {
-            right = right.child(
-                div()
-                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                    .text_color(to_rgba(theme.text_tertiary))
-                    .child(SharedString::from(freshness)),
-            );
-        }
-        bar.child(right)
+            .track_scroll(&shell.board_ui.history_scroll)
+            .children(cards)
     });
 
     // 3b. Browser のミニマルナビゲーションバー（選択中が browser / url の時だけ）
@@ -4431,6 +4563,30 @@ pub(crate) fn render_board_pane(
         },
     };
 
+    let mut container =
+        board_pane_frame(shell, header, repo_path, &lane_addr, &lane_name, &theme, cx);
+    if let Some(shelf) = shelf {
+        container = container.child(shelf);
+    }
+    if let Some(bar) = browser_bar {
+        container = container.child(bar);
+    }
+    if let Some(bar) = page_bar {
+        container = container.child(bar);
+    }
+    container.child(body).into_any_element()
+}
+
+/// 棚・Grid に共通の外枠（幅・ヘッダ・Browser 追加欄・通知）。中身は呼び出し側が足す。
+fn board_pane_frame(
+    shell: &mut VpShell,
+    header: gpui::Div,
+    repo_path: &str,
+    lane_addr: &str,
+    lane_name: &str,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> gpui::Div {
     let mut container = div()
         .h_full()
         .min_h_0()
@@ -4440,7 +4596,7 @@ pub(crate) fn render_board_pane(
         .flex_col()
         .overflow_hidden();
 
-    container = match width_mode {
+    container = match shell.board_ui.width_mode {
         BoardWidthMode::Split => container
             .w(relative(0.5))
             .flex_shrink_0()
@@ -4456,8 +4612,7 @@ pub(crate) fn render_board_pane(
 
     container = container.child(header);
     if shell.board_ui.browser.add_open {
-        let drawer =
-            render_add_browser_drawer(shell, repo_path, &lane_addr, &lane_name, &theme, cx);
+        let drawer = render_add_browser_drawer(shell, repo_path, lane_addr, lane_name, theme, cx);
         container = container.child(drawer);
     }
     if let Some(notice) = shell.board_ui.notice.clone() {
@@ -4501,19 +4656,7 @@ pub(crate) fn render_board_pane(
                 ),
         );
     }
-    if let Some(strip) = history_strip {
-        container = container.child(strip);
-    }
-    if let Some(meta) = meta_bar {
-        container = container.child(meta);
-    }
-    if let Some(bar) = browser_bar {
-        container = container.child(bar);
-    }
-    if let Some(bar) = page_bar {
-        container = container.child(bar);
-    }
-    container.child(body).into_any_element()
+    container
 }
 
 // ---------------------------------------------------------------------------
@@ -4551,6 +4694,8 @@ impl VpShell {
     pub(crate) fn open_board(&mut self, cx: &mut Context<Self>) {
         self.board_ui.open = true;
         self.board_ui.confirm_clear = false;
+        // 「Board へ送る」もここを通る。送った item を Grid で覆わない。
+        self.board_ui.grid_open = false;
         self.board_ui.last_fetched_lane = None;
         self.board_ui.webview_host.borrow_mut().clear_init_error();
         self.ui.board_open = true;
@@ -4698,6 +4843,7 @@ impl VpShell {
             }
         };
         self.board_ui.notice = None;
+        self.board_ui.grid_open = false;
         self.board_ui.browser.add_open = false;
         if let Some(input) = self.board_ui.browser.add_input.clone() {
             input.update(cx, |inp, cx| inp.set_text("", window, cx));
@@ -5006,10 +5152,7 @@ impl VpShell {
         item_id: &str,
         cx: &mut Context<Self>,
     ) {
-        self.board_ui
-            .selected_item_by_lane
-            .insert(lane_addr.to_string(), item_id.to_string());
-        self.board_ui.confirm_clear = false;
+        self.board_ui.select_item(lane_addr, item_id);
         crate::app::dispatch_window_event(
             crate::events::AppEvent::BoardMutate {
                 method: "board_set_cursor".to_string(),
@@ -5521,6 +5664,7 @@ pub fn drawio_show_body(
 
 #[cfg(test)]
 mod tests {
+    use super::super::board_kanban::board_item_title;
     use super::*;
     use serde_json::json;
 
@@ -5539,8 +5683,12 @@ mod tests {
     }
 
     #[test]
-    fn pane_header_icons_are_phosphor_alpha_masks() {
-        for svg in [board_icon_svg(), terminal_icon_svg()] {
+    fn pane_header_icons_are_tintable_alpha_masks() {
+        for svg in [
+            board_icon_svg(),
+            terminal_icon_svg(),
+            Arc::clone(&SVG_KANBAN_GRID),
+        ] {
             let text = std::str::from_utf8(&svg).unwrap();
             assert!(text.starts_with("<svg"));
             assert!(text.contains(r#"viewBox="0 0 256 256""#));
@@ -5588,6 +5736,70 @@ mod tests {
             assert!(!text.contains("currentColor"));
         }
         assert!(icons[0] != icons[1] && icons[1] != icons[2] && icons[0] != icons[2]);
+    }
+
+    #[test]
+    fn kanban_grid_hides_the_child_webview_for_every_webview_kind() {
+        for kind in [
+            BoardWebViewKind::Html,
+            BoardWebViewKind::Svg,
+            BoardWebViewKind::Mermaid,
+            BoardWebViewKind::MarkdownWithMermaid,
+            BoardWebViewKind::Drawio,
+            BoardWebViewKind::Browser,
+        ] {
+            let mode = Some(BoardRenderMode::ChildWebView(kind));
+            let show =
+                |grid| should_show_child_webview(true, NavSection::Lanes, true, false, grid, mode);
+            assert!(show(false), "{kind:?}");
+            assert!(!show(true), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn picking_a_card_closes_the_grid_and_selects_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let mut state = BoardUiState::new(rt.handle().clone());
+        assert!(!state.grid_open, "普段は横 1 列の棚");
+        state.confirm_clear = true;
+        state.toggle_grid();
+        assert!(state.grid_open);
+        state.select_item("vp/lane/a", "item-2");
+        assert!(!state.grid_open);
+        assert!(!state.confirm_clear);
+        assert_eq!(
+            state
+                .selected_item_by_lane
+                .get("vp/lane/a")
+                .map(String::as_str),
+            Some("item-2")
+        );
+        state.toggle_grid();
+        state.toggle_grid();
+        assert!(!state.grid_open, "もう一度押すと棚に戻る");
+    }
+
+    #[test]
+    fn kanban_card_text_fits_in_both_layouts() {
+        // 上下の枠線 1px ずつを含む。棚はサマリ 1 行、Grid は 2 行。
+        let need = |summary_lines: f32| {
+            2.0 + CARD_PAD_Y * 2.0 + CARD_TITLE_LINE_H + CARD_SMALL_LINE_H * (1.0 + summary_lines)
+        };
+        assert!(need(1.0) <= SHELF_CARD_H);
+        assert!(need(2.0) <= GRID_CARD_H);
+    }
+
+    #[test]
+    fn board_icon_is_a_billboard_on_two_legs() {
+        let svg = board_icon_svg();
+        let text = std::str::from_utf8(&svg).unwrap();
+        // 看板の枠・脚の間は抜く（evenodd）
+        assert!(text.contains(r#"fill-rule="evenodd""#));
+        for part in ["M40,56H216V144H40Z", "M80,160H176V200H80Z"] {
+            assert!(text.contains(part), "{part}");
+        }
     }
 
     #[test]
@@ -5693,6 +5905,7 @@ mod tests {
             NavSection::Lanes,
             true,
             open,
+            false,
             html
         ));
         assert!(
@@ -5832,12 +6045,14 @@ mod tests {
             NavSection::Lanes,
             true,
             false,
+            false,
             wv
         ));
         assert!(!should_show_child_webview(
             false,
             NavSection::Lanes,
             true,
+            false,
             false,
             wv
         ));
@@ -5846,6 +6061,7 @@ mod tests {
             NavSection::Devices,
             true,
             false,
+            false,
             wv
         ));
         assert!(!should_show_child_webview(
@@ -5853,6 +6069,7 @@ mod tests {
             NavSection::Settings,
             true,
             false,
+            false,
             wv
         ));
         assert!(!should_show_child_webview(
@@ -5860,6 +6077,7 @@ mod tests {
             NavSection::Lanes,
             false,
             false,
+            false,
             wv
         ));
         assert!(!should_show_child_webview(
@@ -5867,12 +6085,14 @@ mod tests {
             NavSection::Lanes,
             true,
             true,
+            false,
             wv
         ));
         assert!(!should_show_child_webview(
             true,
             NavSection::Lanes,
             true,
+            false,
             false,
             gpui
         ));
@@ -5880,6 +6100,7 @@ mod tests {
             true,
             NavSection::Lanes,
             true,
+            false,
             false,
             None
         ));
@@ -6006,7 +6227,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // サムネ帯（フィルムストリップ）: 構造シルエット分類・サブラベル・Cursor 減光
+    // カンバンカード: 構造シルエット分類・サブラベル・Cursor 減光
     // -----------------------------------------------------------------------
 
     // --- draw.io -----------------------------------------------------------
@@ -6244,8 +6465,8 @@ mod tests {
         assert_eq!(content_type_badge(&item), "Image");
         assert_eq!(classify_board_thumbnail(&item), BoardThumbnailKind::Image);
         assert_eq!(board_thumbnail_sublabel(&item), "Image");
-        let label = item_label(&item, 0);
-        assert_eq!(label, "#1 01-dark.png");
+        let label = board_item_title(&item);
+        assert_eq!(label, "01-dark.png");
         assert!(!label.contains("data:image"));
 
         let html = build_export_html(&item, &CreoTheme::MINT_DARK);
@@ -6414,7 +6635,11 @@ mod tests {
             UiLayout
         );
 
-        for ct in ["json", "code", "log"] {
+        assert_eq!(
+            classify_board_thumbnail(&sample_item("6", "log", "started")),
+            Log
+        );
+        for ct in ["json", "code"] {
             assert_eq!(
                 classify_board_thumbnail(&sample_item("6", ct, "{\"ok\": true}")),
                 Code,
@@ -6515,7 +6740,7 @@ mod tests {
 
     #[test]
     fn thumbnail_sublabel_agrees_with_metadata_badge_for_non_markdown_types() {
-        // 同じ item でサムネのサブラベルと 3 段目のピルの表記がずれない
+        // 同じ item でカードの種別と content_type_badge の表記がずれない
         for ct in ["html", "svg", "mermaid", "json", "code", "text", "plain"] {
             let item = sample_item("1", ct, "x");
             assert_eq!(
@@ -6664,12 +6889,13 @@ mod tests {
             assert_eq!(content_type_badge(&item), "Browser");
             assert_eq!(classify_board_thumbnail(&item), BoardThumbnailKind::Browser);
             assert_eq!(board_thumbnail_sublabel(&item), "localhost:3000");
-            assert_eq!(item_label(&item, 0), "#1 localhost:3000");
+            assert_eq!(board_item_title(&item), "localhost:3000");
             assert!(!is_creorizable(&item));
             assert!(should_show_child_webview(
                 true,
                 NavSection::Lanes,
                 true,
+                false,
                 false,
                 Some(classify_render_mode(&item))
             ));
@@ -6678,6 +6904,7 @@ mod tests {
                 NavSection::Lanes,
                 true,
                 true,
+                false,
                 Some(classify_render_mode(&item))
             ));
         }
@@ -6687,7 +6914,7 @@ mod tests {
             "browser",
             r#"{"url":"https://docs.rs/gpui","title":"GPUI Docs"}"#,
         );
-        assert_eq!(item_label(&json_item, 1), "#2 GPUI Docs");
+        assert_eq!(board_item_title(&json_item), "GPUI Docs");
         assert_eq!(board_thumbnail_sublabel(&json_item), "docs.rs/gpui");
 
         let invalid_item = sample_item("b3", "url", "file:///etc/passwd");
@@ -6696,7 +6923,7 @@ mod tests {
             BoardThumbnailKind::Browser
         );
         assert_eq!(board_thumbnail_sublabel(&invalid_item), "Browser");
-        assert_eq!(item_label(&invalid_item, 2), "#3 Browser");
+        assert_eq!(board_item_title(&invalid_item), "Browser");
     }
 
     #[test]
