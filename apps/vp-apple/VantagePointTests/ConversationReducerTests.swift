@@ -316,6 +316,18 @@ private func state(_ events: [String]) -> ConversationState {
         #expect(s.userTexts == ["A", "B"])
     }
 
+    @Test func messageBeingSentIsNotMistakenForAnOlderOneWithTheSameText() {
+        var s = state([Self.start, #"{"kind":"user_message","text":"A"}"#, #"{"kind":"user_message","text":"B"}"#])
+        let first = s.beginSubmission(id: "c1", text: "C")
+        s.finishSubmission(id: "c1", error: nil)
+        let second = s.beginSubmission(id: "c2", text: "A")
+        var partly = s
+        s.apply(json(Self.end))
+        #expect(first && second && s.userTexts == ["A", "B", "C", "A"])
+        for event in [#"{"kind":"user_message","text":"C"}"#, Self.end] { partly.apply(json(event)) }
+        #expect(partly.userTexts == ["A", "B", "C", "A"], "届いた分だけを履歴のものとみなす")
+    }
+
     /// 繋ぎ直しで再生が最初からやり直されても、その間に答えたカードを失わない。
     @Test func restartedReplayKeepsWhatHappenedDuringTheFirstOne() {
         var s = state([Self.ask, Self.start])

@@ -239,7 +239,7 @@ actor LiveWorldSession: WorldSession {
         }
     }
 
-    /// `pins/get` を知らない古い daemon は断ってくる。`#1–#8` が空のまま、ほかは普通に使える。
+    /// `pins/get` を知らない古い daemon は断ってくる。`#1–#8` は端末の控えのままで、ほかは普通に使える。
     private func pollPins(_ conn: Connection) async {
         let mark = pinSync.mark
         guard let reply = try? await rpc(conn, channel: "daemon-control", "pins/get", [:], timeout: .seconds(5)),

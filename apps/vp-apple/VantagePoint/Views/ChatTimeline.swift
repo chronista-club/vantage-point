@@ -84,7 +84,11 @@ struct ChatTimeline: View {
             }
             .simultaneousGesture(DragGesture()
                 .onChanged { if $0.translation.height > 10 { follows = false } }
-                .onEnded { _ in if isAtBottom { follows = true } })
+                .onEnded { drag in
+                    // 上へ払った時は、指を離した後も惰性で離れていく。
+                    let coasting = drag.predictedEndTranslation.height - drag.translation.height
+                    if isAtBottom, coasting < 24 { follows = true }
+                })
             .onChange(of: conversation.submission?.id) { _, id in if id != nil { follows = true } }
             .onChange(of: conversation.revision) { if follows { jump(proxy, to: Self.bottom, anchor: .bottom) } }
             .onChange(of: isAtBottom) { _, now in if now, !isRestoring { follows = true } }

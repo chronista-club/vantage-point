@@ -610,6 +610,8 @@ final class CockpitStore {
         if let next {
             lastSession[next.laneKey] = next.session
             if conversations[next] == nil { conversations[next] = ConversationState() }
+            // 再生の途中で離れていた。履歴が届き直さなくても、いつまでも裏に溜めない。
+            if conversations[next]?.isReplaying == true { watchReplay(next) }
         }
         sendOpen(next)
     }

@@ -221,14 +221,17 @@ struct ConversationState: Sendable, Equatable {
         page.isStreaming = inFlight
         if !inFlight { page.closeTurn() }
         if let replay {
-            func isLocal(_ item: ChatItem) -> Bool {
-                guard case .user(let message) = item.kind, let id = message.clientID else { return false }
-                return item.id >= replay.localFrom || (submission?.id == id && submission?.error == nil)
+            let sent = shown.items.compactMap { item -> (id: Int, text: String)? in
+                guard case .user(let message) = item.kind, let id = message.clientID,
+                      item.id >= replay.localFrom || (submission?.id == id && submission?.error == nil) else { return nil }
+                return (item.id, message.text)
             }
-            let arrived = page.lastUserTexts(shown.items.count(where: isLocal))
+            // 発言は送った順に届くので、履歴の末尾は、手元の発言の先頭から何件かと同じ並びになる。残りがまだ履歴に無い分。
+            let arrived = (0...sent.count).last { page.lastUserTexts($0) == sent.prefix($0).map(\.text) } ?? 0
+            let missing = Set(sent.dropFirst(arrived).map(\.id))
             for item in shown.items {
                 switch item.kind {
-                case .user(let message) where isLocal(item) && !arrived.contains(message.text): page.append(item.kind)
+                case .user where missing.contains(item.id): page.append(item.kind)
                 // 取り消しが返答より先に届いた回答（要約がある）は、返答で「回答済み」に変わるのを待つ。
                 case .prompt(var card) where replay.cards.contains(card.requestID)
                     && (card.phase.isPending || card.phase == .answered || card.summary != nil):
@@ -266,8 +269,9 @@ private struct Transcript: Sendable, Equatable {
     /// これ以前の item には追記しない（turn をまたいで思考がつながるのを防ぐ）。
     private var closedBefore = 0
 
+    /// 最後の `count` 件の発言を、古い順に。
     func lastUserTexts(_ count: Int) -> [String] {
-        items.reversed().lazy.compactMap { if case .user(let message) = $0.kind { message.text } else { nil } }.prefix(count).map(\.self)
+        items.reversed().lazy.compactMap { if case .user(let message) = $0.kind { message.text } else { nil } }.prefix(count).reversed()
     }
 
     mutating func fold(_ event: JSONValue, isHistory: Bool) {
