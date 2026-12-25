@@ -408,7 +408,7 @@ private struct Transcript: Sendable, Equatable {
     private mutating func applyCodexMessage(_ event: JSONValue) {
         guard let id = event["item_id"]?.string, let text = event["text"]?.string else { return }
         let isDelta = event["append"]?.bool ?? false
-        // 完成した文だけでは応答中にしない（vp-app の codex_message は応答中にするので、ここは違う）。turn の終わりの後に届くと、応答中のまま戻らない。
+        // 完成した文だけでは応答中にしない（vp-app の codex_message と同じ）。turn の終わりの後に届くと、応答中のまま戻らない。
         if isDelta { isStreaming = true }
         let found = updateLast { kind in
             guard case .assistant(var m) = kind, m.codexItemID == id else { return nil }

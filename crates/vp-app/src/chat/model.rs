@@ -2375,7 +2375,11 @@ impl ChatState {
                 }
             }
             "codex_message" => {
-                self.is_streaming = true;
+                let append = ev.get("append").and_then(Value::as_bool).unwrap_or(false);
+                // 確定文は turn の終わりの後にも届きうる。そこで応答中にすると、戻す event が来ない。
+                if append {
+                    self.is_streaming = true;
+                }
                 self.followup_flush_armed = false;
                 let item_id = ev
                     .get("item_id")
@@ -2383,7 +2387,6 @@ impl ChatState {
                     .unwrap_or("")
                     .to_string();
                 let text = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                let append = ev.get("append").and_then(Value::as_bool).unwrap_or(false);
                 let questions: Vec<CodexQuestion> = ev
                     .get("questions")
                     .cloned()
@@ -4119,6 +4122,46 @@ mod tests {
         assert!(!state.replaying);
         assert!(!state.is_streaming);
         assert_eq!(state.items.len(), 2);
+    }
+
+    #[test]
+    fn finished_codex_message_neither_starts_nor_ends_a_turn() {
+        let after = |events: &[Value]| {
+            let mut st = ChatState::new();
+            for ev in events {
+                st.fold_event(ev);
+            }
+            st
+        };
+        let delta =
+            json!({"kind": "codex_message", "item_id": "t/i", "text": "途", "append": true});
+        let done =
+            json!({"kind": "codex_message", "item_id": "t/i", "text": "完成", "append": false});
+        let end = json!({"kind": "turn_completed"});
+        let history = |in_flight: bool| {
+            json!({"kind": "codex_history", "thread_id": "t", "in_flight": in_flight,
+                "events": [done.clone()]})
+        };
+
+        assert!(after(std::slice::from_ref(&delta)).is_streaming);
+        assert!(
+            after(&[delta.clone(), done.clone()]).is_streaming,
+            "turn の途中の確定文では応答中のまま"
+        );
+        assert!(!after(&[delta.clone(), done.clone(), end.clone()]).is_streaming);
+        assert!(after(&[history(true), done.clone()]).is_streaming);
+        assert!(!after(&[history(false), done.clone()]).is_streaming);
+
+        let late = after(&[delta, end, done]);
+        assert!(
+            !late.is_streaming,
+            "turn の後の確定文で停止ボタンを戻さない"
+        );
+        assert_eq!(resolve_composer_mode("codex", &late), ComposerMode::Idle);
+        assert!(matches!(
+            late.items.as_slice(),
+            [ChatItem::Assistant { text, sealed: true, .. }] if text == "完成"
+        ));
     }
 
     #[test]
