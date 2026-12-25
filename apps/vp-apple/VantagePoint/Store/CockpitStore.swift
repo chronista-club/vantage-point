@@ -91,7 +91,7 @@ final class CockpitStore {
     @ObservationIgnored private var pinQueue: Task<Void, Never>?
     /// 接続を替えるたびに進める。同じ World への繋ぎ直しでは `epoch` が進まないので、別に数える。
     @ObservationIgnored private var pinEpoch = 0
-    /// 描画には使わず、会話を開く時に 1 度だけ読む。
+    /// 会話ごとの読み位置。スクロールのたびに変わるので、描画には使わない。
     @ObservationIgnored private var scrolls: [ConversationTarget: ScrollMemory] = [:]
     /// 会話ごとの、再生を見張り始めた回数。
     @ObservationIgnored private var replays: [ConversationTarget: Int] = [:]
