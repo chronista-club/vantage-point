@@ -2,6 +2,7 @@ import CreoUI
 import SwiftUI
 
 struct CockpitView: View {
+    @Binding var showsSettings: Bool
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
     @State private var showsBoard = false
@@ -52,6 +53,13 @@ struct CockpitView: View {
             .buttonStyle(.plain)
             .disabled(store.selectedLane == nil)
             .accessibilityIdentifier("open-board")
+            Button { showsSettings = true } label: {
+                Image(systemName: "gearshape").frame(width: 44, height: 44)
+                    .background(theme.surfaceSurface, in: .circle).contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("設定")
+            .accessibilityIdentifier("open-settings")
         }
         .padding(.horizontal, CreoUITokens.spacingS).padding(.top, CreoUITokens.spacingXs)
     }

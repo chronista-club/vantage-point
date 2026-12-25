@@ -16,7 +16,7 @@ iPhone の片手操作で、Mac の `vp daemon` にいる agent と **話す・�
 | `Worlds/` | 接続先の発見・pair URL・指紋の計算（I/O なし） |
 | `Auth/` | Creo ID の PKCE とアカウントの切り替え・削除、loopback の受け口、Keychain |
 | `Session/` | `WorldSession`（本物 = `LiveWorldSession`、`DemoWorldSession`） |
-| `Store/` | 画面の状態と操作の入口 |
+| `Store/` | 画面の状態と操作の入口（`CockpitStore`）、端末に残すユーザー設定（`UserSettings`） |
 | `Voice/` | マイクと音声認識、話した言葉を下書きへ書く規則 |
 | `Board/` `Views/` | 描画 |
 
@@ -54,6 +54,12 @@ Mac は LAN の IPv4 と Tailscale の住所を Hub に載せない。載るの�
 この経路は実機向けの build に入らない。
 
 pair URL は誰でも作れるので、内容を見せて本人が確かめてから保存する。
+
+## 設定
+
+テーマ・Demo World の表示・Hub の住所は、キー名・既定値・検証・保存のすべてを `UserSettings` だけが持つ。
+画面は `SettingsView` の 1 つで、一覧と会話のどちらの ⚙️ からも開く。会話から開いても接続は切らない。
+シートは `RootView` に付ける。設定からの切り替えや削除で World を離れても、結果の表示ごと閉じてしまわないため。
 
 ## 複数の Creo ID
 
@@ -207,6 +213,9 @@ script で描く Blueprint は、script が動く前の姿で見える。
 ## Demo World
 
 端末の中だけで動く。本物と同じ wire の JSON を同じ reducer に流すので、審査で見る画面は本物と同じ経路を通る。
+
+設定の「Demo World を表示」で一覧から隠せる。既定は表示で、初めて開いた人と審査員には必ず見える。
+Demo World の中で隠すと一覧へ戻る。ほかの World の接続には触れない。
 
 ## App Store への備え
 

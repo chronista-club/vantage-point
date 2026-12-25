@@ -24,6 +24,8 @@ struct ScrollRequest: Equatable {
 @MainActor
 @Observable
 final class CockpitStore {
+    let settings: UserSettings
+
     // MARK: World
     private(set) var savedAccounts: [CreoAccount] = []
     private(set) var activeAccountID: String?
@@ -116,7 +118,6 @@ final class CockpitStore {
 
     static let demoWorld = World(id: "demo", name: "Demo World", endpoints: [], credential: .creoID)
     private static let savedWorldsKey = "saved-worlds"
-    private static let hubAddressKey = "hub-address"
 
     typealias Discover = @Sendable (HostPort, String) async throws -> [World]
 
@@ -126,6 +127,7 @@ final class CockpitStore {
          discoverWorlds: @escaping Discover = { try await HubDirectory.discover(hub: $0, accessToken: $1) }) {
         self.secrets = secrets
         self.defaults = defaults
+        settings = UserSettings(defaults: defaults)
         self.replayLimit = replayLimit
         self.quietLimit = quietLimit
         self.stopLimit = stopLimit
@@ -151,7 +153,7 @@ final class CockpitStore {
     func conversation(for target: ConversationTarget) -> ConversationState? { conversations[target] }
     var boardItems: [BoardItem] { selectedLaneKey.flatMap { boards[$0] } ?? [] }
     var focusLanes: [LaneInfo?] { slots.keys.map { key in key.flatMap { k in lanes.first { $0.key == k } } } }
-    var hubAddress: String { defaults.string(forKey: Self.hubAddressKey) ?? HubDirectory.defaultAddress.description }
+    var hubAddress: String { settings.hubAddress }
 
     /// lane は返事を待っているのに、手元にカードが無い。古い daemon は、開く前に出た要求を送り直さない。
     var isWaitingWithoutCard: Bool {
@@ -300,16 +302,12 @@ final class CockpitStore {
         }
     }
 
-    /// 空なら既定へ戻す。形が不正なら false。
-    func setHubAddress(_ text: String) -> Bool {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty || text == HubDirectory.defaultAddress.description {
-            defaults.removeObject(forKey: Self.hubAddressKey)
-        } else {
-            guard let address = HostPort(text, defaultPort: HubDirectory.defaultAddress.port) else { return false }
-            defaults.set(address.description, forKey: Self.hubAddressKey)
-        }
-        return true
+    func setHubAddress(_ text: String) -> Bool { settings.setHubAddress(text) }
+
+    /// Demo World の中で隠した時は、一覧へ戻る。ほかの World の接続には触れない。
+    func setShowDemoWorld(_ show: Bool) {
+        settings.showDemoWorld = show
+        if !show, isDemo { disconnect() }
     }
 
     // MARK: - World の追加

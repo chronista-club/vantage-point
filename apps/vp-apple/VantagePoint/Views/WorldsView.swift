@@ -2,12 +2,12 @@ import CreoUI
 import SwiftUI
 
 struct WorldsView: View {
+    @Binding var showsSettings: Bool
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
     @State private var manualAddress = ""
     @State private var manualInvalid = false
     @State private var showsManual = false
-    @State private var showsSettings = false
 
     var body: some View {
         ScrollView {
@@ -18,7 +18,7 @@ struct WorldsView: View {
                 account
                 ForEach(store.hubWorlds) { row($0, saved: false) }
                 ForEach(store.savedWorlds) { row($0, saved: true) }
-                demo
+                if store.settings.showDemoWorld { demo }
                 manual
             }
             .padding(CreoUITokens.spacingM)
@@ -30,9 +30,9 @@ struct WorldsView: View {
         .navigationTitle("あなたの Worlds")
         .toolbar {
             Button("設定", systemImage: "gearshape") { showsSettings = true }
+                .accessibilityIdentifier("open-settings")
         }
         .refreshable { if store.isSignedIn { await store.reload() } }
-        .sheet(isPresented: $showsSettings) { SettingsView() }
     }
 
     @ViewBuilder private var account: some View {
@@ -118,80 +118,4 @@ struct WorldsView: View {
     }
 
     private func add() { manualInvalid = !store.addManual(address: manualAddress) }
-}
-
-private struct SettingsView: View {
-    @Environment(CockpitStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    @AppStorage("theme") private var themeID = "mint-dark"
-    @State private var hub = ""
-    @State private var hubInvalid = false
-    @State private var deleting: CreoAccount?
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Picker("テーマ", selection: $themeID) { ForEach(ThemeOption.all) { Text($0.label).tag($0.id) } }
-                Section("Chronista Hub") {
-                    TextField(HubDirectory.defaultAddress.description, text: $hub)
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    if hubInvalid { Text("「住所:番号」の形で入力してください。").foregroundStyle(.red) }
-                }
-                accounts
-                Section("サポートと規約") {
-                    Link("プライバシーポリシー", destination: URL(string: "https://vantage-point.app/privacy")!)
-                    Link("サポート", destination: URL(string: "https://vantage-point.app/support")!)
-                    LabeledContent("バージョン", value: Self.version)
-                }
-            }
-            .navigationTitle("設定")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                Button("完了") {
-                    hubInvalid = !store.setHubAddress(hub)
-                    if !hubInvalid { dismiss() }
-                }
-            }
-            .onAppear { hub = store.hubAddress }
-            // 削除が済むと Creo ID の節ごと消えることがあるので、節の外に付ける。
-            .sheet(item: $deleting) { DeleteAccountView(account: $0) }
-        }
-    }
-
-    private static var version: String {
-        func value(_ key: String) -> String { Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "?" }
-        return "\(value("CFBundleShortVersionString")) (\(value("CFBundleVersion")))"
-    }
-
-    @ViewBuilder private var accounts: some View {
-        if !store.savedAccounts.isEmpty {
-            Section("Creo ID") {
-                ForEach(store.savedAccounts) { account in
-                    let isActive = account.id == store.activeAccountID
-                    Button { Task { await store.switchAccount(account.id) } } label: {
-                        HStack {
-                            Text(account.label).foregroundStyle(Color.primary)
-                            Spacer()
-                            if isActive { Image(systemName: "checkmark").accessibilityHidden(true) }
-                        }
-                    }
-                    .accessibilityAddTraits(isActive ? .isSelected : [])
-                    .swipeActions(allowsFullSwipe: false) { signOutButton(account) }
-                    .contextMenu { signOutButton(account) }
-                }
-                Button(store.isSigningIn ? "サインイン中…" : "別のアカウントを追加", systemImage: "plus") { store.signIn(chooseAccount: true) }
-                if let account = store.activeAccount {
-                    Button("アカウントを削除…", role: .destructive) { deleting = account }
-                }
-                if let error = store.worldsError { Text(error).font(.footnote).foregroundStyle(.red) }
-            }
-            .disabled(store.isSigningIn)
-        }
-    }
-
-    private func signOutButton(_ account: CreoAccount) -> some View {
-        Button("サインアウト", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
-            Task { await store.signOutAccount(account.id) }
-        }
-    }
 }

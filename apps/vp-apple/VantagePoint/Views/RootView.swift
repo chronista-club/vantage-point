@@ -4,13 +4,16 @@ import SwiftUI
 struct RootView: View {
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
+    @State private var showsSettings = false
 
     var body: some View {
         @Bindable var store = store
-        Group {
-            if store.world == nil { NavigationStack { WorldsView() } } else { CockpitView() }
+        ZStack {
+            if store.world == nil { NavigationStack { WorldsView(showsSettings: $showsSettings) } } else { CockpitView(showsSettings: $showsSettings) }
         }
         .background(theme.surfaceBgBase)
+        // 設定からの切り替えや削除で World を離れることがある。画面が入れ替わっても閉じないよう、外側に付ける。
+        .sheet(isPresented: $showsSettings) { SettingsView() }
         .sheet(item: $store.pendingPair) { PairConfirmView(link: $0) }
         .environment(\.openURL, OpenURLAction { url in
             // 会話の中のリンクから、ほかのアプリの操作やペアリングを起こさせない。
