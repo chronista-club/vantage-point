@@ -93,7 +93,7 @@ final class CockpitStore {
     @ObservationIgnored private var pinEpoch = 0
     /// 描画には使わず、会話を開く時に 1 度だけ読む。
     @ObservationIgnored private var scrolls: [ConversationTarget: ScrollMemory] = [:]
-    /// 会話ごとの、再生が始まった回数。
+    /// 会話ごとの、再生を見張り始めた回数。
     @ObservationIgnored private var replays: [ConversationTarget: Int] = [:]
     @ObservationIgnored private let replayLimit: Duration
     /// つながるたびに進む番号と、届いたか分からない回答を送った時の番号。
@@ -442,7 +442,11 @@ final class CockpitStore {
             link = state
             freshRepos = []
             hasFreshPins = false
-            if state == .online { connectionSerial += 1 }
+            if state == .online {
+                connectionSerial += 1
+                // 切れる前に始まった再生は、繋ぎ直した後に履歴が届かなければ終わらない。ここから見張り直す。
+                if let target, conversations[target]?.isReplaying == true { watchReplay(target) }
+            }
             // 接続の途中で失効した時に、一覧へ戻るとサインインのボタンが出るようにする。
             if case .stopped = state { Task { await syncAccounts() } }
         case .repos(let list): repos = list

@@ -88,7 +88,14 @@ struct ChatTimeline: View {
             .onChange(of: conversation.submission?.id) { _, id in if id != nil { follows = true } }
             .onChange(of: conversation.revision) { if follows { jump(proxy, to: Self.bottom, anchor: .bottom) } }
             .onChange(of: isAtBottom) { _, now in if now, !isRestoring { follows = true } }
-            .onChange(of: follows) { remember() }
+            .onChange(of: follows) {
+                if follows {
+                    // 戻している途中で最新を選んだら、そちらを優先する。
+                    restoring?.cancel()
+                    (isRestoring, isPlaced) = (false, true)
+                }
+                remember()
+            }
             .onAppear { if !initial.followsBottom { restore(initial, proxy) } }
             .onChange(of: store.scrollRequest) { _, request in
                 guard let request, request.target == target, !follows else { return }

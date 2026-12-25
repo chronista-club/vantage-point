@@ -304,6 +304,10 @@ actor ScriptedSession: WorldSession {
         try await until { store.link != .online }
         try await Task.sleep(for: .milliseconds(400))
         #expect(store.conversation?.assistantTexts == ["履歴"])
+        // つながった後も履歴が届かなければ、届いていた所までを見せて先へ進む。
+        session.sink.yield(.link(.online))
+        try await until { store.conversation?.assistantTexts == ["途中"] }
+        #expect(store.conversation?.isReplaying == false)
     }
 
     @Test(arguments: [("requesting", PromptCard.Phase.open), ("working", .answered)])

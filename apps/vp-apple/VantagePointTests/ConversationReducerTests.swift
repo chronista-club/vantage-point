@@ -303,6 +303,19 @@ private func state(_ events: [String]) -> ConversationState {
         #expect(grown?.id == "item-1" && grown?.isSame == true)
     }
 
+    /// 届いた発言は、同じ再生の続きにも、やり直された再生にも入ってくることがある。
+    @Test(arguments: [false, true]) func messagesDeliveredDuringAReplayAreNotDoubled(restarts: Bool) {
+        var s = state([Self.start])
+        for text in ["A", "B"] {
+            let sent = s.beginSubmission(id: text, text: text)
+            s.finishSubmission(id: text, error: nil)
+            #expect(sent)
+        }
+        if restarts { s.apply(json(Self.start)) }
+        for event in [#"{"kind":"user_message","text":"A"}"#, #"{"kind":"user_message","text":"B"}"#, Self.end] { s.apply(json(event)) }
+        #expect(s.userTexts == ["A", "B"])
+    }
+
     /// 繋ぎ直しで再生が最初からやり直されても、その間に答えたカードを失わない。
     @Test func restartedReplayKeepsWhatHappenedDuringTheFirstOne() {
         var s = state([Self.ask, Self.start])
