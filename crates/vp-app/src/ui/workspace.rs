@@ -941,8 +941,9 @@ pub(crate) fn render_workspace(
         })
         // session 一覧が未到着の間は、root を Chat として出している（下の分岐）のでそれを残す
         .unwrap_or_else(|| vec![(addr.clone(), focused_key)]);
-    // 表示中（最大化で一時的に隠れているものを含む）の Chat ペイン以外は、次に出たとき最下部から始める
-    shell.chat_ui.scrolls.sync_inactive(&visible_chat_keys);
+    // Board 最大化中は 1 つも描かないので、全 Chat ペインを「隠れている」として扱う
+    let rendered_chat_keys: &[(String, u32)] = if render_body { &visible_chat_keys } else { &[] };
+    shell.chat_ui.scrolls.sync_inactive(rendered_chat_keys);
 
     let body: Option<AnyElement> = if !render_body {
         shell.pane_drag = None;

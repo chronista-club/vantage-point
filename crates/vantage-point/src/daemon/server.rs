@@ -753,6 +753,18 @@ pub(crate) async fn handle_daemon_control(
             )?;
             Ok(user_settings_json(&settings))
         }
+        "pins/get" => Ok(super::midi_pins::get(&crate::config::vp_state_dir())),
+        "pins/set" => {
+            let repos: Vec<(String, String)> = daemon_cap
+                .read()
+                .await
+                .list_repos()
+                .await
+                .into_iter()
+                .map(|r| (r.name, r.path.to_string_lossy().into_owned()))
+                .collect();
+            super::midi_pins::set(&crate::config::vp_state_dir(), &repos, &payload)
+        }
         "host/farewell_log" => {
             let path = payload["path"]
                 .as_str()

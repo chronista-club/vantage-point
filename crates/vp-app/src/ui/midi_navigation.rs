@@ -673,6 +673,7 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let theme = self.creo_theme(cx);
+        self.refresh_midi_pins();
         let pins = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         if let Some(free_slot) = super::devices_panel::first_free_pin_slot(&pins) {
             self.set_midi_pin(free_slot, Some(target), cx);

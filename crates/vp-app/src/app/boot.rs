@@ -181,6 +181,9 @@ pub(crate) fn boot() -> anyhow::Result<(
         usage_refresh_rx,
     );
 
+    let midi_pins = crate::midi_pins::MidiPins::load();
+    crate::midi_pins::spawn_watcher(&rt_handle, app_proxy.clone());
+
     let app = Rc::new(AppRuntime {
         menu_ids,
         tray,
@@ -191,7 +194,7 @@ pub(crate) fn boot() -> anyhow::Result<(
         usage_refresh_tx,
         daemon_conn,
         rt_handle,
-        midi_pins: std::cell::RefCell::new(crate::midi_pins::MidiPins::load()),
+        midi_pins: std::cell::RefCell::new(midi_pins),
         _tokio: tokio,
         _log,
     });

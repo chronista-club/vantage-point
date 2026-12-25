@@ -113,6 +113,8 @@ pub enum AppEvent {
         payload: serde_json::Value,
     },
     UsageUpdated(crate::usage::UsageSnapshot),
+    /// `midi-pins.json` の中身が変わった（書き手はこの app 自身のこともある）。
+    MidiPinsChanged(serde_json::Value),
     BoardMutate {
         method: String,
         body: serde_json::Value,

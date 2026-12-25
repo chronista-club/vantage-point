@@ -1425,7 +1425,8 @@ pub struct ChatState {
     pub claude_live: super::claude_tasks::ClaudeLive,
     pub replaying: bool,
     /// Monotonic counter incremented each time a bulk history load completes
-    /// (`replay_end` or `codex_history`), used by the UI to snap to bottom.
+    /// (`replay_end` or `codex_history`), used by the UI to snap to bottom
+    /// unless the user is reading history.
     pub history_load_seq: u64,
     /// Monotonic counter incremented on every timeline/dock content mutation
     /// (messages, chunks, parallel tool updates, merged subagent text, Codex

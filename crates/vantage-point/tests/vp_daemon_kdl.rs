@@ -288,3 +288,46 @@ fn assert_requests_subset<S: AsRef<str>>(reg: &SchemaRegistry, channel: &str, me
         );
     }
 }
+
+/// iOS / Mac と共有する契約。field 名は `daemon/midi_pins.rs` の JSON key と一致する。
+#[test]
+fn pins_requests_declare_the_shared_contract() {
+    let reg = registry();
+    let control = reg.channel("daemon-control").unwrap();
+    let find = |name: &str| control.requests.iter().find(|r| r.name == name).unwrap();
+    let (get, set) = (find("pins/get"), find("pins/set"));
+    assert!(get.fields.is_empty());
+    let args: Vec<_> = set
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.field_type_str.as_str(), f.required))
+        .collect();
+    assert_eq!(
+        args,
+        [
+            ("slots", "json", true),
+            ("colors", "json", false),
+            ("dimGain", "float", false),
+        ]
+    );
+    for request in [get, set] {
+        let returns: Vec<_> = request
+            .returns
+            .as_ref()
+            .unwrap()
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.field_type_str.as_str(), f.required))
+            .collect();
+        assert_eq!(
+            returns,
+            [
+                ("slots", "json", true),
+                ("colors", "json", true),
+                ("dimGain", "float", true),
+            ],
+            "{}",
+            request.name
+        );
+    }
+}

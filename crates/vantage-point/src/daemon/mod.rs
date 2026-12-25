@@ -8,6 +8,7 @@ pub mod hub_client;
 pub(crate) mod link;
 pub(crate) mod link_controller;
 pub mod machine_capabilities;
+mod midi_pins;
 pub mod process;
 pub mod protocol;
 pub mod pty_slot;
