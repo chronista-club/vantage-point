@@ -17,6 +17,7 @@ actor LiveWorldSession: WorldSession {
     private var backoffSleep: Task<Void, Never>?
     private var connection: Connection?
     private var reauthentication: Task<Void, any Error>?
+    private var pinSync = PinSync()
     private var target: ConversationTarget?
     private var conversation: Task<Void, Never>?
     /// 今の gui channel で event を受け取ったか。
@@ -205,6 +206,7 @@ actor LiveWorldSession: WorldSession {
         if let settings = try? await rpc(conn, channel: "daemon-control", "settings/get", [:]) {
             sink.yield(.chatAgents(ChatAgents.list(settings: settings)))
         }
+        pinSync.connected()
         await withTaskGroup(of: String?.self) { group in
             var following: Set<String> = [], known: [RepoInfo]?
             // nil は見直しの合図、文字列は購読が終わった repo。
@@ -215,6 +217,8 @@ actor LiveWorldSession: WorldSession {
                     continue
                 }
                 if Task.isCancelled { break }
+                // 最初に開く lane を `#1–#8` から選べるよう、lane より先に読む。
+                await pollPins(conn)
                 if let reply = try? await rpc(conn, channel: "daemon-control", "repos/list", [:]) {
                     let repos = RepoInfo.list(reply)
                     if repos != known { sink.yield(.repos(repos)) }
@@ -233,6 +237,26 @@ actor LiveWorldSession: WorldSession {
             }
             group.cancelAll()
         }
+    }
+
+    /// `pins/get` を知らない古い daemon は断ってくる。`#1–#8` は端末の控えのままで、ほかは普通に使える。
+    private func pollPins(_ conn: Connection) async {
+        let mark = pinSync.mark
+        guard let reply = try? await rpc(conn, channel: "daemon-control", "pins/get", [:], timeout: .seconds(5)),
+              reply["slots"]?.array != nil else { return }
+        let pins = FocusSlots(daemonJSON: reply)
+        if pinSync.read(pins, since: mark) { sink.yield(.pins(pins)) }
+    }
+
+    func setPins(_ slots: FocusSlots) async throws -> FocusSlots {
+        var saved: FocusSlots?
+        pinSync.beginWriting()
+        defer { pinSync.endWriting(saved) }
+        let reply = try await rpc(online(), channel: "daemon-control", "pins/set", slots.daemonJSON)
+        guard reply["slots"]?.array != nil else { throw SessionError.unconfirmed("保存した並びが返りません") }
+        let pins = FocusSlots(daemonJSON: reply)
+        saved = pins
+        return pins
     }
 
     private func followLanes(_ conn: Connection, repoPath: String) async {

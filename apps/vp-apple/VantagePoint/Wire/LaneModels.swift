@@ -81,35 +81,118 @@ struct LaneInfo: Sendable, Equatable, Identifiable {
     var displayName: String { name == "lead" ? repo : name }
 }
 
-/// `#1–#8` の並び。Step 1 では端末内にだけ持つ。
+/// `#1–#8` の 1 枠に置いた lane。
+struct PinSlot: Sendable, Equatable, Codable {
+    var path: String
+    /// `LaneInfo.key` と同じ、daemon が発行した address。
+    var address: String
+}
+
+/// `#1–#8` の並び。正本は Mac の `midi-pins.json` で、`pins/get` / `pins/set` で読み書きする。
 struct FocusSlots: Sendable, Equatable {
     static let count = 8
-    private(set) var keys: [String?]
+    static let defaultColors = ["#44c2b5", "#639af5", "#b78aee", "#f0b45a", "#c4d655", "#ef7b72", "#6fcf7e", "#e47ac9"]
+    static let defaultDimGain = 0.25
 
-    init(keys: [String?] = []) {
-        self.keys = Array((keys + Array(repeating: nil, count: Self.count)).prefix(Self.count))
+    /// 必ず 8 枠。同じ lane は 1 枠にしか居ない。
+    private(set) var entries: [PinSlot?]
+    /// MIDI 機材の LED の色と暗さ。端末では使わないが、`pins/set` は全体を書き換えるので、読んだまま返す。
+    private(set) var colors: [String]
+    var dimGain: Double
+
+    var keys: [String?] { entries.map { $0?.address } }
+
+    init(entries: [PinSlot?] = [], colors: [String?] = [], dimGain: Double? = nil) {
+        var seen: Set<String> = []
+        self.entries = (0..<Self.count).map { i in
+            guard i < entries.count, let pin = entries[i], !pin.path.isEmpty, !pin.address.isEmpty,
+                  seen.insert(pin.address).inserted else { return nil }
+            return pin
+        }
+        self.colors = Self.defaultColors.enumerated().map { i, fallback in
+            guard i < colors.count, let color = colors[i], Self.isHexColor(color) else { return fallback }
+            return color
+        }
+        self.dimGain = dimGain.flatMap { (0...1).contains($0) ? $0 : nil } ?? Self.defaultDimGain
     }
 
-    mutating func pin(_ key: String, at index: Int) {
-        guard keys.indices.contains(index) else { return }
-        for i in keys.indices where keys[i] == key { keys[i] = nil }
-        keys[index] = key
+    init(daemonJSON json: JSONValue) {
+        self.init(
+            entries: (json["slots"]?.array ?? []).map { slot in
+                guard let path = slot["path"]?.string, let address = slot["address"]?.string else { return nil }
+                return PinSlot(path: path, address: address)
+            },
+            colors: (json["colors"]?.array ?? []).map(\.string),
+            dimGain: json["dimGain"]?.double)
+    }
+
+    var daemonJSON: JSONValue {
+        [
+            "slots": .array(entries.map { pin in pin.map { ["path": .string($0.path), "address": .string($0.address)] } ?? .null }),
+            "colors": .array(colors.map(JSONValue.string)),
+            "dimGain": .double(dimGain),
+        ]
+    }
+
+    private static func isHexColor(_ text: String) -> Bool {
+        // `isHexDigit` は全角も通すので、ASCII に限る。
+        text.count == 7 && text.first == "#" && text.dropFirst().allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    /// 別の枠に居る lane を置くと、行き先に居た lane と入れ替わる（vp-app の `assign_pin_slot` と同じ）。
+    mutating func pin(_ slot: PinSlot, at index: Int) {
+        guard entries.indices.contains(index) else { return }
+        if let from = keys.firstIndex(of: slot.address), from != index { entries[from] = entries[index] }
+        entries[index] = slot
     }
 
     mutating func move(from: Int, to: Int) {
-        guard keys.indices.contains(from), keys.indices.contains(to) else { return }
-        keys.swapAt(from, to)
-    }
-
-    /// 空きだけを候補順に埋める。見当たらない lane の枠も空けない（repo が止まっている・起動中なだけかもしれない）。
-    mutating func fill(candidates: [String]) {
-        var rest = candidates.filter { !keys.contains($0) }[...]
-        for i in keys.indices where keys[i] == nil { keys[i] = rest.popFirst() }
+        guard entries.indices.contains(from), entries.indices.contains(to) else { return }
+        entries.swapAt(from, to)
     }
 
     mutating func clear(_ index: Int) {
-        if keys.indices.contains(index) { keys[index] = nil }
+        if entries.indices.contains(index) { entries[index] = nil }
     }
+}
+
+/// `#1–#8` の読み書きが重なった時に、読んだ並びを画面へ知らせてよいかを決める。
+struct PinSync: Sendable, Equatable {
+    /// 最後に知らせた並び。nil なら、次に読めたものを必ず知らせる。
+    private var known: FocusSlots?
+    private var isWriting = false
+    /// 書き込みの始まりと終わりで進む。
+    private var serial = 0
+
+    mutating func connected() { known = nil }
+
+    /// 読み始める時の印。
+    var mark: Int { serial }
+
+    /// 知らせる時だけ true。書き込みと重なって読んだものは、書く前の並びかもしれないので、知らせも覚えもしない。
+    mutating func read(_ pins: FocusSlots, since mark: Int) -> Bool {
+        guard !isWriting, mark == serial, pins != known else { return false }
+        known = pins
+        return true
+    }
+
+    mutating func beginWriting() {
+        serial += 1
+        isWriting = true
+    }
+
+    /// 失敗（nil）なら、次に読めた並びを必ず知らせて、画面を Mac に合わせる。
+    mutating func endWriting(_ saved: FocusSlots?) {
+        serial += 1
+        isWriting = false
+        known = saved
+    }
+}
+
+/// 端末に控える時も daemon と同じ形にして、壊れた控えも同じ検査に通す。
+extension FocusSlots: Codable {
+    init(from decoder: any Decoder) throws { self.init(daemonJSON: try JSONValue(from: decoder)) }
+    func encode(to encoder: any Encoder) throws { try daemonJSON.encode(to: encoder) }
 }
 
 struct BoardItem: Sendable, Equatable, Identifiable {

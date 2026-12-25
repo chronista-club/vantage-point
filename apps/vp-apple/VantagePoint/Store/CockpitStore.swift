@@ -1,6 +1,25 @@
 import Foundation
 import Observation
 
+/// 会話をどこまで読んでいたか。
+struct ScrollMemory: Equatable {
+    /// 最新に付いていく。初めて開く会話はここから始まる。
+    var followsBottom = true
+    /// 上へ戻って読んでいた時に、画面の一番上にあった行。
+    var anchorID: String?
+    /// その行の上端から、画面の上端までの距離。長い発言の途中を読んでいても、そこへ戻る。
+    var anchorOffset: CGFloat = 0
+    /// 覚えた時の、画面の高さと行の高さの差。行の高さが変わっていなければ、1 度で同じ位置に戻せる。
+    var anchorRoom: CGFloat = 0
+}
+
+/// 履歴で差し替えた後に、読んでいた行へ戻す合図。
+struct ScrollRequest: Equatable {
+    let id = UUID()
+    var target: ConversationTarget
+    var memory: ScrollMemory
+}
+
 /// 画面の状態と操作の入口。通信は WorldSession、会話の意味は ConversationState に任せる。
 @MainActor
 @Observable
@@ -21,6 +40,7 @@ final class CockpitStore {
     private(set) var repos: [RepoInfo] = []
     private(set) var lanes: [LaneInfo] = []
     private(set) var chatAgents: [String] = []
+    /// 画面に出す `#1–#8`。保存の返事を待たずに変える。
     private(set) var slots = FocusSlots()
     private(set) var selectedLaneKey: String?
     private(set) var target: ConversationTarget?
@@ -34,6 +54,7 @@ final class CockpitStore {
         var answers: [ConversationTarget: [String: [String: AnswerDraft]]] = [:]
     }
     private var unsent: [String: Unsent] = [:]
+    private(set) var scrollRequest: ScrollRequest?
     private var boards: [String: [BoardItem]] = [:]
     /// 画面の上に短く出す失敗。
     var banner: String?
@@ -61,6 +82,20 @@ final class CockpitStore {
     @ObservationIgnored private var lastSession: [String: Int] = [:]
     /// 今の接続で lane の状態が届いた repo。
     @ObservationIgnored private var freshRepos: Set<String> = []
+    /// 最後に Mac から届いた `#1–#8`。保存に失敗した時はここへ戻す。
+    @ObservationIgnored private var macSlots = FocusSlots()
+    /// 今の接続で Mac の `#1–#8` を読めたか。
+    @ObservationIgnored private var hasFreshPins = false
+    /// 結果を待っている書き込みの数。この間に届いた `#1–#8` は、書き込む前のものかもしれない。
+    @ObservationIgnored private var pendingPinWrites = 0
+    @ObservationIgnored private var pinQueue: Task<Void, Never>?
+    /// 接続を替えるたびに進める。同じ World への繋ぎ直しでは `epoch` が進まないので、別に数える。
+    @ObservationIgnored private var pinEpoch = 0
+    /// 会話ごとの読み位置。スクロールのたびに変わるので、描画には使わない。
+    @ObservationIgnored private var scrolls: [ConversationTarget: ScrollMemory] = [:]
+    /// 会話ごとの、再生を見張り始めた回数。
+    @ObservationIgnored private var replays: [ConversationTarget: Int] = [:]
+    @ObservationIgnored private let replayLimit: Duration
     /// つながるたびに進む番号と、届いたか分からない回答を送った時の番号。
     @ObservationIgnored private var connectionSerial = 0
     @ObservationIgnored private var unconfirmedSince: [ConversationTarget: Int] = [:]
@@ -72,10 +107,11 @@ final class CockpitStore {
     typealias Discover = @Sendable (HostPort, String) async throws -> [World]
 
     init(secrets: any SecretStore = KeychainStore(), defaults: UserDefaults = .standard, auth: CreoAuth? = nil,
-         deletion: AccountDeletionService? = nil,
+         deletion: AccountDeletionService? = nil, replayLimit: Duration = .seconds(10),
          discoverWorlds: @escaping Discover = { try await HubDirectory.discover(hub: $0, accessToken: $1) }) {
         self.secrets = secrets
         self.defaults = defaults
+        self.replayLimit = replayLimit
         self.auth = auth ?? CreoAuth(config: .creoID, secrets: secrets)
         self.discoverWorlds = discoverWorlds
         let signInFlow = WebSignIn()
@@ -94,7 +130,8 @@ final class CockpitStore {
     var activeAccountEmail: String? { activeAccount?.email }
     var isDemo: Bool { world?.id == Self.demoWorld.id }
     var selectedLane: LaneInfo? { lanes.first { $0.key == selectedLaneKey } }
-    var conversation: ConversationState? { target.flatMap { conversations[$0] } }
+    var conversation: ConversationState? { target.flatMap(conversation(for:)) }
+    func conversation(for target: ConversationTarget) -> ConversationState? { conversations[target] }
     var boardItems: [BoardItem] { selectedLaneKey.flatMap { boards[$0] } ?? [] }
     var focusLanes: [LaneInfo?] { slots.keys.map { key in key.flatMap { k in lanes.first { $0.key == k } } } }
     var hubAddress: String { defaults.string(forKey: Self.hubAddressKey) ?? HubDirectory.defaultAddress.description }
@@ -118,6 +155,14 @@ final class CockpitStore {
     func setAnswerDraft(_ draft: AnswerDraft, _ requestID: String, _ question: String) {
         guard let target else { return }
         unsent[worldID, default: Unsent()].answers[target, default: [:]][requestID, default: [:]][question] = draft
+    }
+
+    func scrollMemory(_ target: ConversationTarget) -> ScrollMemory { scrolls[target] ?? ScrollMemory() }
+
+    func rememberScroll(_ memory: ScrollMemory, for target: ConversationTarget) {
+        // World を離れた後に、閉じていく画面から届いたものは残さない。
+        guard conversations[target] != nil else { return }
+        scrolls[target] = memory
     }
 
     private var worldID: String { world?.id ?? "" }
@@ -342,12 +387,18 @@ final class CockpitStore {
         (repos, lanes, chatAgents, slots) = ([], [], [], FocusSlots())
         (selectedLaneKey, target, banner) = (nil, nil, nil)
         (conversations, boards, lastSession, unconfirmedSince) = ([:], [:], [:], [:])
+        (macSlots, scrolls, scrollRequest) = (FocusSlots(), [:], nil)
     }
 
     private func closeSession() {
         pump?.cancel()
         pump = nil
         freshRepos = []
+        hasFreshPins = false
+        pinEpoch += 1
+        pendingPinWrites = 0
+        pinQueue = nil
+        slots = macSlots
         boardRequest += 1
         if let old = session { Task { await old.stop() } }
         session = nil
@@ -366,8 +417,9 @@ final class CockpitStore {
             closeSession()
         } else {
             disconnect()
-            let saved = defaults.stringArray(forKey: slotsKey(world)) ?? []
-            slots = FocusSlots(keys: saved.map { $0.isEmpty ? nil : $0 })
+            if let saved = defaults.data(forKey: slotsKey(world)).flatMap({ try? JSONDecoder().decode(FocusSlots.self, from: $0) }) {
+                (slots, macSlots) = (saved, saved)
+            }
         }
         self.world = world
         link = .connecting
@@ -389,21 +441,26 @@ final class CockpitStore {
         case .link(let state):
             link = state
             freshRepos = []
-            if state == .online { connectionSerial += 1 }
+            hasFreshPins = false
+            if state == .online {
+                connectionSerial += 1
+                // 切れる前に始まった再生は、繋ぎ直した後に履歴が届かなければ終わらない。ここから見張り直す。
+                if let target, conversations[target]?.isReplaying == true { watchReplay(target) }
+            }
             // 接続の途中で失効した時に、一覧へ戻るとサインインのボタンが出るようにする。
             if case .stopped = state { Task { await syncAccounts() } }
         case .repos(let list): repos = list
         case .chatAgents(let list): chatAgents = list
+        case .pins(let pins):
+            if pendingPinWrites == 0 { adopt(pins) }
         case .lanes(let path, let list):
             lanes = lanes.filter { $0.repoPath != path } + list
             lanes.sort { ($0.repo, $0.name == "lead" ? 0 : 1) < ($1.repo, $1.name == "lead" ? 0 : 1) }
             freshRepos.insert(path)
-            slots.fill(candidates: list.map(\.key))
-            persistSlots()
             for target in conversations.keys where target.repoPath == path { settlePrompts(target) }
             settleSelection()
         case .conversation(let target, let event):
-            conversations[target, default: ConversationState()].apply(event)
+            fold(event, into: target)
             if event["kind"]?.string == "replay_end" { settlePrompts(target) }
             if event["kind"]?.string == "codex_interactions", canDecideUnconfirmed(target) {
                 conversations[target]?.reopenUndeliveredCodexAnswers()
@@ -412,6 +469,44 @@ final class CockpitStore {
         case .notChat(let target):
             if target == self.target { banner = "この会話は、いま Mac の Console で使われています。" }
         }
+    }
+
+    private func fold(_ event: JSONValue, into target: ConversationTarget) {
+        switch event["kind"]?.string {
+        case "replay_start":
+            conversations[target, default: ConversationState()].apply(event)
+            watchReplay(target)
+        case "replay_end", "codex_history":
+            swapHistory(target) { $0.apply(event) }
+        default:
+            conversations[target, default: ConversationState()].apply(event)
+        }
+    }
+
+    /// 終わりの印が落ちると、その後の応答も裏に溜まって画面が止まる。待つのは `replayLimit` まで。
+    private func watchReplay(_ target: ConversationTarget) {
+        let mine = epoch, turn = replays[target, default: 0] + 1
+        replays[target] = turn
+        Task {
+            try? await Task.sleep(for: replayLimit)
+            // 切れている間や、離れた会話では、途中までの履歴より前の画面を残す。次に開けば再生し直される。
+            guard epoch == mine, replays[target] == turn, link == .online, self.target == target,
+                  conversations[target]?.isReplaying == true else { return }
+            swapHistory(target) { $0.finishStalledReplay() }
+            settlePrompts(target)
+        }
+    }
+
+    /// 会話を履歴で差し替え、上へ戻って読んでいたなら、同じ中身の行へ戻す。
+    private func swapHistory(_ target: ConversationTarget, _ change: (inout ConversationState) -> Void) {
+        let before = conversations[target] ?? ConversationState()
+        change(&conversations[target, default: ConversationState()])
+        guard var memory = scrolls[target], !memory.followsBottom, let anchor = memory.anchorID,
+              let row = conversations[target]?.row(for: anchor, in: before) else { return }
+        memory.anchorID = row.id
+        if !row.isSame { memory.anchorOffset = 0 }
+        scrolls[target] = memory
+        scrollRequest = ScrollRequest(target: target, memory: memory)
     }
 
     /// 回答待ちのカードを daemon の状態と突き合わせる。今の接続で届いた lane だけを根拠にする。
@@ -454,21 +549,59 @@ final class CockpitStore {
 
     func start(repo: RepoInfo) { run { _, session in try await session.startRepo(name: repo.name) } }
 
+    // MARK: - #1–#8
+
     func pinSelected(at index: Int) {
-        guard let selectedLaneKey else { return }
-        slots.pin(selectedLaneKey, at: index)
-        persistSlots()
+        guard let lane = selectedLane else { return }
+        editSlots { $0.pin(PinSlot(path: lane.repoPath, address: lane.key), at: index) }
     }
 
-    func clearSlot(_ index: Int) {
-        slots.clear(index)
-        persistSlots()
+    func clearSlot(_ index: Int) { editSlots { $0.clear(index) } }
+
+    func moveSlot(from: Int, to: Int) { editSlots { $0.move(from: from, to: to) } }
+
+    /// 先に画面を変えてから Mac に書く。続けて変えても、最後の並びが最後に届くよう直列に並べる。
+    private func editSlots(_ change: (inout FocusSlots) -> Void) {
+        guard let session else { return }
+        // `pins/set` は全体を書き換える。読む前に書くと、Mac の並びを手元の古い控えで消してしまう。
+        guard hasFreshPins else {
+            banner = "Mac の #1–#8 をまだ読めていないので、変えられません。読めないままの時は、Mac の Vantage Point を更新してください。"
+            return
+        }
+        var next = slots
+        change(&next)
+        guard next != slots else { return }
+        slots = next
+        pendingPinWrites += 1
+        let mine = pinEpoch, previous = pinQueue
+        pinQueue = Task {
+            await previous?.value
+            guard pinEpoch == mine else { return }
+            let result: Result<FocusSlots, any Error>
+            do { result = .success(try await session.setPins(next)) } catch { result = .failure(error) }
+            guard pinEpoch == mine else { return }
+            pendingPinWrites -= 1
+            if case .success(let saved) = result { macSlots = saved }
+            // 後の書き込みは、この変更も含む全体を送る。画面と失敗は、最後の結果だけで決める。
+            guard pendingPinWrites == 0 else { return }
+            switch result {
+            case .success(let saved): adopt(saved)
+            case .failure(let error):
+                slots = macSlots
+                let why = if case SessionError.unconfirmed(let why) = error { why } else { error.localizedDescription }
+                banner = "#1–#8 を Mac に保存できたか確かめられないので、前の並びに戻しました（\(why)）"
+            }
+        }
     }
 
-    func moveSlot(from: Int, to: Int) {
-        slots.move(from: from, to: to)
-        persistSlots()
+    private func adopt(_ pins: FocusSlots) {
+        (slots, macSlots, hasFreshPins) = (pins, pins, true)
+        // 次につなぐ時、Mac から届くまでの間に見せる。
+        guard let world, !isDemo else { return }
+        defaults.set(try? JSONEncoder().encode(pins), forKey: slotsKey(world))
     }
+
+    private func slotsKey(_ world: World) -> String { "focus-slots.v2.\(world.id)" }
 
     private func openTarget(_ next: ConversationTarget?) {
         guard next != target else { return }
@@ -477,6 +610,8 @@ final class CockpitStore {
         if let next {
             lastSession[next.laneKey] = next.session
             if conversations[next] == nil { conversations[next] = ConversationState() }
+            // 再生の途中で離れていた。履歴が届き直さなくても、いつまでも裏に溜めない。
+            if conversations[next]?.isReplaying == true { watchReplay(next) }
         }
         sendOpen(next)
     }
@@ -500,13 +635,6 @@ final class CockpitStore {
         } else if selectedLaneKey == nil, let first = focusLanes.compactMap(\.self).first ?? lanes.first {
             select(lane: first)
         }
-    }
-
-    private func slotsKey(_ world: World) -> String { "focus-slots.\(world.id)" }
-
-    private func persistSlots() {
-        guard let world else { return }
-        defaults.set(slots.keys.map { $0 ?? "" }, forKey: slotsKey(world))
     }
 
     // MARK: - 会話の操作

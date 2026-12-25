@@ -76,7 +76,52 @@ extension ConversationState {
     }
 }
 
+extension ConversationState {
+    static let planRow = "plan"
+
+    /// 履歴で差し替える前の行が、今はどの行か。`isSame` が false なら、その行は無くなっていて、次に残った行を返す。
+    ///
+    /// id は並び順の番号なので、履歴に載らない回答済みのカードや、長い会話で切り落とされた先頭の分だけずれる。中身で突き合わせる。
+    func row(for rowID: String, in old: ConversationState) -> (id: String, isSame: Bool)? {
+        // 番号の付いていない行（計画と codex のカード）は、id がそのまま中身を指す。
+        if rowID == Self.planRow ? !plan.isEmpty : codexInteractions.contains(where: { $0.id == rowID }) { return (rowID, true) }
+        guard let from = old.items.firstIndex(where: { rowID == "item-\($0.id)" || rowID == "group-\($0.id)" }) else { return nil }
+        let changes = items.difference(from: old.items) { old, new in new.continues(old) }
+        var removed: Set<Int> = [], inserted: Set<Int> = []
+        for change in changes {
+            switch change {
+            case .remove(let offset, _, _): removed.insert(offset)
+            case .insert(let offset, _, _): inserted.insert(offset)
+            }
+        }
+        // 残ったものは、前後で同じ順に並んでいる。
+        let kept = zip(old.items.indices.filter { !removed.contains($0) }, items.indices.filter { !inserted.contains($0) })
+        guard let match = kept.first(where: { $0.0 >= from }) ?? Array(kept).last else { return nil }
+        let id = items[match.1].id
+        let row = timeline.first {
+            switch $0 {
+            case .single(let item): item.id == id
+            case .group(let group): group.items.contains { $0.id == id }
+            }
+        }
+        return row.map { ($0.id, match.0 == from) }
+    }
+}
+
 private extension ChatItem {
+    /// 差し替える前の `old` と同じ行か。読んでいる間に伸びた応答も、同じ行とみなす。
+    func continues(_ old: ChatItem) -> Bool {
+        func grown(_ new: String, _ old: String) -> Bool { old.isEmpty ? new.isEmpty : new.utf8.starts(with: old.utf8) }
+        return switch (kind, old.kind) {
+        case (.user(let new), .user(let old)): new.text == old.text
+        case (.assistant(let new), .assistant(let old)): grown(new.text, old.text)
+        case (.thinking(let new), .thinking(let old)): grown(new, old)
+        case (.tool(let new), .tool(let old)): new.callID == old.callID
+        case (.prompt(let new), .prompt(let old)): new.requestID == old.requestID
+        default: kind == old.kind
+        }
+    }
+
     var isActivity: Bool {
         switch kind {
         case .thinking, .tool: true

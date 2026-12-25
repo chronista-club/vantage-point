@@ -29,6 +29,13 @@ enum JSONValue: Sendable, Equatable {
         default: nil
         }
     }
+    var double: Double? {
+        switch self {
+        case .int(let v): Double(v)
+        case .double(let v): v
+        default: nil
+        }
+    }
 
     /// 人に見せる形。文字列は引用符を付けない。
     var displayText: String {

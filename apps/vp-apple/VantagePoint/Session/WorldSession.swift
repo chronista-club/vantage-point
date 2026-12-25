@@ -17,6 +17,8 @@ enum WorldUpdate: Sendable {
     /// repo の lane 一覧。daemon や repo の起動中は途中までしか入っていないので、「無い」ことを根拠に何かを決めない。
     case lanes(repoPath: String, [LaneInfo])
     case chatAgents([String])
+    /// Mac の `#1–#8`。接続のたびに 1 度は届き、その後は変わった時だけ届く。古い daemon からは届かない。
+    case pins(FocusSlots)
     case conversation(ConversationTarget, JSONValue)
     /// 開こうとした session が Chat でなかった。
     case notChat(ConversationTarget)
@@ -39,6 +41,8 @@ protocol WorldSession: Sendable {
     func interrupt(_ target: ConversationTarget) async throws
     func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int
     func startRepo(name: String) async throws
+    /// `#1–#8` を丸ごと書き換える。戻り値は、daemon が保存した形。
+    func setPins(_ slots: FocusSlots) async throws -> FocusSlots
     func board(repoPath: String, laneName: String) async throws -> [BoardItem]
 }
 

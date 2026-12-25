@@ -3,15 +3,31 @@ import Testing
 @testable import VantagePoint
 
 /// 応答の時期をテストから決められる World。
-private actor ScriptedSession: WorldSession {
+actor ScriptedSession: WorldSession {
     nonisolated let updates: AsyncStream<WorldUpdate>
     nonisolated let sink: AsyncStream<WorldUpdate>.Continuation
     private var gate: CheckedContinuation<Void, any Error>?
     private(set) var opened: [ConversationTarget?] = []
 
-    init() { (updates, sink) = AsyncStream.makeStream() }
+    /// nil は、`pins/get` を知らない古い daemon。
+    private let pins: FocusSlots?
+    private(set) var pinWrites: [FocusSlots] = []
+
+    init(pins: FocusSlots? = FocusSlots()) {
+        self.pins = pins
+        (updates, sink) = AsyncStream.makeStream()
+    }
+    /// daemon が整えた形を返すことを、dimGain で見分ける。
+    func setPins(_ slots: FocusSlots) async throws -> FocusSlots {
+        pinWrites.append(slots)
+        try await wait()
+        var saved = slots
+        saved.dimGain = 0.75
+        return saved
+    }
     func start() {
         sink.yield(.link(.online))
+        if let pins { sink.yield(.pins(pins)) }
         sink.yield(.repos([RepoInfo(name: "r", path: "/r", status: "running")]))
         sink.yield(.lanes(repoPath: "/r", ["a", "b"].map(Self.lane)))
     }
@@ -57,8 +73,8 @@ private actor ScriptedSession: WorldSession {
         Issue.record("3 秒以内に起きない")
     }
 
-    private func opened() async throws -> (CockpitStore, ScriptedSession) {
-        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!), session = ScriptedSession()
+    private func opened(pins: FocusSlots? = FocusSlots(), defaults: UserDefaults = UserDefaults(suiteName: "t-\(UUID())")!) async throws -> (CockpitStore, ScriptedSession) {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: defaults, replayLimit: .milliseconds(200)), session = ScriptedSession(pins: pins)
         store.begin(world, session)
         try await until { store.target != nil && store.link == .online }
         return (store, session)
@@ -125,6 +141,8 @@ private actor ScriptedSession: WorldSession {
     @Test func missingLaneNeitherMovesTheUserNorDropsThePin() async throws {
         let (store, first) = try await opened()
         store.pinSelected(at: 5)
+        try await until { await first.isWaiting }
+        await first.release()
         let target = store.target, slots = store.slots
         store.draft = "書いている途中"
         for partial in [[], [ScriptedSession.lane("b")]] {
@@ -136,6 +154,160 @@ private actor ScriptedSession: WorldSession {
         first.sink.yield(.lanes(repoPath: "/r", ["a", "b"].map(ScriptedSession.lane)))
         try await until { store.selectedLane != nil }
         #expect(store.target == target && store.focusLanes[5]?.key == target?.laneKey)
+    }
+
+    // MARK: - #1–#8
+
+    private static func slots(_ names: String?...) -> FocusSlots {
+        FocusSlots(entries: names.map { $0.map { PinSlot(path: "/r", address: "r/lane/\($0)") } })
+    }
+
+    @Test func pinsComeOnlyFromTheMac() async throws {
+        let (store, session) = try await opened()
+        #expect(store.lanes.count == 2 && store.slots == FocusSlots(), "空の枠を、届いた lane で埋めない")
+        session.sink.yield(.pins(Self.slots("b", nil, "a")))
+        try await until { store.slots == Self.slots("b", nil, "a") }
+        #expect(store.focusLanes.prefix(3).map { $0?.name } == ["b", nil, "a"])
+    }
+
+    @Test func pinningSendsTheWholeListAndTakesTheReply() async throws {
+        let (store, session) = try await opened(pins: Self.slots("b"))
+        store.select(lane: ScriptedSession.lane("a"))
+        store.pinSelected(at: 3)
+        #expect(store.slots == Self.slots("b", nil, nil, "a"), "返事を待たずに見せる")
+        try await until { await session.isWaiting }
+        // 保存の前に読まれた古い一覧で巻き戻さない。
+        session.sink.yield(.pins(Self.slots("b")))
+        session.sink.yield(.chatAgents(["印"]))
+        try await until { store.chatAgents == ["印"] }
+        #expect(store.slots.keys[3] == "r/lane/a")
+        await session.release()
+        try await until { store.slots.dimGain == 0.75 }
+        #expect(await session.pinWrites == [Self.slots("b", nil, nil, "a")])
+        // 保存が済めば、Mac での変更をまた受け取る。
+        session.sink.yield(.pins(Self.slots("a")))
+        try await until { store.slots == Self.slots("a") }
+    }
+
+    @Test func rapidEditsAreWrittenInOrderAndSettleOnTheLast() async throws {
+        let (store, session) = try await opened(pins: Self.slots("a", "b"))
+        store.moveSlot(from: 0, to: 1)
+        store.clearSlot(0)
+        try await until { await session.isWaiting }
+        #expect(await session.pinWrites.count == 1)
+        await session.release()
+        try await until { await session.pinWrites.count == 2 }
+        #expect(store.slots == Self.slots(nil, "a"), "前の返事で、後の操作を巻き戻さない")
+        try await until { await session.isWaiting }
+        await session.release()
+        try await until { store.slots.dimGain == 0.75 }
+        #expect(store.slots.keys == Self.slots(nil, "a").keys)
+        #expect(await session.pinWrites == [Self.slots("b", "a"), Self.slots(nil, "a")])
+    }
+
+    @Test func failedPinWriteGoesBackToTheMacsList() async throws {
+        let (store, session) = try await opened(pins: Self.slots("a", "b"))
+        store.clearSlot(0)
+        #expect(store.slots == Self.slots(nil, "b"))
+        try await until { await session.isWaiting }
+        await session.release(SessionError.refused("保存できない"))
+        try await until { store.banner?.contains("保存できない") == true }
+        #expect(store.slots == Self.slots("a", "b"))
+    }
+
+    /// `pins/set` は全部を上書きするので、読む前に送ると Mac の並びを消してしまう。
+    @Test func pinsAreNotWrittenBeforeTheMacsListIsRead() async throws {
+        let (store, session) = try await opened(pins: nil)
+        store.pinSelected(at: 0)
+        #expect(store.banner != nil && store.slots == FocusSlots())
+        session.sink.yield(.pins(Self.slots("b")))
+        try await until { store.slots == Self.slots("b") }
+        session.sink.yield(.link(.retrying("切断")))
+        try await until { store.link != .online }
+        store.pinSelected(at: 4)
+        #expect(store.slots == Self.slots("b"))
+        #expect(await session.pinWrites.isEmpty)
+    }
+
+    @Test func pinWriteLostWithTheOldConnectionDoesNotBlockTheNewOne() async throws {
+        let (store, first) = try await opened(pins: Self.slots("a"))
+        store.clearSlot(0)
+        try await until { await first.isWaiting }
+        let second = ScriptedSession(pins: Self.slots("b"))
+        store.begin(world, second)
+        try await until { store.slots == Self.slots("b") }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(store.slots == Self.slots("b") && store.banner == nil)
+        store.clearSlot(0)
+        try await until { await second.isWaiting }
+        #expect(await second.pinWrites == [FocusSlots()])
+    }
+
+    @Test func lastKnownPinsAreShownWhileConnectingAndTheOldOrderIsIgnored() async throws {
+        let defaults = UserDefaults(suiteName: "t-\(UUID())")!
+        defaults.set(["r/lane/a", "r/lane/b"], forKey: "focus-slots.w")
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: defaults)
+        store.begin(world, ScriptedSession(pins: nil))
+        #expect(store.slots == FocusSlots())
+        _ = try await opened(pins: Self.slots("b", "a"), defaults: defaults)
+        let next = CockpitStore(secrets: MemorySecretStore(), defaults: defaults)
+        next.begin(world, ScriptedSession(pins: nil))
+        #expect(next.slots == Self.slots("b", "a"))
+    }
+
+    // MARK: - 読んでいた位置
+
+    @Test func readingPositionIsKeptPerConversationUntilLeaving() async throws {
+        let (store, _) = try await opened()
+        let a = try #require(store.target)
+        #expect(store.scrollMemory(a) == ScrollMemory(followsBottom: true, anchorID: nil))
+        store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "item-3"), for: a)
+        store.select(lane: ScriptedSession.lane("b"))
+        let b = try #require(store.target)
+        #expect(store.scrollMemory(b).followsBottom)
+        store.select(lane: ScriptedSession.lane("a"))
+        #expect(store.scrollMemory(a) == ScrollMemory(followsBottom: false, anchorID: "item-3"))
+        store.begin(world, ScriptedSession())
+        #expect(store.scrollMemory(a).anchorID == "item-3", "同じ World への繋ぎ直しでは残す")
+        store.disconnect()
+        #expect(store.scrollMemory(a) == ScrollMemory())
+        store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "x"), for: a)
+        #expect(store.scrollMemory(a) == ScrollMemory(), "離れた後に画面が閉じても書き戻さない")
+    }
+
+    @Test func swappedHistoryKeepsTheReadingRow() async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        func send(_ kinds: String...) { for text in kinds { session.sink.yield(.conversation(target, json(text))) } }
+        send(#"{"kind":"notice","message":"履歴に無い"}"#, #"{"kind":"user_message","text":"読んでいる"}"#)
+        try await until { store.conversation?.items.count == 2 }
+        store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "item-1", anchorOffset: 0.3), for: target)
+        send(#"{"kind":"replay_start"}"#, #"{"kind":"user_message","text":"読んでいる"}"#, #"{"kind":"replay_end","in_flight":false}"#)
+        try await until { store.scrollRequest != nil }
+        #expect(store.scrollRequest?.target == target && store.scrollRequest?.memory == store.scrollMemory(target))
+        #expect(store.scrollMemory(target) == ScrollMemory(followsBottom: false, anchorID: "item-0", anchorOffset: 0.3))
+    }
+
+    @Test func replayWithoutAnEndDoesNotFreezeTheScreen() async throws {
+        let (store, session) = try await opened()
+        let target = try #require(store.target)
+        func send(_ kinds: String...) { for text in kinds { session.sink.yield(.conversation(target, json(text))) } }
+        send(#"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"履歴"}"#)
+        try await until { store.conversation?.isReplaying == true }
+        #expect(store.conversation?.items.isEmpty == true)
+        try await until { store.conversation?.assistantTexts == ["履歴"] }
+        #expect(store.conversation?.isReplaying == false)
+
+        // 切れている間は、途中までの履歴に替えない。
+        send(#"{"kind":"replay_start"}"#, #"{"kind":"message_chunk","text":"途中"}"#)
+        session.sink.yield(.link(.retrying("切断")))
+        try await until { store.link != .online }
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(store.conversation?.assistantTexts == ["履歴"])
+        // つながった後も履歴が届かなければ、届いていた所までを見せて先へ進む。
+        session.sink.yield(.link(.online))
+        try await until { store.conversation?.assistantTexts == ["途中"] }
+        #expect(store.conversation?.isReplaying == false)
     }
 
     @Test(arguments: [("requesting", PromptCard.Phase.open), ("working", .answered)])
