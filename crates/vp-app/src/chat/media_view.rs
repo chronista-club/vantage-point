@@ -274,7 +274,7 @@ pub fn image_aspect_ratio(image: &gpui::Image) -> Option<f32> {
         .ok()?
         .into_dimensions()
         .ok()?;
-    (w > 0 && h > 0).then(|| w as f32 / h as f32)
+    (w > 0 && h > 0).then_some(w as f32 / h as f32)
 }
 
 /// 送信した添付画像の元画像を、タイムラインの縮小サムネイル（`Arc` の同一性）から引けるように持つ。
