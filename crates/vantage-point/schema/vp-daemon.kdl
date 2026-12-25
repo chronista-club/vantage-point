@@ -165,13 +165,13 @@ protocol "vp-daemon" version="0.5.0" {
             returns "MidiPins" {
                 field "slots" type="json" required=#true description="長さ 8 の配列。各要素は { path, address } または null（空き）。address は `<repo>/lane/<name>`、path は repo の絶対 path。"
                 field "colors" type="json" required=#true description="長さ 8 の配列。各要素は `#RRGGBB`。"
-                field "dimGain" type="float" required=#true description="非選択ピンの減光率（0.0〜1.0、既定 0.25）。"
+                field "dimGain" type="float" required=#true description="選択中でないピンの LED の明るさの倍率（0.0 = 消灯、1.0 = 減光なし、既定 0.25）。"
             }
         }
         request "pins/set" description="`#1..#8` の lane ピンを書き換える。slots は**丸ごと置き換える**。不正な値・path を解決できない slot が 1 つでもあればエラーを返し、何も書かない。書き込み後の確定値を返す。" {
             field "slots" type="json" required=#true description="長さ 8 の配列。各要素は { path?, address } または null。path を省略 / 空文字にすると、保存済みの同じ address の path → 登録 repo の path の順で補う。address が重複したら先頭だけ残し、後続は null にする。"
             field "colors" type="json" description="`#RRGGBB` を 8 個。省略時は保存済みの値（無ければ既定色）。"
-            field "dimGain" type="float" description="非選択ピンの減光率（0.0〜1.0）。省略時は保存済みの値（無ければ 0.25）。"
+            field "dimGain" type="float" description="選択中でないピンの LED の明るさの倍率（0.0〜1.0）。省略時は保存済みの値（無ければ 0.25）。"
             returns "MidiPins" {
                 field "slots" type="json" required=#true description="書き込み後の確定値（pins/get と同じ形）。"
                 field "colors" type="json" required=#true description="書き込み後の確定値。"

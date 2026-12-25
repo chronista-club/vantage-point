@@ -370,9 +370,11 @@ pub(crate) fn extract_clipboard_paste(
 }
 
 /// Per-frame scroll action computed by [`ChatAutoScrollState::sync_frame`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatScrollDecision {
     pub scroll_to_bottom: bool,
+    /// Put the handle back to this offset (a history replay just finished rebuilding the items).
+    pub restore_offset_y: Option<f32>,
     pub show_jump_to_bottom: bool,
 }
 
@@ -388,6 +390,8 @@ pub struct ChatAutoScrollState {
     force_scroll_next_frame: bool,
     just_scrolled_to_bottom: bool,
     was_inactive: bool,
+    replaying: bool,
+    held_offset_y: Option<f32>,
 }
 
 impl Default for ChatAutoScrollState {
@@ -402,6 +406,8 @@ impl Default for ChatAutoScrollState {
             force_scroll_next_frame: false,
             just_scrolled_to_bottom: false,
             was_inactive: false,
+            replaying: false,
+            held_offset_y: None,
         }
     }
 }
@@ -418,6 +424,13 @@ impl ChatAutoScrollState {
     /// the next [`Self::sync_frame`] only learns that the metrics it sees are from before the gap.
     pub fn mark_inactive(&mut self) {
         self.was_inactive = true;
+    }
+
+    /// Tell the next [`Self::sync_frame`] whether a history replay is in progress. A replay clears the
+    /// items and re-adds them event by event, so frames drawn meanwhile have a short timeline on which
+    /// GPUI clamps the offset; the reading position is held until the replay ends.
+    pub fn set_replaying(&mut self, replaying: bool) {
+        self.replaying = replaying;
     }
 
     /// Evaluate the current frame's target, timeline fingerprint, history load sequence,
@@ -457,8 +470,21 @@ impl ChatAutoScrollState {
         let fingerprint_changed = self.last_fingerprint.is_none_or(|prev| prev != fingerprint);
 
         let mut should_scroll = false;
+        let mut restore_offset_y = None;
 
-        if target_changed || populated_from_empty || forced {
+        if target_changed || forced {
+            self.held_offset_y = None;
+        } else if self.replaying && !self.pinned_to_bottom {
+            // The first replaying frame still sees the offset from before the items were cleared.
+            self.held_offset_y.get_or_insert(clamped_offset_y);
+        } else {
+            restore_offset_y = self.held_offset_y.take();
+        }
+        let holding = self.held_offset_y.is_some() || restore_offset_y.is_some();
+
+        if holding {
+            // Metrics describe a partially rebuilt timeline: neither a user scroll nor "at bottom".
+        } else if target_changed || populated_from_empty || forced {
             self.pinned_to_bottom = true;
             should_scroll = true;
         } else if self.pinned_to_bottom && (history_loaded || returned) {
@@ -524,8 +550,8 @@ impl ChatAutoScrollState {
         // Treat `last_offset_y` as an anchor offset so repeated sub-epsilon ScrollEvents
         // (e.g. +0.4px/frame) accumulate past `CHAT_SCROLL_EPSILON_PX` instead of drifting
         // silently without tripping `user_scrolled_up` / `user_scrolled_down`.
-        if target_changed || history_loaded || returned || should_scroll {
-            self.last_offset_y = Some(clamped_offset_y);
+        if target_changed || history_loaded || returned || holding || should_scroll {
+            self.last_offset_y = Some(restore_offset_y.unwrap_or(clamped_offset_y));
         } else if was_just_scrolled {
             self.last_offset_y = Some(if distance_from_bottom <= CHAT_SCROLL_EPSILON_PX {
                 -clamped_max_offset_y
@@ -545,11 +571,15 @@ impl ChatAutoScrollState {
             self.just_scrolled_to_bottom = true;
         }
 
-        let show_jump_to_bottom =
-            !self.pinned_to_bottom && !near_bottom && !should_scroll && fingerprint.item_count > 0;
+        // `near_bottom` is not trustworthy on frames whose metrics predate the content being drawn.
+        let show_jump_to_bottom = !self.pinned_to_bottom
+            && (!near_bottom || returned || holding)
+            && !should_scroll
+            && fingerprint.item_count > 0;
 
         ChatScrollDecision {
             scroll_to_bottom: should_scroll,
+            restore_offset_y,
             show_jump_to_bottom,
         }
     }
@@ -1071,18 +1101,19 @@ pub(crate) fn render_chat_view(
 
     let timeline_fp = ChatTimelineFingerprint::from_state(&chat);
     let chat_scroll = shell.chat_scroll_for(lane, session_key);
-    let scroll_decision = shell
-        .chat_ui
-        .scrolls
-        .state_mut(lane, session_key)
-        .sync_frame(
-            lane,
-            session_key,
-            timeline_fp,
-            chat.history_load_seq,
-            f32::from(chat_scroll.offset().y),
-            f32::from(chat_scroll.max_offset().y),
-        );
+    let scroll_state = shell.chat_ui.scrolls.state_mut(lane, session_key);
+    scroll_state.set_replaying(chat.replaying);
+    let scroll_decision = scroll_state.sync_frame(
+        lane,
+        session_key,
+        timeline_fp,
+        chat.history_load_seq,
+        f32::from(chat_scroll.offset().y),
+        f32::from(chat_scroll.max_offset().y),
+    );
+    if let Some(y) = scroll_decision.restore_offset_y {
+        chat_scroll.set_offset(gpui::point(chat_scroll.offset().x, gpui::px(y)));
+    }
     if scroll_decision.scroll_to_bottom {
         chat_scroll.scroll_to_bottom();
     }
@@ -7403,6 +7434,10 @@ mod tests {
         sc.mark_inactive();
         let back = sc.sync_frame("lane-a", 1, fp, 1, -970.0, 1000.0);
         assert!(!back.scroll_to_bottom);
+        assert!(
+            back.show_jump_to_bottom,
+            "離席中に伸びていても古い寸法では最下部付近に見えるので、復帰フレームでは必ず出す"
+        );
         assert!(!sc.pinned_to_bottom);
         let next = sc.sync_frame("lane-a", 1, fp, 1, -970.0, 1000.0);
         assert!(!next.scroll_to_bottom);
@@ -7412,6 +7447,61 @@ mod tests {
         sc.mark_inactive();
         let _ = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 0.0);
         assert!(!sc.pinned_to_bottom);
+    }
+
+    /// タブを戻すと daemon が履歴を 1 件ずつ送り直す。途中のフレームが描かれても読んでいた位置へ戻る。
+    #[test]
+    fn autoscroll_replay_drawn_midway_restores_the_reading_position() {
+        // 途中のフレーム: 空のまま / 数件で収まる / 数件で少しはみ出す（offset は GPUI が切り詰める）
+        for midway in [
+            vec![(0, -900.0, 2400.0), (0, 0.0, 0.0)],
+            vec![(5, -900.0, 2400.0), (5, 0.0, 0.0), (9, -120.0, 120.0)],
+        ] {
+            let mut sc = ChatAutoScrollState::default();
+            let fp = make_fp(50, 50, false);
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -900.0, 2400.0);
+            sc.mark_inactive();
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -900.0, 2400.0);
+
+            sc.set_replaying(true);
+            let mut last = (0.0, 0.0);
+            for &(items, offset, max) in &midway {
+                let d = sc.sync_frame("lane-a", 1, make_fp(items, 1, false), 1, offset, max);
+                assert!(!d.scroll_to_bottom && d.restore_offset_y.is_none());
+                last = (offset, max);
+            }
+            sc.set_replaying(false);
+            let end = sc.sync_frame("lane-a", 1, fp, 2, last.0, last.1);
+            assert_eq!(end.restore_offset_y, Some(-900.0));
+            assert!(!end.scroll_to_bottom && end.show_jump_to_bottom);
+
+            let settled = sc.sync_frame("lane-a", 1, fp, 2, -900.0, 2400.0);
+            assert!(!settled.scroll_to_bottom && settled.show_jump_to_bottom);
+            assert_eq!(settled.restore_offset_y, None, "戻すのは 1 度だけ");
+            assert!(!sc.pinned_to_bottom);
+        }
+    }
+
+    #[test]
+    fn autoscroll_replay_while_pinned_or_with_a_jump_request_ends_at_bottom() {
+        let fp = make_fp(50, 50, false);
+        for reading in [false, true] {
+            let mut sc = ChatAutoScrollState::default();
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+            let offset = if reading { -900.0 } else { -2400.0 };
+            let _ = sc.sync_frame("lane-a", 1, fp, 1, offset, 2400.0);
+            sc.set_replaying(true);
+            let _ = sc.sync_frame("lane-a", 1, make_fp(0, 0, false), 1, offset, 2400.0);
+            if reading {
+                sc.request_scroll_to_bottom();
+            }
+            let _ = sc.sync_frame("lane-a", 1, make_fp(3, 3, false), 1, 0.0, 0.0);
+            sc.set_replaying(false);
+            let end = sc.sync_frame("lane-a", 1, fp, 2, 0.0, 0.0);
+            assert!(end.scroll_to_bottom && end.restore_offset_y.is_none());
+            assert!(sc.pinned_to_bottom);
+        }
     }
 
     #[test]

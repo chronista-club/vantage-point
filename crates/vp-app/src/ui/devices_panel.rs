@@ -1663,6 +1663,16 @@ pub(crate) fn clear_pin_slots_for_target(
 }
 
 impl VpShell {
+    /// ピンを書き換える前に、他の書き手の変更を取り込む。
+    pub(crate) fn refresh_midi_pins(&self) {
+        if self.runtime.midi_pins.borrow_mut().refresh_from_disk() {
+            self.lanes_panel
+                .spatial
+                .borrow_mut()
+                .refresh_processings_order();
+        }
+    }
+
     pub(crate) fn set_midi_pin(
         &mut self,
         slot: usize,
@@ -1670,7 +1680,7 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let theme = self.creo_theme(cx);
-        self.runtime.midi_pins.borrow_mut().refresh_from_disk();
+        self.refresh_midi_pins();
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = assign_pin_slot(&current, slot, target);
         // サイドバーがホバー中でも並びを即時に反映する（lanes_panel の ✕ ボタンと同じ）
@@ -1691,7 +1701,7 @@ impl VpShell {
 
     pub(crate) fn clear_midi_pin_target(&mut self, target: &PinLaneTarget, cx: &mut Context<Self>) {
         let theme = self.creo_theme(cx);
-        self.runtime.midi_pins.borrow_mut().refresh_from_disk();
+        self.refresh_midi_pins();
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = clear_pin_slots_for_target(&current, target);
         self.lanes_panel

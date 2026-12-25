@@ -119,11 +119,6 @@ fn valid_dim_gain(raw: &Value) -> Option<f64> {
     raw.as_f64().filter(|g| (0.0..=1.0).contains(g))
 }
 
-/// 省略と `null` を同じ「指定なし」として扱う。
-fn given<'a>(payload: &'a Value, key: &str) -> Option<&'a Value> {
-    payload.get(key).filter(|v| !v.is_null())
-}
-
 /// `repos` は登録 repo の `(name, path)`。
 fn resolve_path(address: &str, stored: &Pins, repos: &[(String, String)]) -> Option<String> {
     let known = stored
@@ -164,7 +159,7 @@ fn parse_slots(
         if slots.iter().flatten().any(|pin| pin.address == address) {
             continue;
         }
-        let path = match given(item, "path") {
+        let path = match item.get("path") {
             None => None,
             Some(raw) => Some(
                 raw.as_str()
@@ -212,14 +207,14 @@ pub(super) fn set(
 ) -> Result<Value, String> {
     let _guard = PINS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let stored = Pins::load(state_dir);
-    let raw_slots = given(payload, "slots").ok_or("slots is required")?;
+    let raw_slots = payload.get("slots").ok_or("slots is required")?;
     let next = Pins {
         slots: parse_slots(raw_slots, &stored, repos)?,
-        colors: match given(payload, "colors") {
+        colors: match payload.get("colors") {
             Some(raw) => parse_colors(raw)?,
             None => stored.colors,
         },
-        dim_gain: match given(payload, "dimGain") {
+        dim_gain: match payload.get("dimGain") {
             Some(raw) => valid_dim_gain(raw).ok_or_else(|| {
                 format!("dimGain が不正です: {raw}（0.0〜1.0 で指定してください）")
             })?,
@@ -313,22 +308,18 @@ mod tests {
 
         let full = json!({"slots": slots(&[]), "colors": colors("#ABCDEF"), "dimGain": 1});
         set(dir.path(), &[], &full).unwrap();
-        for payload in [
-            json!({"slots": slots(&[pin("/vp", "vp/lane/a")])}),
-            json!({"slots": slots(&[pin("/vp", "vp/lane/a")]), "colors": null, "dimGain": null}),
-        ] {
-            let saved = set(dir.path(), &[], &payload).unwrap();
-            assert_eq!(
-                saved,
-                json!({
-                    "slots": slots(&[pin("/vp", "vp/lane/a")]),
-                    "colors": colors("#ABCDEF"),
-                    "dimGain": 1.0,
-                })
-            );
-            assert_eq!(on_disk(dir.path()), saved, "戻り値 = 保存した値");
-            assert_eq!(get(dir.path()), saved, "get と同じ形");
-        }
+        let payload = json!({"slots": slots(&[pin("/vp", "vp/lane/a")])});
+        let saved = set(dir.path(), &[], &payload).unwrap();
+        assert_eq!(
+            saved,
+            json!({
+                "slots": slots(&[pin("/vp", "vp/lane/a")]),
+                "colors": colors("#ABCDEF"),
+                "dimGain": 1.0,
+            })
+        );
+        assert_eq!(on_disk(dir.path()), saved, "戻り値 = 保存した値");
+        assert_eq!(get(dir.path()), saved, "get と同じ形");
     }
 
     #[test]
@@ -370,7 +361,7 @@ mod tests {
             &json!({"slots": slots(&[
                 json!({"address": "creo/lane/x"}),
                 pin("", "vp/lane/lead"),
-                json!({"path": null, "address": "vp/lane/other"}),
+                json!({"address": "vp/lane/other"}),
                 pin("/given", "creo/lane/y"),
             ])}),
         )
@@ -405,6 +396,9 @@ mod tests {
             json!({"slots": empty, "colors": colors("123456#")}),
             json!({"slots": empty, "colors": colors("#ééé")}),
             json!({"slots": empty, "colors": "#123456"}),
+            json!({"slots": empty, "colors": null}),
+            json!({"slots": empty, "dimGain": null}),
+            json!({"slots": slots(&[json!({"path": null, "address": "vp/lane/lead"})])}),
             json!({"slots": empty, "dimGain": 1.01}),
             json!({"slots": empty, "dimGain": -0.1}),
             json!({"slots": empty, "dimGain": "0.5"}),
