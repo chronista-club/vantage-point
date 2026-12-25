@@ -29,6 +29,11 @@ final class DemoWalkthroughTests: XCTestCase {
         app.buttons["回答する"].tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Board に足しておきますね'")).firstMatch.waitForExistence(timeout: 10))
 
+        // 音声・送信は別々のボタンで、どちらも押せる大きさがある。
+        let mic = app.buttons["voice-toggle"]
+        XCTAssertTrue(mic.isHittable)
+        XCTAssertGreaterThanOrEqual(mic.frame.width, 44)
+
         composer.tap()
         composer.typeText("hello")
         app.buttons["送信"].tap()

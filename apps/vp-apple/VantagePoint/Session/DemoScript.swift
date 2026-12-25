@@ -181,7 +181,7 @@ enum DemoScript {
     <h1>片手で回す操作画面</h1>
     <div class="phone"><div class="row"><div class="chip on">#1</div><div class="chip need">#2</div><div class="chip">#3</div><div class="chip">#4</div></div>
     <div class="card">会話はここを流れます。</div><div class="card"><b>どこから始めますか？</b><br>1. 小さな試作<br>2. 設計図を先に</div>
-    <div class="row"><div class="chip" style="flex:4">話すか、入力</div><div class="chip on">送信</div></div></div>
+    <div class="row"><div class="chip" style="flex:4">メッセージを入力</div><div class="chip on">送信</div></div></div>
     """
 
     /// 320×200 の 4 色の帯。

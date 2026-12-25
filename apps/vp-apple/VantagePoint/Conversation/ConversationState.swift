@@ -215,6 +215,13 @@ struct ConversationState: Sendable, Equatable {
         replay = next
     }
 
+    /// 終わりの印を取りこぼした応答を閉じる。本当に終わっているかは、呼ぶ側が daemon の状態で確かめる。
+    mutating func clearStreaming() {
+        guard shown.isStreaming else { return }
+        shown.endTurn()
+        revision += 1
+    }
+
     /// 裏で作り直した会話に、履歴には無い手元のものを足して、画面と差し替える。
     private mutating func endReplay(inFlight: Bool) {
         var page = replay?.page ?? shown
@@ -367,7 +374,7 @@ private struct Transcript: Sendable, Equatable {
         }
     }
 
-    private mutating func endTurn() {
+    mutating func endTurn() {
         isStreaming = false
         nowLine = nil
         closeTurn()
@@ -401,7 +408,8 @@ private struct Transcript: Sendable, Equatable {
     private mutating func applyCodexMessage(_ event: JSONValue) {
         guard let id = event["item_id"]?.string, let text = event["text"]?.string else { return }
         let isDelta = event["append"]?.bool ?? false
-        isStreaming = true
+        // 完成した文だけでは応答中にしない（vp-app の codex_message は応答中にするので、ここは違う）。turn の終わりの後に届くと、応答中のまま戻らない。
+        if isDelta { isStreaming = true }
         let found = updateLast { kind in
             guard case .assistant(var m) = kind, m.codexItemID == id else { return nil }
             m.text = isDelta ? m.text + text : text
