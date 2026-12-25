@@ -142,6 +142,26 @@ private func state(_ events: [String]) -> ConversationState {
         #expect(s.assistantTexts == ["全文", "確定"])
     }
 
+    @Test func finishedCodexMessageAloneDoesNotStartATurn() {
+        let done = #"{"kind":"codex_message","item_id":"i","text":"完成","questions":[],"append":false}"#
+        let delta = #"{"kind":"codex_message","item_id":"i","text":"途","questions":[],"append":true}"#
+        #expect(!state([done]).isStreaming)
+        #expect(state([delta]).isStreaming)
+        #expect(state([delta, done]).isStreaming, "turn の途中の完成文では、応答中のまま")
+        #expect(!state([delta, #"{"kind":"turn_completed"}"#, done]).isStreaming)
+    }
+
+    @Test func clearingAStreamClosesTheTurnOnce() {
+        var s = state([#"{"kind":"now_line","text":"作業中"}"#, #"{"kind":"message_chunk","text":"前"}"#])
+        let before = s.revision
+        s.clearStreaming()
+        #expect(!s.isStreaming && s.nowLine == nil && s.revision == before + 1)
+        s.clearStreaming()
+        #expect(s.revision == before + 1)
+        s.apply(json(#"{"kind":"message_chunk","text":"後"}"#))
+        #expect(s.assistantTexts == ["前", "後"])
+    }
+
     @Test func codexInteractionsAreASnapshot() {
         var s = state([
             #"{"kind":"codex_interactions","requests":[{"request_id":"codex:1","kind":"question","title":"T","details":"D","questions":[{"id":"0","header":"h","question":"q","options":[{"label":"A","description":""}],"is_secret":false}],"blocking":true,"can_accept":true}]}"#

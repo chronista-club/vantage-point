@@ -4,18 +4,47 @@ import SwiftUI
 struct RootView: View {
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
+    @State private var showsSettings = false
 
     var body: some View {
-        @Bindable var store = store
-        Group {
-            if store.world == nil { NavigationStack { WorldsView() } } else { CockpitView() }
+        ZStack {
+            if store.world == nil { NavigationStack { WorldsView(showsSettings: $showsSettings) } } else { CockpitView(showsSettings: $showsSettings) }
         }
         .background(theme.surfaceBgBase)
-        .sheet(item: $store.pendingPair) { PairConfirmView(link: $0) }
+        // 設定からの切り替えや削除で World を離れることがある。画面が入れ替わっても閉じないよう、外側に付ける。
+        .sheet(item: sheet) {
+            switch $0 {
+            case .settings: SettingsView()
+            case .pair(let link): PairConfirmView(link: link)
+            }
+        }
         .environment(\.openURL, OpenURLAction { url in
             // 会話の中のリンクから、ほかのアプリの操作やペアリングを起こさせない。
             ["http", "https"].contains(url.scheme) ? .systemAction : .discarded
         })
+    }
+
+    /// シートを 2 つ並べると、片方を開いている間に届いたもう片方が出ないまま消えるので、1 つにまとめる。
+    /// アカウントの削除の途中かもしれない設定は閉じさせず、ペアリングの確認は閉じた後に出す。
+    private var sheet: Binding<RootSheet?> {
+        Binding {
+            showsSettings ? .settings : store.pendingPair.map(RootSheet.pair)
+        } set: {
+            guard $0 == nil else { return }
+            if showsSettings { showsSettings = false } else { store.pendingPair = nil }
+        }
+    }
+}
+
+private enum RootSheet: Identifiable {
+    case settings
+    case pair(PairLink)
+
+    var id: String {
+        switch self {
+        case .settings: "settings"
+        case .pair(let link): "pair:\(link.id)"
+        }
     }
 }
 

@@ -395,16 +395,16 @@ pub(crate) fn render_status_strip(
     let daemon_label = if act.node_online {
         match act.daemon_version.as_deref().filter(|v| !v.is_empty()) {
             Some(ver) => format!(
-                "World · Daemon v{ver} ({}/{})",
+                "Machine · Daemon v{ver} ({}/{})",
                 act.running_repo_count, act.repo_count
             ),
             None => format!(
-                "World · Daemon ({}/{})",
+                "Machine · Daemon ({}/{})",
                 act.running_repo_count, act.repo_count
             ),
         }
     } else {
-        "World · Daemon 接続待ち…".to_string()
+        "Machine · Daemon 接続待ち…".to_string()
     };
 
     use super::world_panel::HubTone;

@@ -985,7 +985,12 @@ async fn shell_output_and_stop_reach_the_live_host() {
     }
     assert_eq!(rig.requests("stop_task").len(), 1);
     let ceiling = std::fs::read_to_string(rig.dir.join("bg-ceiling")).unwrap();
-    assert_eq!(ceiling, crate::conversation::host::BG_WAIT_CEILING_MS);
+    // 親の明示値を渡す実行と、未設定・空の既定値を使う実行の両方を検証する。
+    let expected = std::env::var("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| crate::conversation::host::BG_WAIT_CEILING_MS.to_string());
+    assert_eq!(ceiling, expected);
 }
 
 #[tokio::test]

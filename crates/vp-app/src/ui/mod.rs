@@ -332,7 +332,7 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
 }
 
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
-/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/W/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
+/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/M/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -499,7 +499,7 @@ pub fn bind_shell_keys(cx: &mut App) {
                 MenuItem::action("New Quick Session", QuickNewPane),
                 MenuItem::separator(),
                 MenuItem::action("Open Lanes", OpenSectionLanes),
-                MenuItem::action("Open World", OpenSectionWorld),
+                MenuItem::action("Open Machine", OpenSectionWorld),
                 MenuItem::action("Open Actions", OpenSectionActions),
                 MenuItem::action("Open Devices", OpenSectionDevices),
             ],

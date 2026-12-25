@@ -703,10 +703,11 @@ impl ClaudeHost {
         // daemon から起動する GUI engine には user の shell env が届かないため、hook 有効化を明示する。
         cmd.env(crate::repo::agent_spawner::CLAUDE_FUNCTION_HOOKS_ENV, "1");
         cmd.env(RESUME_INTERRUPTED_TURN_ENV, "1");
-        // 利用者が daemon の環境で決めた値は変えない。
-        if std::env::var_os(BG_WAIT_CEILING_ENV).is_none() {
-            cmd.env(BG_WAIT_CEILING_ENV, BG_WAIT_CEILING_MS);
-        }
+        // 親 agent の env 除去後にも利用者の非空の指定値を戻す。未設定・空なら既定値。
+        let bg_wait_ceiling = std::env::var_os(BG_WAIT_CEILING_ENV)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| BG_WAIT_CEILING_MS.into());
+        cmd.env(BG_WAIT_CEILING_ENV, bg_wait_ceiling);
         if !config.cwd.is_empty() {
             cmd.current_dir(&config.cwd);
         }
@@ -1871,6 +1872,56 @@ mod tests {
         );
     }
 
+    // Memory: mem_1CiNiXTd7NrTiGvNMKgUsX
+    // 親環境を別プロセスで用意し、並行テストの環境を変更しない。
+    #[cfg(unix)]
+    fn check_bg_wait_env(parent: Option<&str>, expected: &str) {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "conversation::host::tests::spawn_sets_resume_interrupted_turn_env",
+            "--exact",
+            "--nocapture",
+        ]);
+        cmd.env_remove(BG_WAIT_CEILING_ENV);
+        if let Some(value) = parent {
+            cmd.env(BG_WAIT_CEILING_ENV, value);
+        }
+        cmd.env("VP_TEST_EXPECT_BG_WAIT", expected);
+        cmd.env("CLAUDECODE", "1");
+        cmd.env("CLAUDE_CODE_SESSION_ID", "must-be-stripped");
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_wait_env_unset_uses_default() {
+        check_bg_wait_env(None, BG_WAIT_CEILING_MS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_wait_env_preserves_parent_value() {
+        check_bg_wait_env(Some("60000"), "60000");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_wait_env_empty_uses_default() {
+        check_bg_wait_env(Some(""), BG_WAIT_CEILING_MS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bg_wait_env_strips_other_claude_vars() {
+        check_bg_wait_env(None, BG_WAIT_CEILING_MS);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_sets_resume_interrupted_turn_env() {
@@ -1913,6 +1964,18 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
+        if let Ok(expected) = std::env::var("VP_TEST_EXPECT_BG_WAIT") {
+            assert!(
+                env.lines()
+                    .any(|l| l == format!("{BG_WAIT_CEILING_ENV}={expected}")),
+                "BG wait env missing or incorrect: expected {expected}"
+            );
+            assert!(
+                !env.lines()
+                    .any(|l| l.starts_with("CLAUDE_CODE_SESSION_ID=")),
+                "親の session env が残っている"
+            );
+        }
         assert!(
             env.lines()
                 .any(|l| l == format!("{RESUME_INTERRUPTED_TURN_ENV}=1")),

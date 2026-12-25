@@ -32,8 +32,9 @@ actor ScriptedSession: WorldSession {
         sink.yield(.lanes(repoPath: "/r", ["a", "b"].map(Self.lane)))
     }
     static func lane(_ name: String) -> LaneInfo { lane(name, phase: "requesting") }
-    static func lane(_ name: String, phase: String) -> LaneInfo {
-        LaneInfo(json: json(#"{"address":{"key":"r/lane/\#(name)","name":"\#(name)","repo":"r"},"sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true,"progress":{"phase":"\#(phase)"}}]}}"#), repoPath: "/r")!
+    static func lane(_ name: String, phase: String?) -> LaneInfo {
+        let progress = phase.map { #","progress":{"phase":"\#($0)"}"# } ?? ""
+        return LaneInfo(json: json(#"{"address":{"key":"r/lane/\#(name)","name":"\#(name)","repo":"r"},"sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true\#(progress)}]}}"#), repoPath: "/r")!
     }
     func stop() { release(SessionError.notConnected) }
     func resume() {}
@@ -48,7 +49,9 @@ actor ScriptedSession: WorldSession {
     }
     func submit(_ target: ConversationTarget, prompt: String, clientID: String) async throws { try await wait() }
     func respond(_ target: ConversationTarget, _ reply: PromptReply, thenMode: String?) async throws -> String? { try await wait(); return nil }
-    func interrupt(_ target: ConversationTarget) {}
+    private var interruptError: (any Error)?
+    func failInterrupts(_ error: any Error) { interruptError = error }
+    func interrupt(_ target: ConversationTarget) throws { if let interruptError { throw interruptError } }
     func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int { try await wait(); return 9 }
     func startRepo(name: String) {}
     private var boards: [CheckedContinuation<[BoardItem], Never>] = []
@@ -346,6 +349,172 @@ actor ScriptedSession: WorldSession {
         let updates: [WorldUpdate] = [.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "waiting")]), .conversation(target, list)]
         for update in lanesFirst ? updates : updates.reversed() { session.sink.yield(update) }
         try await until { store.lanes.count == 1 && store.conversation?.codexInteractions.first?.phase == .open }
+    }
+
+    // MARK: - 応答中のまま戻らない時
+
+    /// 応答中の会話を、指定した phase の lane で用意する。
+    private func streaming(phase: String?, quiet: Duration = .milliseconds(150), stop: Duration = .milliseconds(50)) async throws -> (CockpitStore, ScriptedSession, ConversationTarget) {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!, quietLimit: quiet, stopLimit: stop)
+        let session = ScriptedSession()
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        let target = try #require(store.target)
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: phase)]))
+        session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "途中"]))
+        try await until { store.conversation?.isStreaming == true && store.lanes.count == 1 }
+        return (store, session, target)
+    }
+
+    @Test(arguments: ["waiting", "stopped", "requesting", nil]) func lostTurnEndIsSettledByTheLaneState(phase: String?) async throws {
+        let (store, session, _) = try await streaming(phase: "working")
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(store.conversation?.isStreaming == true, "動いている間は、静かでも閉じない")
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: phase)]))
+        try await until { store.conversation?.isStreaming == false }
+        store.draft = "次"
+        #expect(store.canSend)
+    }
+
+    /// 一覧は変わった時しか届かない。最後の一覧の後に静かになっても戻れる。
+    @Test func settlesWithoutAnotherSnapshot() async throws {
+        let (store, _, _) = try await streaming(phase: "waiting")
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    /// 会話を開く前に届いた一覧の phase も覚えておく。
+    @Test func phaseSeenBeforeOpeningCounts() async throws {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!, quietLimit: .milliseconds(100))
+        let session = ScriptedSession()
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        let target = try #require(store.target)
+        session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "途中"]))
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: nil)]))
+        try await until { store.conversation?.isStreaming == true }
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    /// daemon は、最初の出力が出るまで phase を working にしない。黙って考えている turn を、終わったことにしない。
+    @Test(arguments: [#"{"kind":"codex_history","events":[{"kind":"user_message","text":"u"},{"kind":"message_chunk","text":"前の答え"}],"in_flight":true}"#, #"{"kind":"replay_end","in_flight":true}"#])
+    func silentTurnIsSettledOnlyAfterItsOwnOutput(start: String) async throws {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!, quietLimit: .milliseconds(100), stopLimit: .milliseconds(50))
+        let session = ScriptedSession()
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        let target = try #require(store.target)
+        func phase(_ phase: String) { session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: phase)])) }
+        // 前の turn の出力も、一覧に残った前の working も、この turn が動いた証拠にしない。
+        phase("working")
+        session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "前の答え"]))
+        session.sink.yield(.conversation(target, ["kind": "turn_completed"]))
+        session.sink.yield(.conversation(target, json(start)))
+        phase("waiting")
+        try await until { store.conversation?.isStreaming == true && store.lanes.first?.sessions.first?.phase == "waiting" }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(store.conversation?.isStreaming == true)
+
+        session.sink.yield(.conversation(target, ["kind": "thought_chunk", "text": "考えた"]))
+        try await until { store.conversation?.isStreaming == false }
+
+        session.sink.yield(.conversation(target, json(start)))
+        try await until { store.conversation?.isStreaming == true }
+        store.interrupt()
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    /// 切れている間は、前の接続で見た一覧で決めない。
+    @Test func staleListIsNotUsedWhileDisconnected() async throws {
+        let (store, session, _) = try await streaming(phase: "waiting", quiet: .milliseconds(400))
+        session.sink.yield(.link(.retrying("切断")))
+        try await until { store.link != .online }
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(store.conversation?.isStreaming == true)
+        session.sink.yield(.link(.online))
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "waiting")]))
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    /// 始まったばかりの応答では、手元の phase がまだ古い。
+    @Test func chunksKeepTheTurnOpenUnderAStalePhase() async throws {
+        let (store, session, target) = try await streaming(phase: "waiting", quiet: .milliseconds(600))
+        for _ in 0..<15 {
+            session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "."]))
+            session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "waiting")]))
+            try await Task.sleep(for: .milliseconds(60))
+            #expect(store.conversation?.isStreaming == true)
+        }
+    }
+
+    @Test func messageBeingSentIsNotSettled() async throws {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!, quietLimit: .milliseconds(50))
+        let session = ScriptedSession()
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        let target = try #require(store.target)
+        store.draft = "送る"
+        store.send()
+        try await until { await session.isWaiting }
+        session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "a"]))
+        try await until { store.conversation?.isStreaming == true }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(store.conversation?.isStreaming == true)
+        await session.release()
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    /// phase や lane が一覧に無いことを、終わった根拠にしない。
+    @Test func unknownStateIsNotTakenAsTheEnd() async throws {
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!, quietLimit: .milliseconds(50))
+        let session = ScriptedSession()
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        let first = try #require(store.target)
+        let other = LaneInfo(json: json(#"{"address":{"key":"r/lane/old","name":"old","repo":"r"},"sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true}]}}"#), repoPath: "/r")!
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "working"), other]))
+        try await until { store.lanes.count == 2 && store.lanes.contains { $0.name == "old" } }
+        store.select(lane: other)
+        let old = try #require(store.target)
+        for target in [first, old] { session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "a"])) }
+        try await until { store.conversation(for: old)?.isStreaming == true }
+        session.sink.yield(.lanes(repoPath: "/r", [other]))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(store.conversation(for: old)?.isStreaming == true, "phase を知らない daemon")
+        #expect(store.conversation(for: first)?.isStreaming == true, "一覧に無い lane")
+    }
+
+    @Test(arguments: [false, true]) func stoppingAnIdleEngineAlwaysGivesTheInputBack(fails: Bool) async throws {
+        // phase を一度も知らせない daemon では、自動では閉じない。本人が止めた時だけ閉じる。
+        let store = CockpitStore(secrets: MemorySecretStore(), defaults: UserDefaults(suiteName: "t-\(UUID())")!, quietLimit: .seconds(60), stopLimit: .milliseconds(50))
+        let session = ScriptedSession()
+        if fails { await session.failInterrupts(SessionError.refused("動いていません")) }
+        store.begin(world, session)
+        try await until { store.target != nil && store.link == .online }
+        let target = try #require(store.target)
+        session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "a"]))
+        try await until { store.conversation?.isStreaming == true }
+        store.interrupt()
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    @Test func stoppingAWorkingEngineWaitsForItsState() async throws {
+        let (store, session, _) = try await streaming(phase: "working", quiet: .seconds(60))
+        store.interrupt()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(store.conversation?.isStreaming == true)
+        session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a", phase: "waiting")]))
+        try await until { store.conversation?.isStreaming == false }
+    }
+
+    @Test func aPreviousStopDoesNotShortenTheNextTurn() async throws {
+        let (store, session, target) = try await streaming(phase: "waiting", quiet: .seconds(60))
+        store.interrupt()
+        session.sink.yield(.conversation(target, ["kind": "turn_completed"]))
+        try await until { store.conversation?.isStreaming == false }
+        session.sink.yield(.conversation(target, ["kind": "message_chunk", "text": "次"]))
+        try await until { store.conversation?.isStreaming == true }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(store.conversation?.isStreaming == true)
     }
 
     @Test func draftsDoNotLeakIntoAnotherWorld() async throws {

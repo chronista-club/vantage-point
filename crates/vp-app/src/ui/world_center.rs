@@ -42,7 +42,7 @@ use crate::pane::SidebarState;
 /// `World` セクション内で Center に表示する対象。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum WorldSelection {
-    /// World の root lane（`World Agent`）。
+    /// World の root lane（`Machine Agent`）。
     #[default]
     WorldAgent,
     /// World 配下の sub-lane（address key）。
@@ -556,7 +556,7 @@ fn find_world_sub_lane_name(state: &SidebarState, target_addr: &str) -> String {
         return if is_sub_lane(lane) {
             lane.address.name.clone()
         } else {
-            "World Agent".to_string()
+            "Machine Agent".to_string()
         };
     }
     target_addr.to_string()
@@ -618,19 +618,19 @@ fn render_world_lane_empty(
     };
 
     let description = if !state.activity.node_online {
-        "Daemon に接続していないため、World Workspace を表示できません。"
+        "Daemon に接続していないため、Machine Workspace を表示できません。"
     } else if world_path.is_none() {
-        "World repo がまだ設定・接続されていません。接続が完了するとこの領域に World Agent が表示されます。"
+        "Machine がまだ設定・接続されていません。接続が完了するとこの領域に Machine Agent が表示されます。"
     } else if sub_missing {
-        "選択中の World sub-lane は見つかりません。World Agent へ戻れます。"
+        "選択中の Machine sub-lane は見つかりません。Machine Agent へ戻れます。"
     } else if resolved_target.is_some() {
         if is_sub_selection {
-            "World sub-lane の表示を同期しています。"
+            "Machine sub-lane の表示を同期しています。"
         } else {
-            "World Agent の表示を同期しています。"
+            "Machine Agent の表示を同期しています。"
         }
     } else {
-        "World Agent はまだ起動していません。下のボタンから起動リクエストを送信できます。"
+        "Machine Agent はまだ起動していません。下のボタンから起動リクエストを送信できます。"
     };
 
     let mut actions = div()
@@ -640,7 +640,7 @@ fn render_world_lane_empty(
 
     if sub_missing {
         actions = actions.child(
-            CreoButton::new("world-center-back-agent", "World Agent へ戻る")
+            CreoButton::new("world-center-back-agent", "Machine Agent へ戻る")
                 .variant(CreoButtonVariant::Primary)
                 .size(CreoButtonSize::S)
                 .on_click(cx.listener(|shell, _ev, _win, cx| {
@@ -663,7 +663,7 @@ fn render_world_lane_empty(
     {
         let root_addr = format!("world/lane/{}", vp_paths::ROOT_LANE_NAME);
         actions = actions.child(
-            CreoButton::new("world-center-start-agent", "World Agent を起動")
+            CreoButton::new("world-center-start-agent", "Machine Agent を起動")
                 .variant(CreoButtonVariant::Primary)
                 .size(CreoButtonSize::S)
                 .on_click(cx.listener(move |shell, _ev, _win, cx| {

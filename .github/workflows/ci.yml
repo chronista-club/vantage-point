@@ -28,7 +28,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           components: rustfmt
 
       - name: Check formatting
@@ -60,7 +60,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
           # rustfmt は agent_tools_codegen.rs の test が生成物整形に使う（Format job と同じく必要）。
           # 欠落していると rustfmt shim が非ゼロ終了し codegen test がパニック（#625 以来の CI 赤）。
           components: clippy, rustfmt
@@ -134,7 +134,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.100.1"
+          toolchain: "1.101.0"
 
       - uses: Swatinem/rust-cache@v2
 
