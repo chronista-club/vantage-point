@@ -8049,6 +8049,29 @@ mod tests {
     }
 
     #[test]
+    fn chat_pane_scrolls_a_lane_recreated_under_the_same_name_opens_at_the_bottom() {
+        let fp = ChatTimelineFingerprint {
+            item_count: 10,
+            ..ChatTimelineFingerprint::default()
+        };
+        let mut scrolls = ChatPaneScrolls::default();
+        for lane in ["lane-a", "lane-b"] {
+            let st = scrolls.state_mut(lane, 1);
+            let _ = st.sync_frame(lane, 1, fp, 1, -2400.0, 2400.0);
+            let _ = st.sync_frame(lane, 1, fp, 1, -900.0, 2400.0);
+        }
+        scrolls.sync_inactive(&[]);
+        scrolls.retain_sessions("lane-a", &[]);
+        let mut open = |lane: &str| {
+            scrolls
+                .state_mut(lane, 1)
+                .sync_frame(lane, 1, fp, 1, -900.0, 2400.0)
+        };
+        assert!(open("lane-a").scroll_to_bottom);
+        assert!(!open("lane-b").scroll_to_bottom, "他の lane の位置は保つ");
+    }
+
+    #[test]
     fn timeline_fingerprint_detects_streaming_parallel_tools_subagents_and_codex_interactions() {
         let mut st = ChatState::new();
         let fp0 = ChatTimelineFingerprint::from_state(&st);

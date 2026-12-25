@@ -993,8 +993,21 @@ impl VpShell {
                     follow_up_ipc.extend(self.lanes_panel.on_local_urls_result(result));
                     saw_local_urls = true;
                 }
-                AppEvent::ReposLoaded(_) | AppEvent::LanesLoaded { .. } => {
+                AppEvent::ReposLoaded(_) => {
                     saw_lanes_changed = true;
+                }
+                AppEvent::LanesLoaded {
+                    repo_path, lanes, ..
+                } => {
+                    saw_lanes_changed = true;
+                    // dispatch の後では、消えた lane が一覧から引けない
+                    for addr in crate::app::on_lanes::removed_lane_addrs(
+                        &self.ui.sidebar_state,
+                        repo_path,
+                        lanes,
+                    ) {
+                        self.forget_chat_scroll(&addr);
+                    }
                 }
                 AppEvent::SubCreateResult {
                     repo_path, error, ..
@@ -1813,6 +1826,13 @@ impl VpShell {
         self.chat_scrolls.retain(|k, _| keep(k));
         self.chat_ui.scrolls.retain_sessions(lane, live_keys);
         self.chat_ui.retain_sessions(lane, live_keys);
+    }
+
+    /// 消えた lane の読み位置だけを捨てる。残すと、同名で作り直した lane が前の lane の位置で開く。
+    /// 書きかけの入力と添付は、一覧から一時的に消えただけの lane のために残す。
+    fn forget_chat_scroll(&mut self, lane: &str) {
+        self.chat_scrolls.retain(|(l, _), _| l != lane);
+        self.chat_ui.scrolls.retain_sessions(lane, &[]);
     }
 
     pub(crate) fn request_chat_scroll_to_bottom(&mut self, lane: &str, session: u32) {
