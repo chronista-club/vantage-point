@@ -42,3 +42,10 @@ struct KeychainStore: SecretStore {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure(status: status) }
     }
 }
+
+/// 何も残さない。1 回だけ使う token のためのもの。
+struct DiscardingSecretStore: SecretStore {
+    func load(_ key: String) throws -> Data? { nil }
+    func save(_ data: Data, for key: String) throws {}
+    func remove(_ key: String) throws {}
+}

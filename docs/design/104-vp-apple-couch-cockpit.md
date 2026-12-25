@@ -14,7 +14,7 @@ iPhone の片手操作で、Mac の `vp daemon` にいる agent と **話す・�
 | `Wire/` | daemon と交わす JSON。送る形は vp-app の写し |
 | `Conversation/` | `ConversationEvent` を表示状態へ畳む（I/O なし） |
 | `Worlds/` | 接続先の発見・pair URL・指紋の計算（I/O なし） |
-| `Auth/` | Creo ID の PKCE とアカウントの切り替え、loopback の受け口、Keychain |
+| `Auth/` | Creo ID の PKCE とアカウントの切り替え・削除、loopback の受け口、Keychain |
 | `Session/` | `WorldSession`（本物 = `LiveWorldSession`、`DemoWorldSession`） |
 | `Store/` | 画面の状態と操作の入口 |
 | `Board/` `Views/` | 描画 |
@@ -84,6 +84,21 @@ pair URL は誰でも作れるので、内容を見せて本人が確かめて�
   scope に `openid` があり id_token は通常返るので、既知の制約として残した。別の人の token が混ざることは無い。
 - サインアウトは端末から消すだけで、発行済みの token を認証側で失効させない。
 
+### アカウントの削除（Guideline 5.1.1(v)）
+
+設定から Creo ID の削除を申請できる。Creo ID は Creo Memories と共通で、受け付けるのも Creo Memories のサーバー
+（`POST https://app.creo-memories.in/api/account/deletion`、creo-ios と同じ契約）。
+
+- ふだんの token は Hub 向けで、この API には使えない。`audience: https://id.anycreative.tech` でその場でサインインし直し、
+  得た token は 1 回だけ使って捨てる。保存済みのサインインには触れない。
+- **認証した人の `sub` が、選択中の人の `sub` と一致しなければ API を呼ばない。** 誰か確かめられない時も呼ばない。
+  不一致の後の再試行は `prompt=login` で開く。Safari に残った別の人のサインインで、何度も同じ不一致になるため。
+- 選択中の人がまだ誰か分からない時は、比べる相手が無い。必ずサインインし直させ、そこで認証した人を削除の対象にする。画面にもそう出す。
+- VP だけを使ってきた人は Creo Memories に登録が無く、削除の API が 401 を返す。登録を兼ねる
+  `GET /api/app-settings/creo/sidebar` を 1 回呼び、200 の時だけ 1 回申請し直す。
+- 削除が始まるのは申請の 30 日後。取り消しは Creo Memories アプリで行う（サインインし直すだけでは取り消されない）。
+- `renewal: "failed"` は、申請は通ったが定期購入の自動更新を止められなかった、の意味。サインアウトせず、もう一度押してもらう。
+
 ## 会話
 
 - 購読・submit・interrupt・respond は同じ `gui` channel、`codex:` / `codex-async:` への respond だけ `repo-proxy`（vp-app と同じ）。
@@ -132,8 +147,16 @@ script で描く Blueprint は、script が動く前の姿で見える。
 | 2.5.2 | 端末内で code を取得・実行して機能を変えない。Board の script も動かさない |
 | 4.2.7 | 画面転送ではない。専用の画面で、本人の Mac に直接つなぐ |
 | 3.1.1 | 購入への導線を持たない |
+| 5.1.1(i) | 設定に、プライバシーポリシー（`https://vantage-point.app/privacy`）とサポート（`https://vantage-point.app/support`）へのリンク |
+| 5.1.1(v) | 設定から Creo ID の削除を申請できる（上の「アカウントの削除」） |
 
-提出前に残る確認: アプリからのアカウント削除（5.1.1(v)）の要否、プライバシーの申告。
+### スクリーンショット
+
+```bash
+apps/vp-apple/scripts/capture-appstore-screenshots.sh   # build/screenshots/{iphone,ipad}/01-worlds.png 〜 04-board.png
+```
+
+専用の Simulator を作り、Demo World を操作して 4 枚ずつ撮り、`asc screenshots validate` で寸法と透過を確かめる。アップロードはしない。
 
 ## Step 1 の範囲外と、わかっている制約
 
@@ -175,7 +198,7 @@ xcodebuild -project VantagePoint.xcodeproj -scheme VantagePointIOS \
 | App Store Connect | Vantage Point for iOS（App ID `6851803501`） |
 | Bundle ID | `tech.anycreative.vp.ios`（Mac 版の `tech.anycreative.vp` とは別） |
 | 対応端末 | iPhone + iPad |
-| version | `0.1.0` |
+| version | `1.0`（`MARKETING_VERSION`） |
 
 ```bash
 apps/vp-apple/scripts/upload-testflight.sh --archive-only   # build/VantagePoint.xcarchive を作るだけ。アップロードしない

@@ -126,6 +126,7 @@ private struct SettingsView: View {
     @AppStorage("theme") private var themeID = "mint-dark"
     @State private var hub = ""
     @State private var hubInvalid = false
+    @State private var deleting: CreoAccount?
 
     var body: some View {
         NavigationStack {
@@ -137,6 +138,11 @@ private struct SettingsView: View {
                     if hubInvalid { Text("「住所:番号」の形で入力してください。").foregroundStyle(.red) }
                 }
                 accounts
+                Section("サポートと規約") {
+                    Link("プライバシーポリシー", destination: URL(string: "https://vantage-point.app/privacy")!)
+                    Link("サポート", destination: URL(string: "https://vantage-point.app/support")!)
+                    LabeledContent("バージョン", value: Self.version)
+                }
             }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
@@ -147,7 +153,14 @@ private struct SettingsView: View {
                 }
             }
             .onAppear { hub = store.hubAddress }
+            // 削除が済むと Creo ID の節ごと消えることがあるので、節の外に付ける。
+            .sheet(item: $deleting) { DeleteAccountView(account: $0) }
         }
+    }
+
+    private static var version: String {
+        func value(_ key: String) -> String { Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "?" }
+        return "\(value("CFBundleShortVersionString")) (\(value("CFBundleVersion")))"
     }
 
     @ViewBuilder private var accounts: some View {
@@ -167,6 +180,9 @@ private struct SettingsView: View {
                     .contextMenu { signOutButton(account) }
                 }
                 Button(store.isSigningIn ? "サインイン中…" : "別のアカウントを追加", systemImage: "plus") { store.signIn(chooseAccount: true) }
+                if let account = store.activeAccount {
+                    Button("アカウントを削除…", role: .destructive) { deleting = account }
+                }
                 if let error = store.worldsError { Text(error).font(.footnote).foregroundStyle(.red) }
             }
             .disabled(store.isSigningIn)
