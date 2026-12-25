@@ -146,9 +146,6 @@ portable-pty = "0.9"
 # Base64 encoding (for PTY binary I/O over WebSocket)
 base64 = "0.23"
 
-# WebSocket client (for Canvas Lane bridge to other Processes)
-tokio-tungstenite = "0.30"
-
 # File system watcher (`.vp/lanes/` の外部削除を拾う — repo_manager_capability::run_lane_watcher)
 notify = "8"
 
@@ -195,6 +192,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+# Editor Link（/link WS）のテスト用 client
+tokio-tungstenite = "0.30"
 # shutdown の期限テストを実時間ではなく仮想時間で進める。
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.27.0"

@@ -10,10 +10,8 @@ description = "Vantage Point windowless host (Windows) — spawns sibling vp.exe
 name = "vpw"
 path = "src/main.rs"
 
-[dependencies]
-dunce = "1"
-
 [target.'cfg(windows)'.dependencies]
+dunce = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -22,4 +20,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+dunce = "1"
 tempfile = "3.27.0"
