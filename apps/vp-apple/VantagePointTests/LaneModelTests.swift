@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import VantagePoint
 
@@ -33,19 +34,43 @@ import Testing
         #expect(lane?.preferredChatSession == nil)
     }
 
-    @Test func focusSlotsKeepPinsAndFillGapsInOrder() {
-        var slots = FocusSlots(keys: ["b", nil, "gone"])
-        slots.fill(candidates: ["a", "b", "c", "d"])
-        #expect(slots.keys == ["b", "a", "gone", "c", "d", nil, nil, nil], "見当たらない lane の枠も残す")
-        slots.clear(2)
-        slots.pin("d", at: 0)
-        #expect(slots.keys.prefix(5) == ["d", "a", nil, "c", nil])
-        slots.fill(candidates: ["x"])
-        #expect(slots.keys.prefix(5) == ["d", "a", "x", "c", nil])
+    private static func pin(_ name: String) -> PinSlot { PinSlot(path: "/r/\(name)", address: name) }
+
+    @Test func focusSlotsRoundTripTheDaemonShape() throws {
+        let reply = json(##"{"slots":[{"path":"/r/a","address":"a"},null,{"path":"/r/c","address":"c"},null,null,null,null,null],"colors":["#000001","#000002","#000003","#000004","#000005","#000006","#000007","#ABCDEF"],"dimGain":0.5}"##)
+        let slots = FocusSlots(daemonJSON: reply)
+        #expect(slots.entries[0] == Self.pin("a") && slots.keys == ["a", nil, "c", nil, nil, nil, nil, nil])
+        #expect(slots.colors.last == "#ABCDEF" && slots.dimGain == 0.5)
+        #expect(slots.daemonJSON == reply)
+        #expect(try JSONDecoder().decode(FocusSlots.self, from: JSONEncoder().encode(slots)) == slots)
+    }
+
+    @Test func focusSlotsRepairAnythingThatBreaksTheContract() {
+        let old = FocusSlots(daemonJSON: json(##"{"slots":[{"path":"/r/a","address":"a"},{"path":"","address":"b"},{"path":"/r/c"},{"path":"/r/a","address":"a"}],"colors":["#111111","red","#12345","#１２３４５６"],"dimGain":7}"##))
+        #expect(old.keys == ["a", nil, nil, nil, nil, nil, nil, nil])
+        #expect(old.colors == ["#111111"] + FocusSlots.defaultColors.dropFirst() && old.dimGain == 0.25)
+        #expect(FocusSlots(daemonJSON: .null) == FocusSlots())
+        #expect(FocusSlots().daemonJSON["slots"]?.array?.count == 8 && FocusSlots().colors.count == 8)
+        #expect(FocusSlots(daemonJSON: json(#"{"dimGain":1}"#)).dimGain == 1)
+    }
+
+    /// vp-app の `assign_pin_slot` と同じ。
+    @Test func pinningALaneThatIsAlreadyThereSwaps() {
+        var slots = FocusSlots(entries: ["a", "b", "c"].map(Self.pin))
+        slots.pin(Self.pin("a"), at: 2)
+        #expect(slots.keys.prefix(4) == ["c", "b", "a", nil])
+        slots.pin(Self.pin("a"), at: 3)
+        #expect(slots.keys.prefix(4) == ["c", "b", nil, "a"])
+        slots.pin(Self.pin("new"), at: 0)
+        #expect(slots.keys.prefix(4) == ["new", "b", nil, "a"])
+        let before = slots
+        slots.pin(Self.pin("a"), at: 3)
+        slots.pin(Self.pin("a"), at: 8)
+        #expect(slots == before)
     }
 
     @Test func focusSlotsMoveSwaps() {
-        var slots = FocusSlots(keys: ["a", "b", "c"])
+        var slots = FocusSlots(entries: ["a", "b", "c"].map(Self.pin))
         slots.move(from: 0, to: 2)
         #expect(slots.keys.prefix(3) == ["c", "b", "a"])
         slots.move(from: 0, to: 99)

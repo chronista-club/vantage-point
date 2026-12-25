@@ -178,10 +178,93 @@ private func state(_ events: [String]) -> ConversationState {
     }
 
     @Test func cardsEndedDuringAReplayDoNotComeBack() {
-        for end in [#"{"kind":"permission_cancelled","request_id":"q1"}"#, #"{"kind":"engine_exited","message":""}"#] {
-            let s = state([Self.ask, #"{"kind":"replay_start"}"#, end, #"{"kind":"replay_end","in_flight":false}"#])
-            #expect(s.prompt("q1") == nil)
+        let end = #"{"kind":"replay_end","in_flight":false}"#
+        let cancelled = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"permission_cancelled","request_id":"q1"}"#, end])
+        #expect(cancelled.prompt("q1") == nil)
+        let exited = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"engine_exited","message":""}"#, end])
+        #expect(exited.prompt("q1")?.phase == .expired, "再生を捨てたので、見えていたカードは閉じた姿で残る")
+    }
+
+    // MARK: - 裏での再生
+
+    private static let start = #"{"kind":"replay_start"}"#
+    private static let end = #"{"kind":"replay_end","in_flight":false}"#
+    private static let past = [
+        #"{"kind":"plan","entries":[{"content":"新","status":"pending"}]}"#, #"{"kind":"user_message","text":"質問"}"#,
+        #"{"kind":"thought_chunk","text":"考え"}"#, #"{"kind":"message_chunk","text":"答え"}"#,
+        #"{"kind":"turn_completed","session_id":"s","context_tokens":10,"context_window":100}"#,
+    ]
+
+    @Test func replayKeepsTheVisibleItemsAndSwapsOnce() {
+        var s = state([#"{"kind":"plan","entries":[{"content":"旧","status":"pending"}]}"#, #"{"kind":"message_chunk","text":"見えている"}"#])
+        let before = s
+        for event in [Self.start] + Self.past {
+            s.apply(json(event))
+            #expect(s.isReplaying && s.items == before.items && s.plan == before.plan)
+            #expect(s.revision == before.revision && s.isStreaming == before.isStreaming && s.contextPercent == nil)
         }
+        s.apply(json(#"{"kind":"replay_end","in_flight":true}"#))
+        #expect(!s.isReplaying && s.isStreaming && s.revision == before.revision + 1)
+        #expect(s.assistantTexts == ["答え"] && s.plan.map(\.content) == ["新"] && s.contextPercent == 10)
+    }
+
+    @Test func replayedIDsAreTheSameEveryTime() {
+        var s = state([Self.start] + Self.past + [Self.end])
+        let first = s.items
+        #expect(first.map(\.id) == [0, 1, 2])
+        s.apply(json(#"{"kind":"message_chunk","text":"続き"}"#))
+        for event in [Self.start] + Self.past + [Self.end] { s.apply(json(event)) }
+        #expect(s.items == first)
+        let history = #"{"kind":"codex_history","events":[{"kind":"user_message","text":"u"},{"kind":"error","message":"昔の失敗"},{"kind":"user_message","text":"v"}],"in_flight":false}"#
+        let revision = s.revision
+        s.apply(json(history))
+        #expect(s.items.map(\.id) == [0, 1, 2] && s.userTexts == ["u", "v"] && s.revision == revision + 1 && !s.isReplaying)
+    }
+
+    @Test func replayKeepsPendingCardsAndTheMessageBeingSent() {
+        var s = state([Self.ask])
+        let sent = s.beginSubmission(id: "c1", text: "送信中")
+        let codex = #"{"kind":"codex_interactions","requests":[{"request_id":"codex:1","kind":"approval"}]}"#
+        for event in [codex, Self.start] + Self.past { s.apply(json(event)) }
+        #expect(s.prompt("q1")?.phase == .open && s.userTexts == ["送信中"])
+        let answered = s.beginResponse("q1", summary: "赤")
+        s.apply(json(Self.end))
+        #expect(sent && answered && s.prompt("q1")?.phase == .sending && s.prompt("q1")?.isCarried == true)
+        #expect(s.userTexts == ["質問", "送信中"] && s.codexInteractions.map(\.requestID) == ["codex:1"])
+        s.apply(json(Self.ask))
+        #expect(s.prompt("q1")?.phase == .sending && s.items.count { if case .prompt = $0.kind { true } else { false } } == 1)
+    }
+
+    /// 再生の途中で書いて、終わる前に届いた文も、履歴に無ければ残す。
+    @Test func messageSentAndDeliveredDuringAReplayStays() {
+        var s = state([Self.start, #"{"kind":"message_chunk","text":"過去"}"#])
+        let sent = s.beginSubmission(id: "c1", text: "途中で送った")
+        s.finishSubmission(id: "c1", error: nil)
+        s.apply(json(Self.end))
+        #expect(sent && s.userTexts == ["途中で送った"])
+        s.apply(json(#"{"kind":"user_message","text":"途中で送った"}"#))
+        #expect(s.userTexts == ["途中で送った"])
+    }
+
+    /// 繋ぎ直しで再生が最初からやり直されても、その間に答えたカードを失わない。
+    @Test func restartedReplayKeepsWhatHappenedDuringTheFirstOne() {
+        var s = state([Self.ask, Self.start])
+        let began = s.beginResponse("q1", summary: "赤")
+        s.finishResponse("q1")
+        for event in [Self.start] + Self.past + [Self.end] { s.apply(json(event)) }
+        #expect(began && s.prompt("q1")?.phase == .answered && s.assistantTexts == ["答え"])
+    }
+
+    @Test(arguments: [#"{"kind":"error","message":"失敗"}"#, #"{"kind":"engine_exited","message":""}"#])
+    func brokenReplayIsDroppedAndDoesNotHang(stop: String) {
+        var s = state([#"{"kind":"message_chunk","text":"見えている"}"#, Self.start] + Self.past)
+        let revision = s.revision
+        s.apply(json(stop))
+        #expect(!s.isReplaying && !s.isStreaming && s.revision == revision + 1 && s.assistantTexts == ["見えている"])
+        s.apply(json(#"{"kind":"message_chunk","text":"次"}"#))
+        #expect(s.assistantTexts == ["見えている", "次"])
+        for event in [Self.start] + Self.past + [Self.end] { s.apply(json(event)) }
+        #expect(s.assistantTexts == ["答え"])
     }
 
     @Test func answerDeliveredDuringAReplayStaysAnswered() {

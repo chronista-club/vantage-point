@@ -18,7 +18,7 @@ struct CockpitView: View {
             Divider().overlay(theme.surfaceBorderSubtle)
             LinkNotice()
             if let target = store.target {
-                ChatTimeline().id(target)
+                ChatTimeline(target: target, memory: store.scrollMemory(target)).id(target)
                 ComposerView()
             } else {
                 empty
@@ -196,6 +196,15 @@ private struct LaneTitleBar: View {
                 }
                 Divider()
                 NewChatMenu(lane: lane)
+                // 空の枠はレールに出ないので、置く操作はここから。
+                Menu("#1–#8 に置く", systemImage: "pin") {
+                    ForEach(Array(store.slots.keys.enumerated()), id: \.offset) { index, key in
+                        Button { store.pinSelected(at: index) } label: {
+                            let name = key.map { key in store.focusLanes[index]?.displayName ?? key } ?? "空き"
+                            if key == lane.key { Label("#\(index + 1) \(name)", systemImage: "checkmark") } else { Text("#\(index + 1) \(name)") }
+                        }
+                    }
+                }
             } label: {
                 HStack(spacing: 4) {
                     Text("\(lane.repo)\(lane.name == "lead" ? "" : "/\(lane.name)")").creoText(.bodyEmphasis).lineLimit(1)
@@ -206,6 +215,7 @@ private struct LaneTitleBar: View {
                 }.frame(minHeight: 44)
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("lane-menu")
             Spacer()
             if let percent = store.conversation?.contextPercent {
                 Text("\(percent)%").font(.footnote.monospacedDigit())

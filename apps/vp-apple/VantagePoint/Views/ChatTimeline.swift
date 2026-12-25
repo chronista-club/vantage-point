@@ -2,22 +2,49 @@ import CreoUI
 import SwiftUI
 
 struct ChatTimeline: View {
+    let target: ConversationTarget
     @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
+    /// 開いた時の読み位置。開いている間は変えない。
+    @State private var initial: ScrollMemory
     /// 本人が上へ戻って読んでいる間は、新しい応答で画面を動かさない。
-    @State private var follows = true
+    @State private var follows: Bool
+    /// 画面の一番上にある行。
+    @State private var scrolledID: String?
+    @State private var isAtBottom = false
+    /// 画面の上端にかかっている行と、その中の位置。スクロールのたびに変わるので、描画には使わない。
+    @State private var top = TopRow()
+    /// 前の読み位置へ戻している間は、途中で末尾が見えても、追いついたとみなさない。
+    @State private var isRestoring: Bool
+
+    private static let bottom = "bottom"
+
+    init(target: ConversationTarget, memory: ScrollMemory) {
+        self.target = target
+        _initial = State(initialValue: memory)
+        _follows = State(initialValue: memory.followsBottom)
+        _isRestoring = State(initialValue: !memory.followsBottom)
+    }
 
     var body: some View {
         let conversation = store.conversation ?? ConversationState()
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if !conversation.plan.isEmpty { PlanCard(entries: conversation.plan) }
+                    if !conversation.plan.isEmpty { PlanCard(entries: conversation.plan).id("plan") }
                     ForEach(conversation.timeline) { segment in
-                        switch segment {
-                        case .single(let item): ChatItemView(item: item)
-                        case .group(let group): ActivityGroupView(group: group)
+                        Group {
+                            switch segment {
+                            case .single(let item): ChatItemView(item: item)
+                            case .group(let group): ActivityGroupView(group: group)
+                            }
                         }
+                        .onGeometryChange(for: CGFloat?.self) { Self.anchorY(of: $0) } action: { y in
+                            guard let y else { return }
+                            (top.id, top.y) = (segment.id, y)
+                            remember()
+                        }
+                        .id(segment.id)
                     }
                     ForEach(conversation.codexInteractions) { CodexCard(request: $0).id($0.id) }
                     if store.isWaitingWithoutCard {
@@ -30,23 +57,87 @@ struct ChatTimeline: View {
                             Text(conversation.nowLine ?? "考えています…").creoText(.bodyCaption).foregroundStyle(theme.textTertiary).lineLimit(1)
                         }
                     }
-                    Color.clear.frame(height: 1).id("bottom").onAppear { follows = true }
+                    Color.clear.frame(height: 1)
+                        .onGeometryChange(for: Bool.self) { geometry in
+                            // LazyVStack は見える前から行を作るので、onAppear では末尾に着いたと言えない。
+                            guard let visible = geometry.bounds(of: .scrollView) else { return false }
+                            return visible.maxY >= -24
+                        } action: { isAtBottom = $0 }
+                        .onDisappear { isAtBottom = false }
+                        // まだ作られていない行へも飛べるよう、一番外側に付ける。
+                        .id(Self.bottom)
                 }
+                .scrollTargetLayout()
                 .padding(CreoUITokens.spacingM)
                 .frame(maxWidth: CreoUITokens.layoutContainerM)
                 .frame(maxWidth: .infinity)
             }
-            .defaultScrollAnchor(.bottom)
+            .scrollPosition(id: $scrolledID, anchor: .top)
+            .defaultScrollAnchor(initial.followsBottom ? .bottom : .top)
             .scrollDismissesKeyboard(.interactively)
             .overlay {
                 if conversation.items.isEmpty, !conversation.isReplaying {
                     Text("思いついたことを、そのまま書いてみてください。").creoText(.bodyHelper).foregroundStyle(theme.textTertiary)
                 }
             }
-            .simultaneousGesture(DragGesture().onChanged { if $0.translation.height > 10 { follows = false } })
+            .overlay(alignment: .bottom) {
+                if !follows, !isAtBottom, !conversation.items.isEmpty { latestPill(proxy) }
+            }
+            .simultaneousGesture(DragGesture()
+                .onChanged { if $0.translation.height > 10 { follows = false } }
+                .onEnded { _ in if isAtBottom { follows = true } })
             .onChange(of: conversation.submission?.id) { _, id in if id != nil { follows = true } }
-            .onChange(of: conversation.revision) { if follows { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: conversation.revision) { if follows { jump(proxy, to: Self.bottom, anchor: .bottom) } }
+            .onChange(of: isAtBottom) { _, now in if now, !isRestoring { follows = true } }
+            .onChange(of: follows) { remember() }
+            .task {
+                guard isRestoring else { return }
+                if let anchor = initial.anchorID { jump(proxy, to: anchor, anchor: UnitPoint(x: 0.5, y: initial.anchorY)) }
+                try? await Task.sleep(for: .milliseconds(100))
+                isRestoring = false
+            }
         }
+    }
+
+    private func latestPill(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            follows = true
+            jump(proxy, to: Self.bottom, anchor: .bottom)
+        } label: {
+            Text("↓ 最新へ").creoText(.bodyHelper).padding(.horizontal, 14).frame(minHeight: 36)
+                .background(theme.surfaceSurface, in: .capsule)
+                .overlay(Capsule().stroke(theme.surfaceBorder))
+                .frame(minHeight: 44).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, CreoUITokens.spacingXs)
+        .accessibilityIdentifier("jump-latest")
+    }
+
+    /// 切り替えや再生で、上から下へ流れて見えないよう、動きを付けない。
+    private func jump(_ proxy: ScrollViewProxy, to id: String, anchor: UnitPoint) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { proxy.scrollTo(id, anchor: anchor) }
+    }
+
+    private func remember() {
+        // 戻している途中の位置で、覚えていた位置を上書きしない。
+        guard !isRestoring else { return }
+        store.rememberScroll(follows ? ScrollMemory() : ScrollMemory(followsBottom: false, anchorID: top.id ?? scrolledID, anchorY: top.y), for: target)
+    }
+
+    private final class TopRow {
+        var id: String?
+        var y: CGFloat = 0
+    }
+
+    /// 画面の上端にかかっている行だけ、`scrollTo` で同じ見え方に戻せる割合を返す。
+    /// `scrollTo` は行の上端を「割合 ×（画面の高さ − 行の高さ）」に置く。
+    private nonisolated static func anchorY(of geometry: GeometryProxy) -> CGFloat? {
+        guard let visible = geometry.bounds(of: .scrollView), visible.minY < geometry.size.height + 12, visible.minY >= 0 else { return nil }
+        let room = visible.height - geometry.size.height
+        return abs(room) < 1 ? 0 : -visible.minY / room
     }
 }
 

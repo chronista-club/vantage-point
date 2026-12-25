@@ -3,23 +3,31 @@ import Foundation
 /// 1 session 分の表示状態。daemon の ConversationEvent を畳むだけで、I/O は持たない。
 /// 意味は crates/vp-app/src/chat/model.rs の fold_event に合わせる。
 struct ConversationState: Sendable, Equatable {
-    private(set) var items: [ChatItem] = []
-    private(set) var plan: [PlanEntry] = []
+    /// 画面に出ている会話。
+    private var shown = Transcript()
+    /// 再生の間だけある。
+    private var replay: Replay?
     private(set) var codexInteractions: [CodexInteraction] = []
-    private(set) var isStreaming = false
-    private(set) var isReplaying = false
-    private(set) var nowLine: String?
     private(set) var submission: Submission?
-    private(set) var contextTokens: Int?
-    private(set) var contextWindow: Int?
-
-    /// 表示が変わるたびに進む。
+    /// 表示が変わるたびに進む。再生の途中では進まず、差し替えた時に 1 回だけ進む。
     private(set) var revision = 0
-    private var nextID = 0
-    /// 再生のあいだ預かる未回答のカード。daemon は再生に未回答の要求を含めない。
-    private var carried: [PromptCard] = []
-    /// これ以前の item には追記しない（turn をまたいで思考がつながるのを防ぐ）。
-    private var closedBefore = 0
+
+    /// 履歴の再生。途中の姿を見せず、終わった時に画面と差し替える。
+    private struct Replay: Sendable, Equatable {
+        var page = Transcript()
+        /// 再生が始まった時に回答待ちだったカード。daemon は再生に未回答の要求を含めない。
+        var cards: Set<String>
+        /// これ以降の id の発言は、再生の間に手元で書いたもの。
+        var localFrom: Int
+    }
+
+    var items: [ChatItem] { shown.items }
+    var plan: [PlanEntry] { shown.plan }
+    var isStreaming: Bool { shown.isStreaming }
+    var isReplaying: Bool { replay != nil }
+    var nowLine: String? { shown.nowLine }
+    var contextTokens: Int? { shown.contextTokens }
+    var contextWindow: Int? { shown.contextWindow }
 
     var contextPercent: Int? {
         guard let contextTokens, let contextWindow, contextWindow > 0 else { return nil }
@@ -27,100 +35,22 @@ struct ConversationState: Sendable, Equatable {
     }
 
     mutating func apply(_ event: JSONValue) {
-        revision += 1
         switch event["kind"]?.string {
         case "replay_start":
-            beginHistory()
-            isStreaming = false
+            beginReplay()
         case "replay_end":
-            isReplaying = false
-            isStreaming = event["in_flight"]?.bool ?? false
-            if !isStreaming { closeTurn() }
-            restoreLocalItems()
+            endReplay(inFlight: event["in_flight"]?.bool ?? false)
         case "codex_history":
-            beginHistory()
-            for inner in event["events"]?.array ?? [] { apply(inner) }
-            isReplaying = false
-            isStreaming = event["in_flight"]?.bool ?? false
-            if !isStreaming { closeTurn() }
-            restoreLocalItems()
-        case "user_message":
-            guard let text = event["text"]?.string else { return }
-            if !isReplaying, case .user(let last)? = items.last?.kind, last.clientID != nil, last.text == text { return }
-            append(.user(UserMessage(text: text)))
-        case "message_chunk":
-            guard let text = event["text"]?.string else { return }
-            isStreaming = true
-            if let last = items.last, last.id >= closedBefore, case .assistant(var m) = last.kind, !m.isSealed, m.codexItemID == nil {
-                m.text += text
-                items[items.count - 1].kind = .assistant(m)
-            } else {
-                append(.assistant(AssistantMessage(text: text)))
-            }
-        case "codex_message":
-            applyCodexMessage(event)
-        case "thought_chunk":
-            guard let text = event["text"]?.string else { return }
-            isStreaming = true
-            if let last = items.last, last.id >= closedBefore, case .thinking(let old) = last.kind {
-                items[items.count - 1].kind = .thinking(old + text)
-            } else {
-                append(.thinking(text))
-            }
-        case "tool_call":
-            isStreaming = true
-            append(.tool(ToolCall(callID: event["id"]?.string ?? "", name: event["name"]?.string ?? "tool", input: event["input"] ?? .null)))
-        case "tool_call_update":
-            guard let id = event["tool_use_id"]?.string, !id.isEmpty else { return }
-            updateLast { kind in
-                guard case .tool(var tool) = kind, tool.callID == id else { return nil }
-                tool.status = event["is_error"]?.bool == true ? .failed : .done
-                tool.result = event["content"]?.displayText
-                return .tool(tool)
-            }
-        case "plan":
-            plan = (event["entries"]?.array ?? []).compactMap { entry in
-                entry["content"]?.string.map { PlanEntry(content: $0, status: entry["status"]?.string ?? "pending") }
-            }
-        case "now_line":
-            nowLine = event["text"]?.string.flatMap { $0.isEmpty ? nil : $0 }
-        case "turn_completed":
-            isStreaming = false
-            nowLine = nil
-            contextTokens = event["context_tokens"]?.int ?? contextTokens
-            contextWindow = event["context_window"]?.int ?? contextWindow
-            closeTurn()
-            // turn が終わったなら、待っている要求はもう無い（Mac で答えたなど）。送信中のものは結果を待つ。
-            for i in items.indices {
-                if case .prompt(var card) = items[i].kind, card.phase == .open || card.phase == .checking {
-                    card.phase = .expired
-                    items[i].kind = .prompt(card)
-                }
-            }
-        case "error":
-            isStreaming = false
-            isReplaying = false
-            nowLine = nil
-            closeTurn()
-            append(.error(event["message"]?.string ?? "不明なエラー"))
-        case "engine_exited":
-            isStreaming = false
-            isReplaying = false
-            nowLine = nil
-            closeTurn()
-            expirePrompts(nil)
-        case "question":
-            guard let id = event["request_id"]?.string else { return }
-            isStreaming = false
-            receive(PromptCard(requestID: id, questions: Question.list(event["questions"])))
-        case "permission_request":
-            guard let id = event["request_id"]?.string else { return }
-            isStreaming = false
-            receive(PromptCard(requestID: id, permission: PermissionPrompt(
-                toolName: event["tool_name"]?.string ?? "tool", displayName: event["display_name"]?.string,
-                description: event["description"]?.string, input: event["input"] ?? .null)))
+            beginReplay()
+            for inner in event["events"]?.array ?? [] { replay?.page.fold(inner, isHistory: true) }
+            endReplay(inFlight: event["in_flight"]?.bool ?? false)
+        case "error", "engine_exited":
+            // 再生の途中で止まったら、終わりの印を待たずに今の画面で続ける。
+            replay = nil
+            shown.fold(event, isHistory: false)
         case "permission_cancelled":
-            if let id = event["request_id"]?.string { expirePrompts(id) }
+            if let id = event["request_id"]?.string { shown.expirePrompts(id) }
+            replay?.page.fold(event, isHistory: true)
         case "codex_interactions", "codex_requests":
             let old = Dictionary(codexInteractions.map { ($0.requestID, $0) }, uniquingKeysWith: { $1 })
             codexInteractions = (event["requests"]?.array ?? []).compactMap(CodexInteraction.init(json:)).map {
@@ -136,12 +66,10 @@ struct ConversationState: Sendable, Equatable {
             }
         case "codex_interaction_result", "codex_response":
             if let id = event["request_id"]?.string, let error = event["error"]?.string { failResponse(id, error: error) }
-        case "notice":
-            guard let text = event["message"]?.string else { return }
-            if !items.contains(where: { $0.kind == .notice(text) }) { append(.notice(text)) }
         default:
-            break
+            if replay == nil { shown.fold(event, isHistory: false) } else { replay?.page.fold(event, isHistory: true) }
         }
+        if replay == nil { revision += 1 }
     }
 
     /// 回答できるカード。
@@ -156,7 +84,7 @@ struct ConversationState: Sendable, Equatable {
         guard submission == nil else { return false }
         revision += 1
         submission = Submission(id: id, text: text)
-        append(.user(UserMessage(text: text, clientID: id)))
+        shown.append(.user(UserMessage(text: text, clientID: id)))
         return true
     }
 
@@ -167,7 +95,7 @@ struct ConversationState: Sendable, Equatable {
             return
         }
         submission?.error = error
-        items.removeAll { if case .user(let m) = $0.kind { m.clientID == id } else { false } }
+        shown.items.removeAll { if case .user(let m) = $0.kind { m.clientID == id } else { false } }
     }
 
     mutating func takeFailedSubmission() -> Submission? {
@@ -241,8 +169,8 @@ struct ConversationState: Sendable, Equatable {
     /// 再生をまたいで持ち越したカードはほかで答えられている。
     /// `decidesUnconfirmed` は、回答を送った接続より後の接続で得た状態の時だけ真にする。
     mutating func settlePrompts(stillRequesting: Bool, decidesUnconfirmed: Bool) {
-        for i in items.indices {
-            guard case .prompt(var card) = items[i].kind else { continue }
+        for i in shown.items.indices {
+            guard case .prompt(var card) = shown.items[i].kind else { continue }
             switch (card.phase, stillRequesting) {
             case (.checking, true) where decidesUnconfirmed:
                 card.phase = .open
@@ -252,7 +180,7 @@ struct ConversationState: Sendable, Equatable {
             case (.open, false) where card.isCarried: card.phase = .expired
             default: continue
             }
-            items[i].kind = .prompt(card)
+            shown.items[i].kind = .prompt(card)
         }
     }
 
@@ -265,38 +193,192 @@ struct ConversationState: Sendable, Equatable {
         }
     }
 
-    // MARK: - 内部
+    // MARK: - 再生
 
-    /// 同じ要求が届き直しても、カードは 1 枚のまま。回答の途中なら触らない。
-    private mutating func receive(_ card: PromptCard) {
-        carried.removeAll { $0.requestID == card.requestID && $0.phase == .open }
-        for i in items.indices {
-            guard case .prompt(let old) = items[i].kind, old.requestID == card.requestID else { continue }
-            if old.phase == .open || old.phase == .expired { items[i].kind = .prompt(card) }
-            return
-        }
-        append(.prompt(card))
+    private mutating func beginReplay() {
+        let waiting = shown.items.compactMap { if case .prompt(let card) = $0.kind, card.phase.isPending { card.requestID } else { nil } }
+        // 前の再生が終わらないままやり直された時は、最初に始めた時から数える。
+        var next = Replay(cards: Set(waiting).union(replay?.cards ?? []), localFrom: replay?.localFrom ?? shown.nextID)
+        // 履歴に無ければ、今の値のまま。
+        next.page.nowLine = shown.nowLine
+        next.page.contextTokens = shown.contextTokens
+        next.page.contextWindow = shown.contextWindow
+        replay = next
     }
 
-    private mutating func beginHistory() {
-        for item in items {
-            if case .prompt(let card) = item.kind, card.phase.isPending { carried.append(card) }
+    /// 裏で作り直した会話に、履歴には無い手元のものを足して、画面と差し替える。
+    private mutating func endReplay(inFlight: Bool) {
+        var page = replay?.page ?? shown
+        page.isStreaming = inFlight
+        if !inFlight { page.closeTurn() }
+        if let replay {
+            for item in shown.items {
+                switch item.kind {
+                case .user(let message) where message.clientID != nil:
+                    let isUnsent = submission?.id == message.clientID && submission?.error == nil
+                    if isUnsent || item.id >= replay.localFrom, page.lastUserText != message.text { page.append(item.kind) }
+                case .prompt(var card) where replay.cards.contains(card.requestID) && (card.phase.isPending || card.phase == .answered):
+                    card.isCarried = true
+                    page.carry(card)
+                default: break
+                }
+            }
         }
-        items = []
-        plan = []
-        isReplaying = true
+        shown = page
+        replay = nil
+    }
+
+    private mutating func updatePrompt(_ requestID: String, _ change: (inout PromptCard) -> Bool) -> Bool {
+        for i in shown.items.indices.reversed() {
+            guard case .prompt(var card) = shown.items[i].kind, card.requestID == requestID else { continue }
+            let changed = change(&card)
+            shown.items[i].kind = .prompt(card)
+            return changed
+        }
+        return false
+    }
+}
+
+/// 会話 1 本分の中身。画面に出ているものと、裏で再生しているものが、同じ畳み方を通る。
+private struct Transcript: Sendable, Equatable {
+    var items: [ChatItem] = []
+    var plan: [PlanEntry] = []
+    var isStreaming = false
+    var nowLine: String?
+    var contextTokens: Int?
+    var contextWindow: Int?
+    /// 0 から順に振る。同じ履歴を再生すれば同じ id になり、読んでいた位置を保てる。
+    private(set) var nextID = 0
+    /// これ以前の item には追記しない（turn をまたいで思考がつながるのを防ぐ）。
+    private var closedBefore = 0
+
+    var lastUserText: String? {
+        for item in items.reversed() { if case .user(let message) = item.kind { return message.text } }
+        return nil
+    }
+
+    mutating func fold(_ event: JSONValue, isHistory: Bool) {
+        switch event["kind"]?.string {
+        case "user_message":
+            guard let text = event["text"]?.string else { return }
+            if !isHistory, case .user(let last)? = items.last?.kind, last.clientID != nil, last.text == text { return }
+            append(.user(UserMessage(text: text)))
+        case "message_chunk":
+            guard let text = event["text"]?.string else { return }
+            isStreaming = true
+            if let last = items.last, last.id >= closedBefore, case .assistant(var m) = last.kind, !m.isSealed, m.codexItemID == nil {
+                m.text += text
+                items[items.count - 1].kind = .assistant(m)
+            } else {
+                append(.assistant(AssistantMessage(text: text)))
+            }
+        case "codex_message":
+            applyCodexMessage(event)
+        case "thought_chunk":
+            guard let text = event["text"]?.string else { return }
+            isStreaming = true
+            if let last = items.last, last.id >= closedBefore, case .thinking(let old) = last.kind {
+                items[items.count - 1].kind = .thinking(old + text)
+            } else {
+                append(.thinking(text))
+            }
+        case "tool_call":
+            isStreaming = true
+            append(.tool(ToolCall(callID: event["id"]?.string ?? "", name: event["name"]?.string ?? "tool", input: event["input"] ?? .null)))
+        case "tool_call_update":
+            guard let id = event["tool_use_id"]?.string, !id.isEmpty else { return }
+            updateLast { kind in
+                guard case .tool(var tool) = kind, tool.callID == id else { return nil }
+                tool.status = event["is_error"]?.bool == true ? .failed : .done
+                tool.result = event["content"]?.displayText
+                return .tool(tool)
+            }
+        case "plan":
+            plan = (event["entries"]?.array ?? []).compactMap { entry in
+                entry["content"]?.string.map { PlanEntry(content: $0, status: entry["status"]?.string ?? "pending") }
+            }
+        case "now_line":
+            nowLine = event["text"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        case "turn_completed":
+            endTurn()
+            contextTokens = event["context_tokens"]?.int ?? contextTokens
+            contextWindow = event["context_window"]?.int ?? contextWindow
+            // turn が終わったなら、待っている要求はもう無い（Mac で答えたなど）。送信中のものは結果を待つ。
+            for i in items.indices {
+                if case .prompt(var card) = items[i].kind, card.phase == .open || card.phase == .checking {
+                    card.phase = .expired
+                    items[i].kind = .prompt(card)
+                }
+            }
+        case "error":
+            endTurn()
+            append(.error(event["message"]?.string ?? "不明なエラー"))
+        case "engine_exited":
+            endTurn()
+            expirePrompts(nil)
+        case "question":
+            guard let id = event["request_id"]?.string else { return }
+            isStreaming = false
+            receive(PromptCard(requestID: id, questions: Question.list(event["questions"])))
+        case "permission_request":
+            guard let id = event["request_id"]?.string else { return }
+            isStreaming = false
+            receive(PromptCard(requestID: id, permission: PermissionPrompt(
+                toolName: event["tool_name"]?.string ?? "tool", displayName: event["display_name"]?.string,
+                description: event["description"]?.string, input: event["input"] ?? .null)))
+        case "permission_cancelled":
+            if let id = event["request_id"]?.string { expirePrompts(id) }
+        case "notice":
+            guard let text = event["message"]?.string else { return }
+            if !items.contains(where: { $0.kind == .notice(text) }) { append(.notice(text)) }
+        default:
+            break
+        }
+    }
+
+    mutating func append(_ kind: ChatItem.Kind) {
+        items.append(ChatItem(id: nextID, kind: kind))
+        nextID += 1
+    }
+
+    mutating func closeTurn() {
+        closedBefore = nextID
+        updateLast { kind in
+            guard case .assistant(var m) = kind else { return nil }
+            m.isSealed = true
+            return .assistant(m)
+        }
+    }
+
+    private mutating func endTurn() {
+        isStreaming = false
+        nowLine = nil
         closeTurn()
     }
 
-    /// 履歴は画面を作り直すので、履歴に無い手元のものを末尾へ戻す。
-    private mutating func restoreLocalItems() {
-        restoreUnsentBubble()
-        let cards = carried
-        carried = []
-        for var card in cards where !items.contains(where: { if case .prompt(let p) = $0.kind { p.requestID == card.requestID } else { false } }) {
-            card.isCarried = true
-            append(.prompt(card))
+    /// 同じ要求が届き直しても、カードは 1 枚のまま。回答の途中なら触らない。
+    private mutating func receive(_ card: PromptCard) {
+        guard let i = index(of: card.requestID), case .prompt(let old) = items[i].kind else { return append(.prompt(card)) }
+        if old.phase == .open || old.phase == .expired { items[i].kind = .prompt(card) }
+    }
+
+    /// 再生の前からあるカードを移す。再生の間に届き直していたら、回答を始めていた時だけ手元のものを残す。
+    mutating func carry(_ card: PromptCard) {
+        guard let i = index(of: card.requestID) else { return append(.prompt(card)) }
+        if card.phase != .open { items[i].kind = .prompt(card) }
+    }
+
+    mutating func expirePrompts(_ requestID: String?) {
+        for i in items.indices {
+            guard case .prompt(var card) = items[i].kind, card.phase.isPending,
+                  requestID == nil || card.requestID == requestID else { continue }
+            card.phase = .expired
+            items[i].kind = .prompt(card)
         }
+    }
+
+    private func index(of requestID: String) -> Int? {
+        items.firstIndex { if case .prompt(let card) = $0.kind { card.requestID == requestID } else { false } }
     }
 
     private mutating func applyCodexMessage(_ event: JSONValue) {
@@ -312,27 +394,6 @@ struct ConversationState: Sendable, Equatable {
         if !found { append(.assistant(AssistantMessage(text: text, isSealed: !isDelta, codexItemID: id))) }
     }
 
-    private mutating func append(_ kind: ChatItem.Kind) {
-        items.append(ChatItem(id: nextID, kind: kind))
-        nextID += 1
-    }
-
-    private mutating func closeTurn() {
-        closedBefore = nextID
-        updateLast { kind in
-            guard case .assistant(var m) = kind else { return nil }
-            m.isSealed = true
-            return .assistant(m)
-        }
-    }
-
-    private mutating func restoreUnsentBubble() {
-        guard let submission, submission.error == nil else { return }
-        if let last = items.last(where: { if case .user = $0.kind { true } else { false } }),
-           case .user(let m) = last.kind, m.text == submission.text { return }
-        append(.user(UserMessage(text: submission.text, clientID: submission.id)))
-    }
-
     @discardableResult
     private mutating func updateLast(_ change: (ChatItem.Kind) -> ChatItem.Kind?) -> Bool {
         for i in items.indices.reversed() {
@@ -342,26 +403,5 @@ struct ConversationState: Sendable, Equatable {
             }
         }
         return false
-    }
-
-    private mutating func updatePrompt(_ requestID: String, _ change: (inout PromptCard) -> Bool) -> Bool {
-        for i in items.indices.reversed() {
-            guard case .prompt(var card) = items[i].kind, card.requestID == requestID else { continue }
-            let changed = change(&card)
-            items[i].kind = .prompt(card)
-            return changed
-        }
-        if let i = carried.firstIndex(where: { $0.requestID == requestID }) { return change(&carried[i]) }
-        return false
-    }
-
-    private mutating func expirePrompts(_ requestID: String?) {
-        carried.removeAll { requestID == nil || $0.requestID == requestID }
-        for i in items.indices {
-            guard case .prompt(var card) = items[i].kind, card.phase.isPending,
-                  requestID == nil || card.requestID == requestID else { continue }
-            card.phase = .expired
-            items[i].kind = .prompt(card)
-        }
     }
 }

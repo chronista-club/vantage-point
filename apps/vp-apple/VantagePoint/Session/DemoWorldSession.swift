@@ -10,6 +10,7 @@ actor DemoWorldSession: WorldSession {
     private var histories: [ConversationTarget: [JSONValue]] = [:]
     private var turns: [ConversationTarget: Task<Void, Never>] = [:]
     private var lanes = DemoScript.lanes
+    private var pins = FocusSlots(entries: DemoScript.lanes.prefix(FocusSlots.count).map { PinSlot(path: $0.repoPath, address: $0.key) })
     /// 回答待ちのカード。lane を切り替えて戻っても残す。
     private var cards: [String: [JSONValue]] = DemoScript.pending
     private var nextRequest = 1
@@ -21,6 +22,7 @@ actor DemoWorldSession: WorldSession {
 
     func start() {
         sink.yield(.link(.online))
+        sink.yield(.pins(pins))
         sink.yield(.repos(DemoScript.repos))
         sink.yield(.chatAgents(["claude", "codex", "bokka"]))
         for repo in DemoScript.repos { sink.yield(.lanes(repoPath: repo.path, lanes.map(\.info).filter { $0.repoPath == repo.path })) }
@@ -73,6 +75,12 @@ actor DemoWorldSession: WorldSession {
     }
 
     func startRepo(name: String) throws { throw SessionError.refused("Demo では repo を起動できません。") }
+
+    func setPins(_ slots: FocusSlots) -> FocusSlots {
+        pins = slots
+        sink.yield(.pins(pins))
+        return pins
+    }
 
     func board(repoPath: String, laneName: String) -> [BoardItem] { DemoScript.board }
 
