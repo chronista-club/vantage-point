@@ -4143,7 +4143,7 @@ mod tests {
                 "events": [done.clone()]})
         };
 
-        assert!(after(&[delta.clone()]).is_streaming);
+        assert!(after(std::slice::from_ref(&delta)).is_streaming);
         assert!(
             after(&[delta.clone(), done.clone()]).is_streaming,
             "turn の途中の確定文では応答中のまま"
