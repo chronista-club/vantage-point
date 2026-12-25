@@ -27,7 +27,7 @@ struct WorldsView: View {
         }
         .background(theme.surfaceBgBase)
         .foregroundStyle(theme.textPrimary)
-        .navigationTitle("あなたの Worlds")
+        .navigationTitle("あなたの Machines")
         .toolbar {
             Button("設定", systemImage: "gearshape") { showsSettings = true }
                 .accessibilityIdentifier("open-settings")
@@ -41,7 +41,7 @@ struct WorldsView: View {
                 Text(email).creoText(.bodyCaption).foregroundStyle(theme.textTertiary).accessibilityLabel("サインイン中の Creo ID: \(email)")
             }
             HStack {
-                Text(store.isDiscovering ? "探しています…" : store.hubWorlds.isEmpty ? "見つかった World はありません。" : "Creo ID で見つけた World")
+                Text(store.isDiscovering ? "探しています…" : store.hubWorlds.isEmpty ? "見つかった Machine はありません。" : "Creo ID で見つけた Machine")
                     .creoText(.bodyHelper).foregroundStyle(theme.textSecondary)
                 Spacer()
                 if store.isDiscovering { ProgressView() } else {
@@ -53,7 +53,7 @@ struct WorldsView: View {
             CreoCard {
                 VStack(alignment: .leading, spacing: CreoUITokens.spacingS) {
                     Text("Creo ID でつなぐ").creoText(.titleCard)
-                    Text("Mac の Vantage Point と同じ Creo ID でサインインすると、動いている World が自動で並びます。")
+                    Text("Mac の Vantage Point と同じ Creo ID でサインインすると、動いている Machine が自動で並びます。")
                         .creoText(.bodyHelper).foregroundStyle(theme.textSecondary)
                     CreoButton(store.isSigningIn ? "サインイン中…" : "Creo ID でサインイン") { store.signIn() }
                         .disabled(store.isSigningIn)
@@ -92,7 +92,7 @@ struct WorldsView: View {
             CreoCard(variant: .outlined) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("✨ Demo World を試す").creoText(.bodyEmphasis)
+                        Text("✨ Demo を試す").creoText(.bodyEmphasis)
                         Text("Mac もサインインも不要。端末の中だけで動きます。").creoText(.bodyCaption).foregroundStyle(theme.textSecondary)
                     }
                     Spacer()

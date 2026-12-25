@@ -116,7 +116,7 @@ final class CockpitStore {
     @ObservationIgnored private let quietLimit: Duration
     @ObservationIgnored private let stopLimit: Duration
 
-    static let demoWorld = World(id: "demo", name: "Demo World", endpoints: [], credential: .creoID)
+    static let demoWorld = World(id: "demo", name: "Demo", endpoints: [], credential: .creoID)
     private static let savedWorldsKey = "saved-worlds"
 
     typealias Discover = @Sendable (HostPort, String) async throws -> [World]

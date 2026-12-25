@@ -1,5 +1,5 @@
 //! Compact 48px 2-tier Lrail navigation bar with official Phosphor `CreoIcon` vector glyphs:
-//! - Top tier: Lanes (with unread dot), World (with world-needs-you dot)
+//! - Top tier: Lanes (with unread dot), Machine (`NavSection::World`, with world-needs-you dot)
 //! - Bottom tier (User Tools): Actions, Devices, Settings
 //!
 //! Left sidebar fold toggle lives in the unified `CreoTitlebar`.
@@ -38,7 +38,7 @@ pub(crate) const fn lrail_tiers() -> [&'static [NavSection]; 2] {
 pub(crate) fn section_icon(section: NavSection) -> CreoIconName {
     match section {
         NavSection::Lanes => CreoIconName::TreeStructure,
-        NavSection::World => CreoIconName::GlobeHemisphereWest,
+        NavSection::World => CreoIconName::Devices,
         NavSection::Actions => CreoIconName::Tray,
         NavSection::Devices => CreoIconName::PlugsConnected,
         NavSection::Settings => CreoIconName::GearSix,
@@ -48,7 +48,7 @@ pub(crate) fn section_icon(section: NavSection) -> CreoIconName {
 pub(crate) fn section_label(section: NavSection) -> &'static str {
     match section {
         NavSection::Lanes => "Lanes",
-        NavSection::World => "World",
+        NavSection::World => "Machine",
         NavSection::Actions => "Actions",
         NavSection::Devices => "Devices",
         NavSection::Settings => "Settings",
@@ -62,12 +62,12 @@ pub(crate) const fn section_shortcut_keystroke(
 ) -> &'static str {
     match (section, is_macos) {
         (NavSection::Lanes, true) => "cmd-shift-l",
-        (NavSection::World, true) => "cmd-shift-w",
+        (NavSection::World, true) => "cmd-shift-m",
         (NavSection::Actions, true) => "cmd-shift-a",
         (NavSection::Devices, true) => "cmd-shift-d",
         (NavSection::Settings, true) => "cmd-,",
         (NavSection::Lanes, false) => "alt-shift-l",
-        (NavSection::World, false) => "alt-shift-w",
+        (NavSection::World, false) => "alt-shift-m",
         (NavSection::Actions, false) => "alt-shift-a",
         (NavSection::Devices, false) => "alt-shift-d",
         (NavSection::Settings, false) => "ctrl-,",
@@ -78,12 +78,12 @@ pub(crate) const fn section_shortcut_keystroke(
 pub(crate) const fn section_shortcut_hint(section: NavSection, is_macos: bool) -> &'static str {
     match (section, is_macos) {
         (NavSection::Lanes, true) => "⇧⌘L",
-        (NavSection::World, true) => "⇧⌘W",
+        (NavSection::World, true) => "⇧⌘M",
         (NavSection::Actions, true) => "⇧⌘A",
         (NavSection::Devices, true) => "⇧⌘D",
         (NavSection::Settings, true) => "⌘,",
         (NavSection::Lanes, false) => "⇧Alt+L",
-        (NavSection::World, false) => "⇧Alt+W",
+        (NavSection::World, false) => "⇧Alt+M",
         (NavSection::Actions, false) => "⇧Alt+A",
         (NavSection::Devices, false) => "⇧Alt+D",
         (NavSection::Settings, false) => "Ctrl+,",
@@ -95,7 +95,7 @@ pub(crate) fn section_aria_label(section: NavSection, is_macos: bool) -> String 
     let label = section_label(section);
     let hint = match (section, is_macos) {
         (NavSection::Lanes, false) => "Alt+Shift+L",
-        (NavSection::World, false) => "Alt+Shift+W",
+        (NavSection::World, false) => "Alt+Shift+M",
         (NavSection::Actions, false) => "Alt+Shift+A",
         (NavSection::Devices, false) => "Alt+Shift+D",
         _ => section_shortcut_hint(section, is_macos),
@@ -342,10 +342,7 @@ mod tests {
     #[test]
     fn nav_sections_map_to_official_phosphor_icons() {
         assert_eq!(section_icon(NavSection::Lanes), CreoIconName::TreeStructure);
-        assert_eq!(
-            section_icon(NavSection::World),
-            CreoIconName::GlobeHemisphereWest
-        );
+        assert_eq!(section_icon(NavSection::World), CreoIconName::Devices);
         assert_eq!(section_icon(NavSection::Actions), CreoIconName::Tray);
         assert_eq!(
             section_icon(NavSection::Devices),
@@ -417,6 +414,18 @@ mod tests {
         assert_eq!(flattened, vec![0, 1, 2, 3, 4]);
     }
 
+    /// 内部名は `World` のまま、画面に出る名前・鍵・アイコンは `Machine`（Decision `mem_1CiNFuBxzWdqt95HPmEXhi`）。
+    #[test]
+    fn world_section_is_presented_as_machine() {
+        let section = NavSection::World;
+        assert_eq!(section_label(section), "Machine");
+        assert_eq!(section_shortcut_keystroke(section, true), "cmd-shift-m");
+        assert_eq!(section_shortcut_keystroke(section, false), "alt-shift-m");
+        assert_eq!(section_aria_label(section, true), "Machine (⇧⌘M)");
+        assert_eq!(section_aria_label(section, false), "Machine (Alt+Shift+M)");
+        assert!(matches!(section_icon(section), CreoIconName::Devices));
+    }
+
     #[test]
     fn section_shortcut_hints_and_aria_labels_cover_all_sections_per_platform() {
         let all = [
@@ -428,13 +437,13 @@ mod tests {
         ];
 
         assert_eq!(section_shortcut_hint(NavSection::Lanes, true), "⇧⌘L");
-        assert_eq!(section_shortcut_hint(NavSection::World, true), "⇧⌘W");
+        assert_eq!(section_shortcut_hint(NavSection::World, true), "⇧⌘M");
         assert_eq!(section_shortcut_hint(NavSection::Actions, true), "⇧⌘A");
         assert_eq!(section_shortcut_hint(NavSection::Devices, true), "⇧⌘D");
         assert_eq!(section_shortcut_hint(NavSection::Settings, true), "⌘,");
 
         assert_eq!(section_shortcut_hint(NavSection::Lanes, false), "⇧Alt+L");
-        assert_eq!(section_shortcut_hint(NavSection::World, false), "⇧Alt+W");
+        assert_eq!(section_shortcut_hint(NavSection::World, false), "⇧Alt+M");
         assert_eq!(section_shortcut_hint(NavSection::Actions, false), "⇧Alt+A");
         assert_eq!(section_shortcut_hint(NavSection::Devices, false), "⇧Alt+D");
         assert_eq!(section_shortcut_hint(NavSection::Settings, false), "Ctrl+,");

@@ -1,4 +1,4 @@
-//! Bokka（歩荷くん）の Bot プレゼンス枠 — World Peek の `World Agent` の子ノードに住む小さな bot。
+//! Bokka（歩荷くん）の Bot プレゼンス枠 — World Peek の `Machine Agent` の子ノードに住む小さな bot。
 //!
 //! - **計算**（純粋）: 常駐の状態・Sync・直近の `session:title`・つつき（poke）から
 //!   [`BokkaMood`] を決め、拍（beat）の番号から [`BokkaPose`]（目・視線・跳ね）を、

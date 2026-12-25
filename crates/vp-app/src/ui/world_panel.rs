@@ -1,6 +1,6 @@
-//! World sidebar panel (`NavSection::World` / `⇧⌘W`) — Lanes と同じガイド線ベースの 3 段ツリー + Hub:
+//! World sidebar panel (`NavSection::World` / `⇧⌘M`) — Lanes と同じガイド線ベースの 3 段ツリー + Hub:
 //! 1. **`World` ツリー**:
-//!    - 第 1 段: **`World Agent`**（Lead カード。クリックで `WorldSelection::WorldAgent`）
+//!    - 第 1 段: **`Machine Agent`**（Lead カード。クリックで `WorldSelection::WorldAgent`）
 //!    - 第 2 段:
 //!      - **`Bokka Base`**（歩荷くんアバター + 常駐状態 + 展開シェブロン。クリックで `WorldSelection::BokkaBase`）
 //!      - **World の sub-lane**（あれば。クリックで `WorldSelection::WorldSubLane(addr)`）
@@ -57,13 +57,13 @@ use crate::daemon_wire::LaneInfo;
 use crate::pane::{ActivitySnapshot, HubNode, SidebarState};
 
 /// World Peek の 2 区画（上 = World ツリー、下 = Hub。Memory: `mem_1CiCYpYw8KL1KXfWNY8Wyx`）。
-/// World ツリーの見出しはパネルの見出し（`World`）が兼ねる。
-pub(crate) const SECTION_WORLD: &str = "World";
+/// World ツリーの見出しはパネルの見出し（`Machine`）が兼ねる。
+pub(crate) const SECTION_WORLD: &str = "Machine";
 pub(crate) const SECTION_HUB: &str = "Hub";
 #[cfg(test)]
 pub(crate) const WORLD_PANEL_SECTIONS: [&str; 2] = [SECTION_WORLD, SECTION_HUB];
 /// World ツリーの Lead（親）の名前。
-pub(crate) const WORLD_LEAD_LABEL: &str = "World Agent";
+pub(crate) const WORLD_LEAD_LABEL: &str = "Machine Agent";
 /// World Agent の宛先（Lead カードの補足行）。
 const WORLD_AGENT_ADDRESS: &str = "agent@world";
 /// World ツリーの常駐の子（常駐ローカル Agent 基地）の名前。
@@ -268,7 +268,7 @@ pub(crate) const fn world_agent_status_label(is_running: bool) -> &'static str {
     if is_running { "running" } else { "stopped" }
 }
 
-/// Resolve the right-end model/agent badge for the `World Agent` row (e.g. `"agy gemini-4-carbon"`).
+/// Resolve the right-end model/agent badge for the `Machine Agent` row (e.g. `"agy gemini-4-carbon"`).
 /// Falls back to `running` / `stopped` when neither agent nor model is configured yet.
 #[must_use]
 pub(crate) fn resolve_world_agent_model_badge(
@@ -380,12 +380,12 @@ pub(crate) fn hub_cta_copy(in_flight: bool, state: &str) -> (&'static str, &'sta
         )
     } else if state == "expired" {
         (
-            "Chronista Hub の連携期限が切れています。再連携すると接続中の World ノードが表示されます。",
+            "Chronista Hub の連携期限が切れています。再連携すると接続中の Machine が表示されます。",
             "Chronista Hub と再連携",
         )
     } else {
         (
-            "Chronista Hub に未連携です。連携すると接続中の World ノードが表示されます。",
+            "Chronista Hub に未連携です。連携すると接続中の Machine が表示されます。",
             "Chronista Hub と連携する",
         )
     }
@@ -424,7 +424,7 @@ pub(crate) fn world_lane_count(state: &SidebarState) -> usize {
         .map_or(0, Vec::len)
 }
 
-// ── World ツリー（Lead = `World Agent` → 子供）の投影（calculation） ──────────────────────────
+// ── World ツリー（Lead = `Machine Agent` → 子供）の投影（calculation） ──────────────────────────
 
 /// World ツリーの子の種類。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,7 +477,7 @@ pub(crate) fn project_bokka_base_children() -> Vec<BokkaBaseChildNode> {
         .collect()
 }
 
-/// Lead（`World Agent`）の下にぶら下げる子を並べる: 先頭に `Bokka`、続いて World の sub-lane。
+/// Lead（`Machine Agent`）の下にぶら下げる子を並べる: 先頭に `Bokka`、続いて World の sub-lane。
 #[must_use]
 pub(crate) fn project_world_children(state: &SidebarState) -> Vec<WorldChildNode> {
     let mut kinds = vec![WorldChildKind::Bokka];
@@ -1027,16 +1027,14 @@ fn render_world_lead_card(
                         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
                         .text_color(to_rgba(theme.text_tertiary))
                         .truncate()
-                        .child(SharedString::from(
-                            world_path_opt
-                                .clone()
-                                .unwrap_or_else(|| "World の接続を待っています…".to_string()),
-                        )),
+                        .child(SharedString::from(world_path_opt.clone().unwrap_or_else(
+                            || "Machine の接続を待っています…".to_string(),
+                        ))),
                 );
 
             if let Some(wp) = world_path_opt {
                 card = card.child(
-                    CreoButton::new("world-boot-request", "World 起動リクエスト")
+                    CreoButton::new("world-boot-request", "Machine 起動リクエスト")
                         .variant(CreoButtonVariant::Secondary)
                         .size(CreoButtonSize::S)
                         .on_click(cx.listener(move |shell, _ev, _win, cx| {
@@ -1653,7 +1651,7 @@ fn render_world_sub_lane_child(
     Some(row)
 }
 
-/// 上部の World ツリー: Lead（`World Agent`）のカードと、その下に枝でぶら下がる子供。
+/// 上部の World ツリー: Lead（`Machine Agent`）のカードと、その下に枝でぶら下がる子供。
 fn render_world_tree_section(
     shell: &VpShell,
     overview: &BokkaOverview,
@@ -2088,8 +2086,8 @@ mod tests {
 
     #[test]
     fn world_peek_is_world_tree_over_hub_with_world_agent_lead() {
-        assert_eq!(WORLD_PANEL_SECTIONS, ["World", "Hub"]);
-        assert_eq!(WORLD_LEAD_LABEL, "World Agent");
+        assert_eq!(WORLD_PANEL_SECTIONS, ["Machine", "Hub"]);
+        assert_eq!(WORLD_LEAD_LABEL, "Machine Agent");
         assert_eq!(BOKKA_NODE_LABEL, "Bokka Base");
     }
 
@@ -2479,11 +2477,11 @@ mod tests {
         assert_eq!(hub_auth_button_label(None, ""), "連携する");
 
         let (desc, btn) = hub_cta_copy(false, "none");
-        assert!(desc.contains("Chronista Hub") && desc.contains("未連携"));
+        assert!(desc.contains("未連携") && desc.contains("接続中の Machine が"));
         assert_eq!(btn, "Chronista Hub と連携する");
 
         let (desc_exp, btn_exp) = hub_cta_copy(false, "expired");
-        assert!(desc_exp.contains("Chronista Hub") && desc_exp.contains("再連携"));
+        assert!(desc_exp.contains("再連携") && desc_exp.contains("接続中の Machine が"));
         assert_eq!(btn_exp, "Chronista Hub と再連携");
 
         let (desc_flight, btn_flight) = hub_cta_copy(true, "none");

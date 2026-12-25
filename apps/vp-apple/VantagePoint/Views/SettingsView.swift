@@ -14,12 +14,12 @@ struct SettingsView: View {
             Form {
                 Section {
                     Picker("テーマ", selection: $settings.themeID) { ForEach(ThemeOption.all) { Text($0.label).tag($0.id) } }
-                    Toggle("Demo World を表示", isOn: Binding { settings.showDemoWorld } set: { store.setShowDemoWorld($0) })
+                    Toggle("Demo を表示", isOn: Binding { settings.showDemoWorld } set: { store.setShowDemoWorld($0) })
                         .accessibilityIdentifier("toggle-demo-world")
                 } header: {
                     Text("表示")
                 } footer: {
-                    Text("Mac やサインイン無しで試せる体験用の World を一覧に表示します。")
+                    Text("Mac やサインイン無しで試せる体験用の Demo を一覧に表示します。")
                 }
                 accounts
                 Section("接続") {
