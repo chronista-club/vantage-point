@@ -20,7 +20,7 @@ vp-app（wry + tao / SolidJS + xterm.js + creo-ui）   vp（CLI / MCP）
                       └──── Unison 制御・購読 ────────┘
                                      │
                            daemon（HTTP + QUIC :32000、loopback 専用）
-                             ├ Remote World（QUIC :32001、認証必須 — design 103）
+                             ├ Remote Machine（QUIC :32001、認証必須 — design 103）
                              ├ repo runtime（Arc<RepoState>、同一プロセス）
                              │   ├ lane / session → PTY または chat engine 子プロセス
                              │   └ board / DB / conversation

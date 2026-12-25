@@ -57,12 +57,12 @@ fn status() -> Result<()> {
     let dir = vp_paths::vp_state_dir();
     match running_info() {
         Some(info) => {
-            println!("📡 Remote World: 待ち受け中");
+            println!("📡 Remote Machine: 待ち受け中");
             print_info(&info);
         }
         None => {
             println!(
-                "📡 Remote World: 停止中（daemon が未起動か、Remote listener が起動していません）"
+                "📡 Remote Machine: 停止中（daemon が未起動か、Remote listener が起動していません）"
             );
             match tls::load(&dir)? {
                 Some(tls) => println!("  cert_sha256: {}", tls.cert_sha256),
@@ -97,7 +97,7 @@ fn pair() -> Result<()> {
         }
     };
     let pairing = pairing::load_or_create(&pairing::path(&dir))?;
-    println!("📱 Remote World ペアリング");
+    println!("📱 Remote Machine ペアリング");
     print_info(&info);
     let endpoints = local_endpoints(info.port);
     if endpoints.is_empty() {

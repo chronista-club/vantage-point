@@ -367,13 +367,13 @@ FSM derive を支える read-only method（`flow_progress` / enrich が使う。
 
 _この doc に古い記述を見つけたら、コード（上表の一次資料）を正として直してください。_
 
-## World Agent とマシン間連絡
+## Machine Agent とマシン間連絡
 
-マシン固有の World Agent の正本は `agent@world`（別名 `agent@daemon`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。両アドレスは同じ inbox / cursor / ack 台帳を使う。
+マシン固有の番頭 agent は、UI では **`Machine Agent`** と表示する（旧称 World Agent）。変わったのは表示名だけで、内部アドレスの正本は今も `agent@world`（別名 `agent@daemon`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。両アドレスは同じ inbox / cursor / ack 台帳を使う。
 
 ```bash
 vp wire send --to agent@world --body '各 repo の状況を確認してください'
 vp wire send --node mito-mac.local --to agent@world --body '更新内容を確認し、このマシンへの適用方法を検討してください'
 ```
 
-`--node` は相手の handle を指定する。相手 World は自分の OS と環境、許可範囲を確認して対応する。通知の受信だけでは更新や再起動を承認したことにはならない。World は個別 repo の編集を担当 lead に委譲する。詳細は [doc 94](../design/94-world-agent.md)。
+`--node` は相手の handle を指定する。相手の Machine Agent は自分の OS と環境、許可範囲を確認して対応する。通知の受信だけでは更新や再起動を承認したことにはならない。Machine Agent は個別 repo の編集を担当 lead に委譲する。詳細は [doc 94](../design/94-world-agent.md)。

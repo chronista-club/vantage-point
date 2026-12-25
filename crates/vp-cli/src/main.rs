@@ -132,7 +132,7 @@ enum Commands {
     #[command(subcommand)]
     Auth(commands::auth::AuthCommands),
 
-    /// Remote World（LAN / Tailscale 越しの接続）— `vp remote status` / `pair` / `revoke`
+    /// Remote Machine（LAN / Tailscale 越しの接続）— `vp remote status` / `pair` / `revoke`
     #[command(subcommand)]
     Remote(commands::remote::RemoteCommands),
 

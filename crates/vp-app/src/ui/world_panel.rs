@@ -10,8 +10,8 @@
 //!      - **`Topic Watch`**（`BokkaRole::TopicShift`）
 //!    - モデル一覧・Sync・役割トグル・実行履歴は World Center（[`super::world_center`]）へ集約し、
 //!      サイドバーは軽量なナビゲーションツリーに保つ。
-//! 2. **`Hub`**: Header right `接続数/総数` counter and a collapsible `@組織 → #場所 → 接続ノード`
-//!    ground-tone hierarchy tree (never guessing unauthorized org/place metadata).
+//! 2. **`Hub`**: Header right `接続数/総数` counter and a collapsible `@handle → (#場所) → Machine`
+//!    ground-tone hierarchy tree (`#場所` is optional; never guessing unauthorized org/place metadata).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,7 +95,6 @@ pub(crate) const WORLD_TREE_GUTTER_PX: f32 =
 
 const BOKKA_OVERVIEW_TTL: Duration = Duration::from_secs(4);
 const UNASSIGNED_ORG_LABEL: &str = "@未設定";
-const UNASSIGNED_PLACE_LABEL: &str = "#未設定";
 
 #[derive(Debug, Default)]
 struct BokkaOverviewCache {
@@ -510,7 +509,7 @@ pub(crate) fn project_world_children(state: &SidebarState) -> Vec<WorldChildNode
         .collect()
 }
 
-// ── Hub `@組織 → #場所 → 接続ノード` ground-tone tree (calculation) ──────────────────────────
+// ── Hub `@handle → (#場所) → Machine` ground-tone tree (calculation) ─────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HubNodeLeaf {
@@ -532,6 +531,8 @@ pub(crate) struct HubOrgGroup {
     pub label: String,
     pub online_count: usize,
     pub total_count: usize,
+    /// `#場所` を持たないノード（持ち歩き機）。`@handle` の直下に並ぶ。
+    pub direct_nodes: Vec<HubNodeLeaf>,
     pub places: Vec<HubPlaceGroup>,
 }
 
@@ -544,21 +545,33 @@ fn normalize_org_label(raw: &str) -> String {
     }
 }
 
-fn normalize_place_label(raw: &str) -> String {
+/// `#場所` は任意なので、空なら `None`（`@handle` 直下に置く）。
+fn normalize_place_label(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_start_matches('#').trim();
-    if trimmed.is_empty() {
-        UNASSIGNED_PLACE_LABEL.to_string()
-    } else {
-        format!("#{trimmed}")
-    }
+    (!trimmed.is_empty()).then(|| format!("#{trimmed}"))
 }
 
-/// Group `HubNode` entries into `@組織 → #場所 → 接続ノード` without guessing from hostnames.
-/// Only explicit `node.org` / `node.place` fields from Hub are used; absent metadata falls into
-/// `@未設定` / `#未設定` (Memory: `mem_1Ci4mJRs886qtVZJ777LJ9`).
+/// 接続中を先に、同じ接続状態の中では表示名の昇順に並べる。
+fn sort_hub_leaves(leaves: &mut [HubNodeLeaf]) {
+    leaves.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+}
+
+fn online_leaf_count(leaves: &[HubNodeLeaf]) -> usize {
+    leaves.iter().filter(|n| n.connected).count()
+}
+
+/// Group `HubNode` entries into `@handle → (#場所) → Machine` without guessing from hostnames.
+/// Only explicit `node.org` / `node.place` fields from Hub are used: a node without a place sits
+/// directly under its `@handle`, and a node without an org falls into `@未設定`
+/// (Memory: `mem_1CiNFuBxzWdqt95HPmEXhi`).
 #[must_use]
 pub(crate) fn build_hub_tree(nodes: &[HubNode]) -> Vec<HubOrgGroup> {
-    let mut tree: BTreeMap<String, BTreeMap<String, Vec<HubNodeLeaf>>> = BTreeMap::new();
+    // 場所のキー `None` = `@handle` 直下。
+    let mut tree: BTreeMap<String, BTreeMap<Option<String>, Vec<HubNodeLeaf>>> = BTreeMap::new();
     for node in nodes {
         let org = normalize_org_label(&node.org);
         let place = normalize_place_label(&node.place);
@@ -583,41 +596,35 @@ pub(crate) fn build_hub_tree(nodes: &[HubNode]) -> Vec<HubOrgGroup> {
     let mut orgs: Vec<HubOrgGroup> = tree
         .into_iter()
         .map(|(org_label, places_map)| {
-            let mut places: Vec<HubPlaceGroup> = places_map
-                .into_iter()
-                .map(|(place_label, mut leaves)| {
-                    leaves.sort_by(|a, b| {
-                        b.connected
-                            .cmp(&a.connected)
-                            .then_with(|| a.display_name.cmp(&b.display_name))
-                    });
-                    let online_count = leaves.iter().filter(|n| n.connected).count();
-                    let total_count = leaves.len();
-                    HubPlaceGroup {
-                        label: place_label,
-                        online_count,
-                        total_count,
+            let mut direct_nodes = Vec::new();
+            let mut places = Vec::new();
+            // `BTreeMap` の順 = 場所ラベルの昇順。
+            for (place_label, mut leaves) in places_map {
+                sort_hub_leaves(&mut leaves);
+                match place_label {
+                    None => direct_nodes = leaves,
+                    Some(label) => places.push(HubPlaceGroup {
+                        label,
+                        online_count: online_leaf_count(&leaves),
+                        total_count: leaves.len(),
                         nodes: leaves,
-                    }
-                })
-                .collect();
-            // Put explicit `#場所` ahead of `#未設定`.
-            places.sort_by(|a, b| {
-                (a.label == UNASSIGNED_PLACE_LABEL)
-                    .cmp(&(b.label == UNASSIGNED_PLACE_LABEL))
-                    .then_with(|| a.label.cmp(&b.label))
-            });
-            let online_count = places.iter().map(|p| p.online_count).sum();
-            let total_count = places.iter().map(|p| p.total_count).sum();
+                    }),
+                }
+            }
+            let online_count = online_leaf_count(&direct_nodes)
+                + places.iter().map(|p| p.online_count).sum::<usize>();
+            let total_count =
+                direct_nodes.len() + places.iter().map(|p| p.total_count).sum::<usize>();
             HubOrgGroup {
                 label: org_label,
                 online_count,
                 total_count,
+                direct_nodes,
                 places,
             }
         })
         .collect();
-    // Put explicit `@組織` ahead of `@未設定`.
+    // Put explicit `@handle` ahead of `@未設定`.
     orgs.sort_by(|a, b| {
         (a.label == UNASSIGNED_ORG_LABEL)
             .cmp(&(b.label == UNASSIGNED_ORG_LABEL))
@@ -1698,6 +1705,72 @@ fn render_world_tree_section(
         .into_any_element()
 }
 
+/// Hub ツリーの Machine 1 行（`@handle` 直下と `#場所` 配下で共通。違いは左の字下げだけ）。
+fn render_hub_leaf(
+    id_key: &str,
+    leaf: HubNodeLeaf,
+    indent_px: f32,
+    theme: &CreoTheme,
+) -> AnyElement {
+    let (dot_state, name_color, status_color) = if leaf.connected {
+        (
+            PresenceState::Online,
+            theme.text_primary,
+            theme.text_secondary,
+        )
+    } else {
+        (
+            PresenceState::Offline,
+            theme.text_secondary,
+            theme.text_tertiary,
+        )
+    };
+    div()
+        .id(SharedString::from(format!("hub-leaf-{id_key}")))
+        .w_full()
+        .pl(logical_px(indent_px))
+        .pr(logical_px(tokens::SPACING_XS))
+        .py(logical_px(3.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(logical_px(tokens::SPACING_XS))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .min_w_0()
+                .child(
+                    PresenceDot::new(
+                        SharedString::from(format!(
+                            "world-node-{id_key}-{}-{}",
+                            leaf.display_name, leaf.node_id
+                        )),
+                        dot_state,
+                    )
+                    .diameter(7.5),
+                )
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(to_rgba(name_color))
+                        .truncate()
+                        .child(SharedString::from(leaf.display_name)),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(logical_px(10.0))
+                .text_color(to_rgba(status_color))
+                .child(hub_node_status_label(leaf.connected)),
+        )
+        .into_any_element()
+}
+
 fn render_hub_section(shell: &VpShell, theme: &CreoTheme, cx: &mut Context<VpShell>) -> AnyElement {
     let act = &shell.ui.sidebar_state.activity;
     let (hub_tone, _hub_text) = hub_tone_and_summary(act);
@@ -1855,6 +1928,15 @@ fn render_hub_section(shell: &VpShell, theme: &CreoTheme, cx: &mut Context<VpShe
             );
 
             if org_expanded {
+                // `#場所` の見出し（SPACING_S + SPACING_XS）と左端を揃える。
+                for (node_idx, leaf) in org.direct_nodes.into_iter().enumerate() {
+                    org_block = org_block.child(render_hub_leaf(
+                        &format!("{org_idx}-direct-{node_idx}"),
+                        leaf,
+                        tokens::SPACING_S + tokens::SPACING_XS,
+                        theme,
+                    ));
+                }
                 for (place_idx, place) in org.places.into_iter().enumerate() {
                     let place_expanded = shell
                         .world_panel
@@ -1927,68 +2009,12 @@ fn render_hub_section(shell: &VpShell, theme: &CreoTheme, cx: &mut Context<VpShe
 
                     if place_expanded {
                         for (node_idx, leaf) in place.nodes.into_iter().enumerate() {
-                            let dot_state = if leaf.connected {
-                                PresenceState::Online
-                            } else {
-                                PresenceState::Offline
-                            };
-                            place_block = place_block.child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "hub-leaf-{org_idx}-{place_idx}-{node_idx}"
-                                    )))
-                                    .w_full()
-                                    .pl(logical_px(tokens::SPACING_M))
-                                    .pr(logical_px(tokens::SPACING_XS))
-                                    .py(logical_px(3.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(logical_px(tokens::SPACING_XS))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(logical_px(tokens::SPACING_XS))
-                                            .min_w_0()
-                                            .child(
-                                                PresenceDot::new(
-                                                    SharedString::from(format!(
-                                                        "world-node-{org_idx}-{place_idx}-{node_idx}-{}-{}",
-                                                        leaf.display_name, leaf.node_id
-                                                    )),
-                                                    dot_state,
-                                                )
-                                                .diameter(7.5),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(logical_px(
-                                                        tokens::TYPOGRAPHY_SIZE_XS,
-                                                    ))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(to_rgba(if leaf.connected {
-                                                        theme.text_primary
-                                                    } else {
-                                                        theme.text_secondary
-                                                    }))
-                                                    .truncate()
-                                                    .child(SharedString::from(leaf.display_name)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .text_size(logical_px(10.0))
-                                            .text_color(to_rgba(if leaf.connected {
-                                                theme.text_secondary
-                                            } else {
-                                                theme.text_tertiary
-                                            }))
-                                            .child(hub_node_status_label(leaf.connected)),
-                                    ),
-                            );
+                            place_block = place_block.child(render_hub_leaf(
+                                &format!("{org_idx}-{place_idx}-{node_idx}"),
+                                leaf,
+                                tokens::SPACING_M,
+                                theme,
+                            ));
                         }
                     }
 
@@ -2325,7 +2351,7 @@ mod tests {
                 place: "#studio".into(),
                 ..Default::default()
             },
-            // org/place 未提供のノードはホスト名から推測せず `@未設定` / `#未設定` に入る
+            // org/place 未提供のノードはホスト名から推測せず `@未設定` の直下に入る
             HubNode {
                 handle: "studio-unattributed".into(),
                 node_id: "n3".into(),
@@ -2349,11 +2375,9 @@ mod tests {
         assert!(!tree[0].places[0].nodes[1].connected);
 
         assert_eq!(tree[1].label, "@未設定");
-        assert_eq!(tree[1].places[0].label, "#未設定");
-        assert_eq!(
-            tree[1].places[0].nodes[0].display_name,
-            "studio-unattributed"
-        );
+        assert!(tree[1].places.is_empty());
+        assert_eq!(tree[1].direct_nodes.len(), 1);
+        assert_eq!(tree[1].direct_nodes[0].display_name, "studio-unattributed");
 
         let mut panel_state = WorldPanelState::default();
         assert!(panel_state.is_org_expanded("@chronista-club"));
@@ -2365,6 +2389,79 @@ mod tests {
         assert!(panel_state.is_place_expanded("@chronista-club", "#studio"));
         panel_state.toggle_place("@chronista-club", "#studio");
         assert!(!panel_state.is_place_expanded("@chronista-club", "#studio"));
+    }
+
+    fn hub_node(handle: &str, org: &str, place: &str, connected: bool) -> HubNode {
+        HubNode {
+            handle: handle.into(),
+            node_id: format!("id-{handle}"),
+            connected,
+            org: org.into(),
+            place: place.into(),
+            ..Default::default()
+        }
+    }
+
+    fn leaf_names(leaves: &[HubNodeLeaf]) -> Vec<&str> {
+        leaves.iter().map(|n| n.display_name.as_str()).collect()
+    }
+
+    #[test]
+    fn hub_tree_puts_placeless_machines_directly_under_handle() {
+        let tree = build_hub_tree(&[
+            hub_node("mako-old", "mako", "", false),
+            hub_node("mako-pro", "mako", " # ", true),
+            hub_node("mako-air", "@mako", "", true),
+            hub_node("mako-studio", "mako", "home", true),
+            hub_node("mako-mini", "mako", "#home", false),
+        ]);
+
+        assert_eq!(tree.len(), 1);
+        let mako = &tree[0];
+        assert_eq!(mako.label, "@mako");
+        // 接続中が先、同じ接続状態の中では名前順。`#` だけの place も「場所なし」。
+        assert_eq!(
+            leaf_names(&mako.direct_nodes),
+            ["mako-air", "mako-pro", "mako-old"]
+        );
+        assert_eq!(mako.places.len(), 1);
+        assert_eq!(mako.places[0].label, "#home");
+        assert_eq!(
+            leaf_names(&mako.places[0].nodes),
+            ["mako-studio", "mako-mini"]
+        );
+        assert_eq!(
+            (mako.places[0].online_count, mako.places[0].total_count),
+            (1, 2)
+        );
+        // `@handle` の件数は直下 + 場所の合算。
+        assert_eq!((mako.online_count, mako.total_count), (3, 5));
+    }
+
+    #[test]
+    fn hub_tree_keeps_explicit_places_of_an_organization_separate() {
+        let tree = build_hub_tree(&[
+            hub_node("bb-mini", "anycreative", "bb-studio", false),
+            hub_node("hq-mini", "anycreative", "anycreative-hq", true),
+        ]);
+
+        assert_eq!(tree.len(), 1);
+        let org = &tree[0];
+        assert_eq!(org.label, "@anycreative");
+        assert!(org.direct_nodes.is_empty());
+        let places: Vec<_> = org
+            .places
+            .iter()
+            .map(|p| (p.label.as_str(), leaf_names(&p.nodes)))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("#anycreative-hq", vec!["hq-mini"]),
+                ("#bb-studio", vec!["bb-mini"]),
+            ]
+        );
+        assert_eq!((org.online_count, org.total_count), (1, 2));
     }
 
     #[test]
