@@ -231,6 +231,12 @@ fn parse_midi_pins_value(value: &serde_json::Value) -> Option<[Option<ParsedPin>
     Some(out)
 }
 
+/// 書き手（`daemon/midi_pins.rs`）の出力をこの読み手が受け取れることの照合用。
+#[cfg(test)]
+pub(crate) fn pinned_addresses(value: &serde_json::Value) -> Option<[Option<String>; 8]> {
+    parse_midi_pins_value(value).map(|pins| pins.map(|pin| pin.map(|p| p.address)))
+}
+
 fn split_lane_address(address: &str) -> (String, String) {
     if let Some((repo, name)) = address.split_once("/lane/") {
         return (repo.to_string(), name.to_string());

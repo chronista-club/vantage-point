@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::event_proxy::EventLoopProxy;
+use crate::events::AppEvent;
 use crate::session_state::SessionState;
 
 const FILE_NAME: &str = "midi-pins.json";
+const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct MidiPins {
@@ -59,9 +62,79 @@ impl MidiPins {
         self.broadcast_pending = true;
     }
 
+    /// 他の書き手（daemon の `pins/set`）が書いた値を取り込む。disk へは書き戻さない。変わったら `true`。
+    pub fn apply_external(&mut self, value: Value) -> bool {
+        if self.value == value {
+            return false;
+        }
+        self.value = value;
+        true
+    }
+
+    /// 書き換えの直前に呼ぶ。ピンは 8 枠を丸ごと書くので、監視の間隔ぶん古い値から組み立てると
+    /// その間に他の書き手が入れたピンを消してしまう。
+    pub fn refresh_from_disk(&mut self) -> bool {
+        std::fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| parse_pins(&bytes))
+            .is_some_and(|value| self.apply_external(value))
+    }
+
     pub fn take_broadcast(&mut self) -> Option<&Value> {
         std::mem::take(&mut self.broadcast_pending).then_some(&self.value)
     }
+}
+
+fn parse_pins(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .filter(|v| v.is_object() || v.is_null())
+}
+
+/// file のバイト列が前回から変わったときだけ値を返す。file が無い・読めない間は、今のピンを保つため何も返さない。
+struct PinsFileWatch {
+    path: PathBuf,
+    last_bytes: Option<Vec<u8>>,
+}
+
+impl PinsFileWatch {
+    /// 前回値なしで始める。起動時の読み込みから最初の `poll` までの間の変更も拾うため。
+    fn new(dir: &Path) -> Self {
+        Self {
+            path: dir.join(FILE_NAME),
+            last_bytes: None,
+        }
+    }
+
+    fn poll(&mut self) -> Option<Value> {
+        let bytes = std::fs::read(&self.path).ok()?;
+        if self.last_bytes.as_ref() == Some(&bytes) {
+            return None;
+        }
+        let value = parse_pins(&bytes);
+        if value.is_none() {
+            tracing::warn!("{} を読めないため今のピンを保ちます", self.path.display());
+        }
+        self.last_bytes = Some(bytes);
+        value
+    }
+}
+
+/// この app 自身の書き込みも通知されるが、受け手の [`MidiPins::apply_external`] が同値として捨てる。
+pub(crate) fn spawn_watcher(rt_handle: &tokio::runtime::Handle, proxy: EventLoopProxy<AppEvent>) {
+    let mut watch = PinsFileWatch::new(&vp_paths::vp_state_dir());
+    rt_handle.spawn(async move {
+        let mut tick = tokio::time::interval(WATCH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Some(value) = watch.poll()
+                && proxy.send_event(AppEvent::MidiPinsChanged(value)).is_err()
+            {
+                return;
+            }
+        }
+    });
 }
 
 fn write_atomic(path: &Path, value: &Value) {
@@ -137,6 +210,68 @@ mod tests {
         assert_eq!(MidiPins::load_in(dir.path()).value(), &pins("#222222"));
         std::fs::remove_file(dir.path().join(FILE_NAME)).unwrap();
         assert_eq!(MidiPins::load_in(dir.path()).value(), &pins("#000000"));
+    }
+
+    #[test]
+    fn an_external_value_is_adopted_without_writing_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = MidiPins::load_in(dir.path());
+        app.set(pins("#111111"));
+        let _ = app.take_broadcast();
+
+        assert!(!app.apply_external(pins("#111111")), "同値は何もしない");
+        assert!(app.apply_external(pins("#222222")));
+        assert_eq!(app.value(), &pins("#222222"));
+        assert_eq!(app.take_broadcast(), None);
+        assert_eq!(
+            MidiPins::load_in(dir.path()).value(),
+            &pins("#111111"),
+            "disk は書き手のもの"
+        );
+    }
+
+    #[test]
+    fn an_edit_starts_from_what_another_writer_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = MidiPins::load_in(dir.path());
+        assert!(!app.refresh_from_disk(), "file が無ければ今の値のまま");
+        app.set(pins("#111111"));
+        assert!(!app.refresh_from_disk());
+
+        MidiPins::load_in(dir.path()).set(pins("#222222"));
+        assert!(app.refresh_from_disk());
+        assert_eq!(app.value(), &pins("#222222"));
+
+        std::fs::write(dir.path().join(FILE_NAME), "{broken").unwrap();
+        assert!(!app.refresh_from_disk());
+        assert_eq!(app.value(), &pins("#222222"));
+    }
+
+    #[test]
+    fn the_watch_reports_only_changed_and_readable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let mut app = MidiPins::load_in(dir.path());
+        let mut watch = PinsFileWatch::new(dir.path());
+        assert_eq!(watch.poll(), None, "file が無い");
+
+        app.set(pins("#111111"));
+        let own = watch.poll().expect("最初に見えた内容は 1 度知らせる");
+        assert!(!app.apply_external(own), "自分の書き込みは戻ってきても無視");
+        assert_eq!(watch.poll(), None);
+
+        write_atomic(&path, &pins("#222222"));
+        assert_eq!(watch.poll(), Some(pins("#222222")));
+        assert_eq!(watch.poll(), None);
+
+        for unreadable in ["{broken", "[1]"] {
+            std::fs::write(&path, unreadable).unwrap();
+            assert_eq!(watch.poll(), None);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(watch.poll(), None);
+        write_atomic(&path, &pins("#222222"));
+        assert_eq!(watch.poll(), Some(pins("#222222")));
     }
 
     #[test]

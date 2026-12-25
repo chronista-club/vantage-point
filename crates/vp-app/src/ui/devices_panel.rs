@@ -1670,6 +1670,7 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let theme = self.creo_theme(cx);
+        self.runtime.midi_pins.borrow_mut().refresh_from_disk();
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = assign_pin_slot(&current, slot, target);
         // サイドバーがホバー中でも並びを即時に反映する（lanes_panel の ✕ ボタンと同じ）
@@ -1690,6 +1691,7 @@ impl VpShell {
 
     pub(crate) fn clear_midi_pin_target(&mut self, target: &PinLaneTarget, cx: &mut Context<Self>) {
         let theme = self.creo_theme(cx);
+        self.runtime.midi_pins.borrow_mut().refresh_from_disk();
         let current = restore_pin_settings(self.runtime.midi_pins.borrow().value(), &theme);
         let next = clear_pin_slots_for_target(&current, target);
         self.lanes_panel

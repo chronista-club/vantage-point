@@ -387,6 +387,7 @@ pub struct ChatAutoScrollState {
     last_max_offset_y: Option<f32>,
     force_scroll_next_frame: bool,
     just_scrolled_to_bottom: bool,
+    was_inactive: bool,
 }
 
 impl Default for ChatAutoScrollState {
@@ -400,6 +401,7 @@ impl Default for ChatAutoScrollState {
             last_max_offset_y: None,
             force_scroll_next_frame: false,
             just_scrolled_to_bottom: false,
+            was_inactive: false,
         }
     }
 }
@@ -412,29 +414,10 @@ impl ChatAutoScrollState {
         self.force_scroll_next_frame = true;
     }
 
-    /// Reconcile `active_scroll_target` on frames where `render_chat_view` does not run:
-    /// - `None`: no Chat timeline is active (e.g. TUI session or no active lane) -> clear target
-    ///   so returning to any Chat `(lane, session)` triggers a fresh scroll-to-bottom.
-    /// - `Some((lane, session_key))`: a Chat `(lane, session)` is still active but temporarily
-    ///   hidden (e.g. Board is maximized) -> preserve scroll state if it matches the existing
-    ///   target, or clear target if the user switched lane/session while hidden.
-    pub fn sync_inactive_target(&mut self, hidden_chat_target: Option<(&str, u32)>) {
-        match hidden_chat_target {
-            None => {
-                self.active_scroll_target = None;
-            }
-            Some((lane, session_key)) => {
-                if self
-                    .active_scroll_target
-                    .as_ref()
-                    .is_some_and(|(prev_lane, prev_sess)| {
-                        prev_lane != lane || *prev_sess != session_key
-                    })
-                {
-                    self.active_scroll_target = None;
-                }
-            }
-        }
+    /// Note that this pane was not rendered this frame. Its pin state and reading position are kept;
+    /// the next [`Self::sync_frame`] only learns that the metrics it sees are from before the gap.
+    pub fn mark_inactive(&mut self) {
+        self.was_inactive = true;
     }
 
     /// Evaluate the current frame's target, timeline fingerprint, history load sequence,
@@ -469,15 +452,20 @@ impl ChatAutoScrollState {
             !target_changed && prev_item_count == 0 && fingerprint.item_count > 0;
         let forced = std::mem::take(&mut self.force_scroll_next_frame);
         let was_just_scrolled = std::mem::take(&mut self.just_scrolled_to_bottom);
+        let returned = std::mem::take(&mut self.was_inactive);
 
         let fingerprint_changed = self.last_fingerprint.is_none_or(|prev| prev != fingerprint);
 
         let mut should_scroll = false;
 
-        if target_changed || history_loaded || populated_from_empty || forced {
+        if target_changed || populated_from_empty || forced {
             self.pinned_to_bottom = true;
             should_scroll = true;
-        } else {
+        } else if self.pinned_to_bottom && (history_loaded || returned) {
+            should_scroll = true;
+        } else if !returned {
+            // On the return frame the handle still holds metrics from before the pane was hidden,
+            // so they are only re-anchored below, never read as a user scroll.
             if was_just_scrolled {
                 // Previous frame's prepaint applied `scroll_offset.y = -scroll_max.y` (distance 0).
                 // If the viewport is now away from exact bottom on a scrollable list, the user
@@ -536,7 +524,7 @@ impl ChatAutoScrollState {
         // Treat `last_offset_y` as an anchor offset so repeated sub-epsilon ScrollEvents
         // (e.g. +0.4px/frame) accumulate past `CHAT_SCROLL_EPSILON_PX` instead of drifting
         // silently without tripping `user_scrolled_up` / `user_scrolled_down`.
-        if target_changed || history_loaded || populated_from_empty || forced || should_scroll {
+        if target_changed || history_loaded || returned || should_scroll {
             self.last_offset_y = Some(clamped_offset_y);
         } else if was_just_scrolled {
             self.last_offset_y = Some(if distance_from_bottom <= CHAT_SCROLL_EPSILON_PX {
@@ -594,12 +582,12 @@ impl ChatPaneScrolls {
         self.state_mut(lane, session_key).request_scroll_to_bottom();
     }
 
-    /// このフレームで表示中（Board 最大化で一時的に隠れているものを含む）の Chat ペイン以外は
-    /// target を外し、次に表示されたとき最下部から始める。
-    pub fn sync_inactive(&mut self, keep: &[ChatPaneKey]) {
+    /// このフレームで描かない Chat ペインに印を付ける。読んでいた位置と最下部追従は保ち、
+    /// 追従中だったペインだけが次に表示されたとき最下部へ進む。
+    pub fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
         for (key, state) in &mut self.states {
-            if !keep.contains(key) {
-                state.sync_inactive_target(None);
+            if !rendered.contains(key) {
+                state.mark_inactive();
             }
         }
     }
@@ -7358,41 +7346,85 @@ mod tests {
     }
 
     #[test]
-    fn autoscroll_inactive_target_invalidation_across_tui_no_lane_and_maximized_board() {
+    fn autoscroll_return_while_pinned_scrolls_to_bottom_even_without_new_items() {
         let mut sc = ChatAutoScrollState::default();
         let fp = make_fp(50, 50, false);
-
-        // User is scrolled up on Chat (lane-a, 1).
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 2400.0);
         let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
-        let d_up = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!sc.pinned_to_bottom);
-        assert!(d_up.show_jump_to_bottom);
-
-        // Maximizing & un-maximizing Board on the SAME Chat (lane-a, 1) preserves scroll state.
-        sc.sync_inactive_target(Some(("lane-a", 1)));
-        let d_same = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!sc.pinned_to_bottom);
-        assert!(!d_same.scroll_to_bottom);
-        assert!(d_same.show_jump_to_bottom);
-
-        // Switching to a TUI lane/session or no-active-lane clears target so returning re-pins.
-        sc.sync_inactive_target(None);
-        let d_return_tui = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
         assert!(sc.pinned_to_bottom);
-        assert!(d_return_tui.scroll_to_bottom);
-        assert!(!d_return_tui.show_jump_to_bottom);
 
-        // Scroll up again, maximize Board, switch to (lane-b, 1) and back to (lane-a, 1) while
-        // maximized, then un-maximize -> must re-pin and scroll to bottom!
+        // 離席中は handle の値が更新されないので、復帰フレームの値だけでは伸びたと分からない。
+        sc.mark_inactive();
+        let back = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        assert!(back.scroll_to_bottom);
+        assert!(!back.show_jump_to_bottom);
+        assert!(sc.pinned_to_bottom);
+
+        // 復帰の印は 1 度だけ効く。
+        let next = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
+        assert!(!next.scroll_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_return_while_reading_history_keeps_the_position() {
+        let mut sc = ChatAutoScrollState::default();
+        let _ = sc.sync_frame("lane-a", 1, make_fp(50, 50, false), 1, -2400.0, 2400.0);
+        let _ = sc.sync_frame("lane-a", 1, make_fp(50, 50, false), 1, -900.0, 2400.0);
+        assert!(!sc.pinned_to_bottom);
+
+        // 離席中に新着と履歴の再読込が来ても、読んでいた位置のまま「最新へ」を出す。
+        sc.mark_inactive();
+        sc.mark_inactive();
+        let fp = make_fp(60, 60, false);
+        let back = sc.sync_frame("lane-a", 1, fp, 2, -900.0, 2400.0);
+        assert!(!back.scroll_to_bottom);
+        assert!(back.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // 次のフレームで実寸（伸びた後の max）に変わっても引き戻さない。
+        let settled = sc.sync_frame("lane-a", 1, fp, 2, -900.0, 3600.0);
+        assert!(!settled.scroll_to_bottom);
+        assert!(settled.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // 自分で最下部まで戻れば追従を再開する。
+        let _ = sc.sync_frame("lane-a", 1, fp, 2, -3600.0, 3600.0);
+        assert!(sc.pinned_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_return_reanchors_so_remount_metrics_are_not_read_as_user_scroll() {
+        // 復帰フレームの値が離席前と違っても、下スクロール（48px 帯での再 pin）と読まない。
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(50, 50, false);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -1000.0, 1000.0);
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, -900.0, 1000.0);
+        assert!(!sc.pinned_to_bottom);
+        sc.mark_inactive();
+        let back = sc.sync_frame("lane-a", 1, fp, 1, -970.0, 1000.0);
+        assert!(!back.scroll_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+        let next = sc.sync_frame("lane-a", 1, fp, 1, -970.0, 1000.0);
+        assert!(!next.scroll_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // max が一時的に 0 でも「スクロール不要」と読んで追従へ戻さない。
+        sc.mark_inactive();
+        let _ = sc.sync_frame("lane-a", 1, fp, 1, 0.0, 0.0);
+        assert!(!sc.pinned_to_bottom);
+    }
+
+    #[test]
+    fn autoscroll_request_while_hidden_wins_over_the_kept_position() {
+        let mut sc = ChatAutoScrollState::default();
+        let fp = make_fp(50, 50, false);
         let _ = sc.sync_frame("lane-a", 1, fp, 1, -2400.0, 2400.0);
         let _ = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!sc.pinned_to_bottom);
-        sc.sync_inactive_target(Some(("lane-b", 1)));
-        sc.sync_inactive_target(Some(("lane-a", 1)));
-        let d_return_board = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        sc.mark_inactive();
+        sc.request_scroll_to_bottom();
+        let back = sc.sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
+        assert!(back.scroll_to_bottom);
         assert!(sc.pinned_to_bottom);
-        assert!(d_return_board.scroll_to_bottom);
-        assert!(!d_return_board.show_jump_to_bottom);
     }
 
     #[test]
@@ -7417,11 +7449,18 @@ mod tests {
         assert!(d2.show_jump_to_bottom);
         assert!(!sc.pinned_to_bottom);
 
-        // A subsequent replay_end / codex_history reload re-pins and scrolls to bottom.
+        // A replay_end / codex_history reload must not yank a user who is reading history.
         let fp510 = make_fp(510, 510, false);
         let d3 = sc.sync_frame("lane-a", 1, fp510, 1, -1000.0, 5000.0);
-        assert!(d3.scroll_to_bottom);
-        assert!(!d3.show_jump_to_bottom);
+        assert!(!d3.scroll_to_bottom);
+        assert!(d3.show_jump_to_bottom);
+        assert!(!sc.pinned_to_bottom);
+
+        // The same reload while pinned scrolls to bottom.
+        let _ = sc.sync_frame("lane-a", 1, fp510, 1, -5000.0, 5000.0);
+        assert!(sc.pinned_to_bottom);
+        let d4 = sc.sync_frame("lane-a", 1, fp510, 2, -5000.0, 5000.0);
+        assert!(d4.scroll_to_bottom);
         assert!(sc.pinned_to_bottom);
     }
 
@@ -7879,27 +7918,31 @@ mod tests {
     }
 
     #[test]
-    fn chat_pane_scrolls_sync_inactive_preserves_kept_panes_and_resets_hidden_ones() {
+    fn chat_pane_scrolls_sync_inactive_keeps_each_hidden_pane_as_it_was_left() {
         let fp = ChatTimelineFingerprint {
             item_count: 10,
             ..ChatTimelineFingerprint::default()
         };
         let mut scrolls = ChatPaneScrolls::default();
-        for key in [1, 2] {
+        for key in [1, 2, 3] {
             let st = scrolls.state_mut("lane-a", key);
             let _ = st.sync_frame("lane-a", key, fp, 1, -2400.0, 2400.0);
-            let _ = st.sync_frame("lane-a", key, fp, 1, -200.0, 2400.0);
+            // pane 3 だけ最下部に留まる
+            let offset = if key == 3 { -2400.0 } else { -200.0 };
+            let _ = st.sync_frame("lane-a", key, fp, 1, offset, 2400.0);
         }
-        // pane 1 は表示中（Board 最大化で一時的に隠れているだけ）、pane 2 は隠した
         scrolls.sync_inactive(&[("lane-a".to_string(), 1)]);
-        let kept = scrolls
-            .state_mut("lane-a", 1)
-            .sync_frame("lane-a", 1, fp, 1, -200.0, 2400.0);
-        assert!(!kept.scroll_to_bottom);
-        let returned = scrolls
-            .state_mut("lane-a", 2)
-            .sync_frame("lane-a", 2, fp, 1, -200.0, 2400.0);
-        assert!(returned.scroll_to_bottom);
+        let mut frame = |key: u32, offset: f32| {
+            scrolls
+                .state_mut("lane-a", key)
+                .sync_frame("lane-a", key, fp, 1, offset, 2400.0)
+        };
+        let visible = frame(1, -200.0);
+        assert!(!visible.scroll_to_bottom && visible.show_jump_to_bottom);
+        let reading = frame(2, -200.0);
+        assert!(!reading.scroll_to_bottom && reading.show_jump_to_bottom);
+        let following = frame(3, -2400.0);
+        assert!(following.scroll_to_bottom && !following.show_jump_to_bottom);
     }
 
     #[test]

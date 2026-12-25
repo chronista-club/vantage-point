@@ -71,7 +71,7 @@ impl Pins {
     }
 }
 
-fn valid_pins(value: &Value) -> bool {
+pub(crate) fn valid_pins(value: &Value) -> bool {
     if value.is_null() {
         return true;
     }

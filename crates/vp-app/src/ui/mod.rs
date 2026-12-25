@@ -955,6 +955,20 @@ impl VpShell {
                 AppEvent::BoardReadResult { .. } => {
                     self.board_ui.selected_item_by_lane.clear();
                 }
+                AppEvent::MidiPinsChanged(value) => {
+                    // LED と再描画は batch の終わりの `sync_midi_feedback` / `cx.notify` が反映する
+                    if self
+                        .runtime
+                        .midi_pins
+                        .borrow_mut()
+                        .apply_external(value.clone())
+                    {
+                        self.lanes_panel
+                            .spatial
+                            .borrow_mut()
+                            .refresh_processings_order();
+                    }
+                }
                 AppEvent::DeviceEvent { payload } => {
                     let kind = payload.get("kind").and_then(|v| v.as_str());
                     if kind == Some("gears") {
