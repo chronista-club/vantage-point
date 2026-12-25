@@ -316,6 +316,7 @@ async fn adopt_lightweight_sub_inner(
             let prewritten = crate::lane::session_registry::exists(&addr.repo, lane_label)
                 .then(|| crate::lane::session_registry::load(&addr.repo, lane_label, &agent))
                 .and_then(|reg| reg.sessions.into_iter().find(|s| s.key == reg.root))
+                .filter(|root| root.conversation.is_none())
                 .and_then(|root| root.settings?.claude()?.model.clone());
             seed_unstarted_root(addr, &agent, prewritten.as_deref())?;
         }
@@ -375,14 +376,20 @@ fn seed_unstarted_root(
     use crate::lane::session_registry as registry;
     let lane_label = crate::repo::agent_spawner::lane_label(addr);
     let reg = registry::load(&addr.repo, lane_label, agent);
-    // 同じ名前の前の lane の会話が残っていれば、それは続きなので変えない。
-    let Some(root) = reg
-        .sessions
-        .iter()
-        .find(|s| s.key == reg.root && s.conversation.is_none())
-    else {
+    let Some(root) = reg.sessions.iter().find(|s| s.key == reg.root) else {
         return Ok(());
     };
+    // 会話が残っていれば続きなので、名指しの model だけを当てる。
+    if root.conversation.is_some() {
+        return match explicit_model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(model) => {
+                registry::set_model(&addr.repo, lane_label, agent, root.key, Some(model))
+                    .map(|_| ())
+                    .map_err(|e| format!("model を保存できません（addr={addr}）: {e}"))
+            }
+            None => Ok(()),
+        };
+    }
     let seed =
         crate::conversation::engine_profile::seed_for_new_session(&root.agent, explicit_model);
     registry::apply_seed(&addr.repo, lane_label, agent, root.key, seed)
@@ -627,6 +634,15 @@ async fn create_sub_seeded(
     // 分岐した会話は、分岐元の設定を引き継ぐ（既定プロファイルで上書きしない）。
     let prepared = match seed {
         Some(seed) => seed_forked_session(&addr, &agent, &cwd, seed).await,
+        // 新しい worktree は新しい会話で始める。同じ名前の前の lane の台帳は、`git worktree remove` では消えない。
+        None if was_lane_cloned => crate::lane::session_registry::reset_to_single(
+            &addr.repo,
+            crate::repo::agent_spawner::lane_label(&addr),
+            &agent,
+            crate::lane::session_registry::default_mode_for_agent(&agent),
+            crate::conversation::engine_profile::seed_for_new_session(&agent, req.model.as_deref()),
+        )
+        .map_err(|e| format!("初期設定を保存できないため lane を起動しません（addr={addr}）: {e}")),
         None => seed_unstarted_root(&addr, &agent, req.model.as_deref()),
     };
     if let Err(e) = prepared {
@@ -1659,6 +1675,96 @@ mod core_tests {
         assert!(
             !state.lane_pool.read().await.contains(&addr),
             "権限の指定を失った lane を残さない"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spoken_leftover_neither_blocks_a_new_sub_nor_loses_a_continued_one() {
+        use crate::lane::session_registry as registry;
+        let _state_dir = crate::test_env::state_dir_async().await;
+        crate::settings_file::set_for_test(
+            "engine-profiles {\n    profile engine=claude effort=high mode=plan\n}\n",
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("vptest-leftover");
+        std::fs::create_dir_all(repo.join(".vp")).unwrap();
+        for args in [
+            &["init", "-q", "-b", "nightly"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            crate::lane::commands::run_git_in(&repo, args).unwrap();
+        }
+        std::fs::write(repo.join(".vp.kdl"), "base-ref \"nightly\"\n").unwrap();
+        let state =
+            crate::repo::state::build_test_app_state_with(&repo.to_string_lossy(), None).await;
+        let old = "11111111-1111-1111-1111-111111111111";
+        let request = |name: &str| CreateLaneReq {
+            model: Some("sonnet".into()),
+            ..build_create_lane_req(
+                name,
+                &crate::lane::config::default_branch_for(name),
+                "claude",
+            )
+        };
+        let root = |name: &str| {
+            let reg = registry::load(&state.repo_name, name, "claude");
+            assert_eq!(reg.sessions.len(), 1);
+            reg.sessions.into_iter().next().unwrap()
+        };
+        for name in ["fresh", "kept"] {
+            registry::reset_to_single(
+                &state.repo_name,
+                name,
+                "claude",
+                registry::SessionMode::Gui,
+                Default::default(),
+            )
+            .unwrap();
+            registry::set_conversation(&state.repo_name, name, "claude", 1, Some(old)).unwrap();
+        }
+
+        create_sub_orchestrated(&state, request("fresh"))
+            .await
+            .expect("作れる");
+        let entry = root("fresh");
+        assert_eq!(
+            entry.conversation, None,
+            "新しい worktree は新しい会話で始める"
+        );
+        assert_eq!(entry.permission_mode.as_deref(), Some("plan"));
+        assert_eq!(
+            serde_json::to_value(entry.settings).unwrap(),
+            serde_json::json!({"claude": {"model": "sonnet", "effort": "high"}})
+        );
+
+        let cwd = tmp.path().join("kept");
+        std::fs::create_dir_all(&cwd).unwrap();
+        create_sub_orchestrated(
+            &state,
+            CreateLaneReq {
+                cwd: Some(cwd.to_string_lossy().into()),
+                ..request("kept")
+            },
+        )
+        .await
+        .expect("作れる");
+        let entry = root("kept");
+        assert_eq!(entry.conversation.as_deref(), Some(old), "続きは会話を保つ");
+        assert_eq!(entry.permission_mode, None);
+        assert_eq!(
+            serde_json::to_value(entry.settings).unwrap(),
+            serde_json::json!({"claude": {"model": "sonnet"}}),
+            "名指しの model は続きにも当てる"
         );
     }
 

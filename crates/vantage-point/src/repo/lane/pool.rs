@@ -1808,30 +1808,42 @@ impl LanePool {
     ) -> anyhow::Result<()> {
         let resolved = self.resolve_chat_session(addr, session)?;
         let key = resolved.key;
-        // 控えた値は次の起動引数になるので、語彙に無い値は送る前に断る。
-        if let Some(kind @ (EngineKind::Claude | EngineKind::Vpcode)) =
+        let slot = self.chat_slot(addr, Some(key))?;
+        let Some(kind @ (EngineKind::Claude | EngineKind::Vpcode)) =
             EngineKind::from_agent(&resolved.agent)
-        {
-            anyhow::ensure!(
-                crate::conversation::engine_profile::is_valid_mode(kind, mode),
-                "{} の permission mode が不正です: {mode:?}",
-                resolved.agent
-            );
-        }
-        self.chat_slot(addr, Some(key))?
-            .host
-            .set_permission_mode(mode)
-            .await?;
+        else {
+            return slot.host.set_permission_mode(mode).await;
+        };
+        // 控えた値は次の起動引数になるので、語彙に無い値は送る前に断る。
+        anyhow::ensure!(
+            crate::conversation::engine_profile::is_valid_mode(kind, mode),
+            "{} の permission mode が不正です: {mode:?}",
+            resolved.agent
+        );
         // engine は休眠から戻る時に作り直されるので、選んだ mode を控えて同じ mode で起こす。
+        // 先に控える: 控えられないまま切り替えると、戻った時に前の（緩いかもしれない）mode で動く。
         let default_agent = self.lanes.get(addr).map_or("", |info| &info.agent);
-        if let Err(e) = session_registry::set_permission_mode(
-            &addr.repo,
-            crate::repo::agent_spawner::lane_label(addr),
-            default_agent,
-            key,
-            Some(mode),
-        ) {
-            tracing::warn!("permission mode の永続失敗（addr={addr}, session={key}）: {e}");
+        let save = |mode: Option<&str>| {
+            session_registry::set_permission_mode(
+                &addr.repo,
+                crate::repo::agent_spawner::lane_label(addr),
+                default_agent,
+                key,
+                mode,
+            )
+        };
+        save(Some(mode)).map_err(|e| {
+            anyhow::anyhow!(
+                "permission mode を保存できないため変更しません（addr={addr}, session={key}）: {e}"
+            )
+        })?;
+        if let Err(e) = slot.host.set_permission_mode(mode).await {
+            if let Err(undo) = save(resolved.permission_mode.as_deref()) {
+                tracing::warn!(
+                    "permission mode の巻き戻しに失敗（addr={addr}, session={key}）: {undo}"
+                );
+            }
+            return Err(e);
         }
         Ok(())
     }

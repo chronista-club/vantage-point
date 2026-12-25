@@ -1076,6 +1076,39 @@ async fn permission_mode_survives_the_engine_and_later_setting_changes() {
 }
 
 #[tokio::test]
+async fn a_permission_mode_that_cannot_be_saved_is_not_applied() {
+    let rig = Rig::new("permfail").await;
+    rig.start().await;
+    let sessions = crate::config::vp_state_dir().join("conversation_sessions");
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = rig
+        .try_call(
+            "conversation_set_permission_mode",
+            json!({"session": 1, "mode": "plan"}),
+        )
+        .await;
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "保存できなければ成功と返さない");
+    // 先に頼んだものが届いていれば、後の要求より前に stdin に載っている。
+    rig.call(
+        "conversation_set_permission_mode",
+        json!({"session": 1, "mode": "auto"}),
+    )
+    .await;
+    rig.until("mode の要求", |r| {
+        !r.requests("set_permission_mode").is_empty()
+    })
+    .await;
+    let sent: Vec<Value> = rig
+        .requests("set_permission_mode")
+        .into_iter()
+        .map(|r| r["mode"].clone())
+        .collect();
+    assert_eq!(sent, [json!("auto")]);
+    assert_eq!(rig.entry().permission_mode.as_deref(), Some("auto"));
+}
+
+#[tokio::test]
 async fn output_style_switches_live_and_returns_to_the_inherited_one() {
     let rig = Rig::new("style").await;
     rig.start().await;

@@ -407,11 +407,19 @@ impl SettingsFile {
 
     /// `engine` の既定プロファイル。旧 `default-lane model=` は、既定 agent の model が未指定の時だけ使う。
     pub fn engine_profile(&self, engine: &str) -> EngineProfile {
-        let mut profile = self
-            .engine_profiles
-            .iter()
-            .flat_map(|p| &p.profiles)
-            .find(|p| p.is_for(engine))
+        let rows = || {
+            self.engine_profiles
+                .iter()
+                .flat_map(|p| &p.profiles)
+                .filter(|p| p.is_for(engine))
+        };
+        if rows().count() > 1 {
+            tracing::warn!(
+                "settings.kdl の engine-profiles に {engine} の行が複数あります。最初の行だけを使います"
+            );
+        }
+        let mut profile = rows()
+            .next()
             .map(EngineProfile::without_blanks)
             .unwrap_or_default();
         profile.engine = Some(engine.to_string());
@@ -542,7 +550,7 @@ const HEADER: &str = "\
 //   }
 //
 // engine-profiles は、新しく作る lane / session の初期設定です（動いている session は変わりません）。
-// 書かなかった項目は engine の既定に従います。mode は Chat の Mode / Permission と同じ値です。
+// 1 つの engine は 1 行に書きます（2 行目からは無視します）。書かなかった項目は engine の既定に従います。mode は Chat の Mode / Permission と同じ値です。
 //   engine-profiles {
 //       profile engine=claude model=opus effort=high mode=plan
 //       profile engine=agy mode=accept-edits

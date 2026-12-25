@@ -742,10 +742,20 @@ impl AcpConfigHandle {
             .set_config(config_id, value)
             .await
             .map(|options| {
+                let options: Vec<AcpConfigOption> = options.into_iter().map(Into::into).collect();
                 if config_id == "mode" {
-                    *self.unverified_mode.lock().unwrap() = None;
+                    let mut unverified = self.unverified_mode.lock().unwrap();
+                    let applied = options
+                        .iter()
+                        .any(|o| o.id == "mode" && o.current_value == value);
+                    // 成功と返っても切り替わっていないことがある。止めている間は、選び直した値で待つ。
+                    if applied {
+                        *unverified = None;
+                    } else if unverified.is_some() {
+                        *unverified = Some(value.to_string());
+                    }
                 }
-                options.into_iter().map(Into::into).collect()
+                options
             })
             .map_err(|e| format!("{}: {e}", self.engine.name()))
     }
@@ -874,6 +884,11 @@ mod tests {
             ignore_config: true,
             ..Script::default()
         });
+        host.config_handle().set("mode", "plan").await.unwrap();
+        host.config_handle()
+            .check_mode()
+            .await
+            .expect_err("成功と返っても、現在値が変わっていなければ止めたまま");
         let handle = host.config_handle();
         handle.check_mode().await.unwrap_err();
         handle.set("mode", "default").await.unwrap();
