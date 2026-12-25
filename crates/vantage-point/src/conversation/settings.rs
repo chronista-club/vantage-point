@@ -72,6 +72,20 @@ impl EngineSettings {
         }
     }
 
+    /// model の軸だけを替える。model 単独の指定を受けない engine は `None`。
+    pub fn with_model(&self, model: &str) -> Option<Self> {
+        let mut next = self.clone();
+        let model = model.to_string();
+        match &mut next {
+            Self::Claude(s) => s.model = Some(model),
+            Self::Vpcode(s) => s.model = model,
+            Self::Agy(s) => s.model = Some(model),
+            Self::Muse(s) => s.model = Some(model),
+            Self::Codex(_) | Self::Grok(_) | Self::Bokka(_) => return None,
+        }
+        Some(next)
+    }
+
     pub fn claude(&self) -> Option<&ClaudeSettings> {
         match self {
             Self::Claude(s) => Some(s),

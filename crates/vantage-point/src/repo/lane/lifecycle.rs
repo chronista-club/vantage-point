@@ -379,16 +379,22 @@ fn seed_unstarted_root(
     let Some(root) = reg.sessions.iter().find(|s| s.key == reg.root) else {
         return Ok(());
     };
-    // 会話が残っていれば続きなので、名指しの model だけを当てる。
+    // 会話が残っていれば続きなので、名指しの model の軸だけを替える。ほかの軸（特に権限の mode）は残す。
     if root.conversation.is_some() {
-        return match explicit_model.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(model) => {
-                registry::set_model(&addr.repo, lane_label, agent, root.key, Some(model))
-                    .map(|_| ())
-                    .map_err(|e| format!("model を保存できません（addr={addr}）: {e}"))
-            }
-            None => Ok(()),
+        let kind = crate::conversation::EngineKind::from_agent(&root.agent)
+            .filter(|_| root.agent == agent);
+        let model = explicit_model.map(str::trim).filter(|m| !m.is_empty());
+        let (Some(kind), Some(model)) = (kind, model) else {
+            return Ok(());
         };
+        return registry::update_settings(&addr.repo, lane_label, agent, root.key, |current| {
+            current
+                .and_then(|s| s.with_model(model))
+                .or_else(|| crate::conversation::EngineSettings::from_model(kind, model.into()))
+                .or_else(|| current.cloned())
+        })
+        .map(|_| ())
+        .map_err(|e| format!("model を保存できません（addr={addr}）: {e}"));
     }
     let seed =
         crate::conversation::engine_profile::seed_for_new_session(&root.agent, explicit_model);
@@ -1676,6 +1682,60 @@ mod core_tests {
             !state.lane_pool.read().await.contains(&addr),
             "権限の指定を失った lane を残さない"
         );
+    }
+
+    #[tokio::test]
+    async fn naming_a_model_for_a_continued_root_keeps_its_other_axes() {
+        use crate::lane::session_registry as registry;
+        let _state_dir = crate::test_env::state_dir_async().await;
+        let repo = "vptest-continued";
+        let continued = |lane: &str, agent: &str, settings: serde_json::Value, id: &str| {
+            registry::reset_to_single(
+                repo,
+                lane,
+                agent,
+                registry::SessionMode::Gui,
+                crate::conversation::SessionSeed {
+                    settings: Some(serde_json::from_value(settings).unwrap()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(registry::set_conversation(repo, lane, agent, 1, Some(id)).unwrap());
+        };
+        let saved = |lane: &str| {
+            let root = registry::load(repo, lane, "claude").sessions.remove(0);
+            serde_json::to_value(root.settings).unwrap()
+        };
+        let claude_id = "11111111-1111-1111-1111-111111111111";
+        continued(
+            "c",
+            "claude",
+            serde_json::json!({"claude": {"model": "opus", "effort": "high", "output_style": "Concise"}}),
+            claude_id,
+        );
+        seed_unstarted_root(&LaneAddress::sub(repo, "c"), "claude", Some("sonnet")).unwrap();
+        assert_eq!(
+            saved("c"),
+            serde_json::json!({"claude": {"model": "sonnet", "effort": "high", "output_style": "Concise"}})
+        );
+
+        continued(
+            "a",
+            "agy",
+            serde_json::json!({"agy": {"model": "x", "thought_level": "high", "mode": "plan"}}),
+            "conv-1",
+        );
+        seed_unstarted_root(&LaneAddress::sub(repo, "a"), "agy", Some("y")).unwrap();
+        assert_eq!(
+            saved("a"),
+            serde_json::json!({"agy": {"model": "y", "thought_level": "high", "mode": "plan"}}),
+            "権限の指定を失わない"
+        );
+
+        let before = saved("c");
+        seed_unstarted_root(&LaneAddress::sub(repo, "c"), "agy", Some("gemini")).unwrap();
+        assert_eq!(saved("c"), before, "別の engine の model を当てない");
     }
 
     #[tokio::test]
