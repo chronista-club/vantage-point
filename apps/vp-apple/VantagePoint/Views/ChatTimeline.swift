@@ -10,7 +10,7 @@ struct ChatTimeline: View {
     /// 本人が上へ戻って読んでいる間は、新しい応答で画面を動かさない。
     @State private var follows: Bool
     @State private var isAtBottom = false
-    /// 画面の上端にかかっている行と、その中の位置。スクロールのたびに変わるので、描画には使わない。
+    /// 画面の上端にかかっている行と、その位置。スクロールのたびに変わるので、描画には使わない。
     @State private var top = TopRow()
     /// 前の読み位置へ戻している間は、途中で末尾が見えても、追いついたとみなさない。
     @State private var isRestoring: Bool
@@ -20,6 +20,7 @@ struct ChatTimeline: View {
     @State private var restoring: Task<Void, Never>?
 
     private static let bottom = "bottom"
+    private nonisolated static let spacing: CGFloat = 12
 
     init(target: ConversationTarget, memory: ScrollMemory) {
         self.target = target
@@ -32,25 +33,20 @@ struct ChatTimeline: View {
     var body: some View {
         // 閉じていく間に、選び直された別の会話を描かない（その見え方で、この会話の読み位置を書き換えてしまう）。
         let conversation = store.conversation(for: target) ?? ConversationState()
+        let first = conversation.plan.isEmpty ? conversation.timeline.first?.id : ConversationState.planRow
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if !conversation.plan.isEmpty { PlanCard(entries: conversation.plan).id("plan") }
+                LazyVStack(alignment: .leading, spacing: Self.spacing) {
+                    if !conversation.plan.isEmpty { tracked(ConversationState.planRow, isFirst: true) { PlanCard(entries: conversation.plan) } }
                     ForEach(conversation.timeline) { segment in
-                        Group {
+                        tracked(segment.id, isFirst: segment.id == first) {
                             switch segment {
                             case .single(let item): ChatItemView(item: item)
                             case .group(let group): ActivityGroupView(group: group)
                             }
                         }
-                        .onGeometryChange(for: CGFloat?.self) { Self.anchorY(of: $0) } action: { y in
-                            guard let y else { return }
-                            (top.id, top.y) = (segment.id, y)
-                            remember()
-                        }
-                        .id(segment.id)
                     }
-                    ForEach(conversation.codexInteractions) { CodexCard(request: $0).id($0.id) }
+                    ForEach(conversation.codexInteractions) { request in tracked(request.id, isFirst: false) { CodexCard(request: request) } }
                     if store.isWaitingWithoutCard {
                         Label("この lane は返事を待っています。ここを開く前に出た質問は届かないため、Mac で回答してください。", systemImage: "hand.raised")
                             .creoText(.bodyHelper).foregroundStyle(theme.semanticWarningText)
@@ -101,15 +97,42 @@ struct ChatTimeline: View {
         }
     }
 
+    /// 画面の上端にかかっている間、その位置を覚える行。
+    private func tracked(_ id: String, isFirst: Bool, @ViewBuilder _ row: () -> some View) -> some View {
+        row()
+            .onGeometryChange(for: TopRow.Place?.self) { TopRow.Place($0, isFirst: isFirst) } action: { place in
+                guard let place else { return }
+                (top.id, top.place) = (id, place)
+                remember()
+            }
+            .id(id)
+    }
+
+    /// 覚えた位置へ戻す。離れている間に行の高さが変わっていたら、行を画面に出して今の高さを測り、もう一度合わせる。
     private func restore(_ memory: ScrollMemory, _ proxy: ScrollViewProxy) {
         isRestoring = true
-        if let anchor = memory.anchorID { jump(proxy, to: anchor, anchor: UnitPoint(x: 0.5, y: memory.anchorY)) }
+        if let anchor = memory.anchorID { place(proxy, anchor, memory.anchorOffset, room: memory.anchorRoom) }
         restoring?.cancel()
         restoring = Task {
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            do {
+                try await Task.sleep(for: .milliseconds(50))
+                if let anchor = memory.anchorID, top.id != anchor || abs(top.place.offset - memory.anchorOffset) > 2 {
+                    jump(proxy, to: anchor, anchor: .top)
+                    try await Task.sleep(for: .milliseconds(50))
+                    // 縮んでいたら、行の終わりまでにする。
+                    if top.id == anchor { place(proxy, anchor, min(memory.anchorOffset, top.place.height), room: top.place.room) }
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            } catch { return }
             isRestoring = false
             isPlaced = true
         }
+    }
+
+    /// 行の上端を、画面の上端より `offset` だけ上に置く。
+    /// `scrollTo` は行の上端を「割合 ×（画面の高さ − 行の高さ）」に置くので、そこから割合を求める。
+    private func place(_ proxy: ScrollViewProxy, _ id: String, _ offset: CGFloat, room: CGFloat) {
+        jump(proxy, to: id, anchor: abs(room) < 1 ? .top : UnitPoint(x: 0.5, y: -offset / room))
     }
 
     private func latestPill(_ proxy: ScrollViewProxy) -> some View {
@@ -138,20 +161,30 @@ struct ChatTimeline: View {
     private func remember() {
         // 戻している途中の位置で、覚えていた位置を上書きしない。
         guard !isRestoring else { return }
-        store.rememberScroll(follows ? ScrollMemory() : ScrollMemory(followsBottom: false, anchorID: top.id, anchorY: top.y), for: target)
+        store.rememberScroll(follows ? ScrollMemory() : ScrollMemory(followsBottom: false, anchorID: top.id, anchorOffset: top.place.offset, anchorRoom: top.place.room), for: target)
     }
 
     private final class TopRow {
-        var id: String?
-        var y: CGFloat = 0
-    }
+        struct Place: Equatable {
+            /// 行の上端から、画面の上端までの距離。
+            var offset: CGFloat = 0
+            var height: CGFloat = 0
+            /// 画面の高さと行の高さの差。
+            var room: CGFloat = 0
 
-    /// 画面の上端にかかっている行だけ、`scrollTo` で同じ見え方に戻せる割合を返す。
-    /// `scrollTo` は行の上端を「割合 ×（画面の高さ − 行の高さ）」に置く。
-    private nonisolated static func anchorY(of geometry: GeometryProxy) -> CGFloat? {
-        guard let visible = geometry.bounds(of: .scrollView), visible.minY < geometry.size.height + 12, visible.minY >= 0 else { return nil }
-        let room = visible.height - geometry.size.height
-        return abs(room) < 1 ? 0 : -visible.minY / room
+            init() {}
+
+            /// 画面の上端にかかっている行（下の行との隙間も含む）だけが値を持つ。先頭の行は、上の余白が見えている間も持つ。
+            init?(_ geometry: GeometryProxy, isFirst: Bool) {
+                guard let visible = geometry.bounds(of: .scrollView),
+                      visible.minY >= -1 || isFirst, visible.minY < geometry.size.height + ChatTimeline.spacing - 1 else { return nil }
+                (offset, height) = (visible.minY, geometry.size.height)
+                room = visible.height - height
+            }
+        }
+
+        var id: String?
+        var place = Place()
     }
 }
 

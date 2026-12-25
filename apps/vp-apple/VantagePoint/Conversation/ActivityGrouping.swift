@@ -77,10 +77,14 @@ extension ConversationState {
 }
 
 extension ConversationState {
+    static let planRow = "plan"
+
     /// 履歴で差し替える前の行が、今はどの行か。`isSame` が false なら、その行は無くなっていて、次に残った行を返す。
     ///
     /// id は並び順の番号なので、履歴に載らない回答済みのカードや、長い会話で切り落とされた先頭の分だけずれる。中身で突き合わせる。
     func row(for rowID: String, in old: ConversationState) -> (id: String, isSame: Bool)? {
+        // 番号の付いていない行（計画と codex のカード）は、id がそのまま中身を指す。
+        if rowID == Self.planRow ? !plan.isEmpty : codexInteractions.contains(where: { $0.id == rowID }) { return (rowID, true) }
         guard let from = old.items.firstIndex(where: { rowID == "item-\($0.id)" || rowID == "group-\($0.id)" }) else { return nil }
         let changes = items.difference(from: old.items) { old, new in new.continues(old) }
         var removed: Set<Int> = [], inserted: Set<Int> = []

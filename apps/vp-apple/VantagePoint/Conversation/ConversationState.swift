@@ -49,6 +49,7 @@ struct ConversationState: Sendable, Equatable {
             replay = nil
             shown.fold(event, isHistory: false)
         case "permission_cancelled":
+            // 履歴には載らない、今のこと。答えられなくなったカードを押せるままにしないよう、再生の途中でも見えている方を閉じる。
             if let id = event["request_id"]?.string { shown.expirePrompts(id) }
             replay?.page.fold(event, isHistory: true)
         case "codex_interactions", "codex_requests":

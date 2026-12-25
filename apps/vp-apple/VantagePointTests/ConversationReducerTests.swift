@@ -179,7 +179,9 @@ private func state(_ events: [String]) -> ConversationState {
 
     @Test func cardsEndedDuringAReplayDoNotComeBack() {
         let end = #"{"kind":"replay_end","in_flight":false}"#
-        let cancelled = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"permission_cancelled","request_id":"q1"}"#, end])
+        var cancelled = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"permission_cancelled","request_id":"q1"}"#])
+        #expect(cancelled.isReplaying && cancelled.prompt("q1")?.phase == .expired, "取り消しは今のことなので、再生を待たずに押せなくする")
+        cancelled.apply(json(end))
         #expect(cancelled.prompt("q1") == nil)
         let exited = state([Self.ask, #"{"kind":"replay_start"}"#, #"{"kind":"engine_exited","message":""}"#, end])
         #expect(exited.prompt("q1")?.phase == .expired, "再生を捨てたので、見えていたカードは閉じた姿で残る")

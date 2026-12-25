@@ -7,8 +7,10 @@ struct ScrollMemory: Equatable {
     var followsBottom = true
     /// 上へ戻って読んでいた時に、画面の一番上にあった行。
     var anchorID: String?
-    /// その行の、縦のどの割合を画面の同じ割合に重ねるか。長い発言の途中を読んでいても、そこへ戻る。
-    var anchorY: CGFloat = 0
+    /// その行の上端から、画面の上端までの距離。長い発言の途中を読んでいても、そこへ戻る。
+    var anchorOffset: CGFloat = 0
+    /// 覚えた時の、画面の高さと行の高さの差。行の高さが変わっていなければ、1 度で同じ位置に戻せる。
+    var anchorRoom: CGFloat = 0
 }
 
 /// 履歴で差し替えた後に、読んでいた行へ戻す合図。
@@ -395,6 +397,7 @@ final class CockpitStore {
         hasFreshPins = false
         pinEpoch += 1
         pendingPinWrites = 0
+        pinQueue = nil
         slots = macSlots
         boardRequest += 1
         if let old = session { Task { await old.stop() } }
@@ -497,7 +500,7 @@ final class CockpitStore {
         guard var memory = scrolls[target], !memory.followsBottom, let anchor = memory.anchorID,
               let row = conversations[target]?.row(for: anchor, in: before) else { return }
         memory.anchorID = row.id
-        if !row.isSame { memory.anchorY = 0 }
+        if !row.isSame { memory.anchorOffset = 0 }
         scrolls[target] = memory
         scrollRequest = ScrollRequest(target: target, memory: memory)
     }

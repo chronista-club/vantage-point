@@ -3,7 +3,7 @@ import Testing
 @testable import VantagePoint
 
 /// 応答の時期をテストから決められる World。
-private actor ScriptedSession: WorldSession {
+actor ScriptedSession: WorldSession {
     nonisolated let updates: AsyncStream<WorldUpdate>
     nonisolated let sink: AsyncStream<WorldUpdate>.Continuation
     private var gate: CheckedContinuation<Void, any Error>?
@@ -233,10 +233,14 @@ private actor ScriptedSession: WorldSession {
         let (store, first) = try await opened(pins: Self.slots("a"))
         store.clearSlot(0)
         try await until { await first.isWaiting }
-        store.begin(world, ScriptedSession(pins: Self.slots("b")))
+        let second = ScriptedSession(pins: Self.slots("b"))
+        store.begin(world, second)
         try await until { store.slots == Self.slots("b") }
         try await Task.sleep(for: .milliseconds(50))
         #expect(store.slots == Self.slots("b") && store.banner == nil)
+        store.clearSlot(0)
+        try await until { await second.isWaiting }
+        #expect(await second.pinWrites == [FocusSlots()])
     }
 
     @Test func lastKnownPinsAreShownWhileConnectingAndTheOldOrderIsIgnored() async throws {
@@ -277,11 +281,11 @@ private actor ScriptedSession: WorldSession {
         func send(_ kinds: String...) { for text in kinds { session.sink.yield(.conversation(target, json(text))) } }
         send(#"{"kind":"notice","message":"履歴に無い"}"#, #"{"kind":"user_message","text":"読んでいる"}"#)
         try await until { store.conversation?.items.count == 2 }
-        store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "item-1", anchorY: 0.3), for: target)
+        store.rememberScroll(ScrollMemory(followsBottom: false, anchorID: "item-1", anchorOffset: 0.3), for: target)
         send(#"{"kind":"replay_start"}"#, #"{"kind":"user_message","text":"読んでいる"}"#, #"{"kind":"replay_end","in_flight":false}"#)
         try await until { store.scrollRequest != nil }
         #expect(store.scrollRequest?.target == target && store.scrollRequest?.memory == store.scrollMemory(target))
-        #expect(store.scrollMemory(target) == ScrollMemory(followsBottom: false, anchorID: "item-0", anchorY: 0.3))
+        #expect(store.scrollMemory(target) == ScrollMemory(followsBottom: false, anchorID: "item-0", anchorOffset: 0.3))
     }
 
     @Test func replayWithoutAnEndDoesNotFreezeTheScreen() async throws {
