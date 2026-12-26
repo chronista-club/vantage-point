@@ -2118,6 +2118,65 @@ mod tests {
         );
     }
 
+    /// 実 CLI が出した候補が、送信で取り下げられるまで出ている。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、数 turn）"]
+    async fn real_cli_offers_a_prompt_suggestion() {
+        use std::time::Duration;
+
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let suggestions = host.prompt_suggestions();
+        let mut offers = suggestions.subscribe();
+        let mut offered = None;
+        // 会話の始めの turn には届かないので、届くまで数 turn 回す。
+        for prompt in [
+            "Create a.txt containing hello, then tell me in one sentence.",
+            "Now change it to world.",
+            "Now add a second line foo.",
+            "Read a.txt.",
+            "Delete the second line.",
+        ] {
+            let mut rx = host.subscribe();
+            host.submit(prompt).await.expect("submit");
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await.expect("event"),
+                    ConversationEvent::TurnCompleted { .. }
+                ) {}
+            })
+            .await
+            .expect("TurnCompleted");
+            let _ = tokio::time::timeout(Duration::from_secs(5), offers.changed()).await;
+            offered = offers.borrow_and_update().text();
+            if offered.is_some() {
+                break;
+            }
+        }
+        println!("offered: {offered:?}");
+        assert!(offered.is_some(), "候補が届かない");
+        host.submit("Reply with exactly: PONG")
+            .await
+            .expect("submit");
+        assert_eq!(suggestions.current(), None, "送信で取り下げる");
+        host.stop().await.ok();
+    }
+
     #[tokio::test]
     #[ignore = "requires claude CLI + subscription"]
     async fn conversation_host_question_roundtrip() {

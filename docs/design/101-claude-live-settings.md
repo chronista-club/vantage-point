@@ -205,7 +205,7 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 |---|---|
 | 届く時 | `result` の約 0.9〜1.3 秒後。**毎 turn ではない**（新しい会話の 1〜2 turn 目には届かなかった） |
 | 生成中に次の発話を送る | 前の turn の候補は届かず、次の turn の後に新しい候補が届いた |
-| 未対応の CLI | 知らない option として起動に失敗する。host の起動時に一度だけ調べ、対応する時だけ渡す |
+| 未対応の CLI | 知らない option として起動に失敗する。daemon ごとに最初の host 起動で 1 回だけ調べ、対応する時だけ渡す |
 
 - **運び方**: 共有語彙（`vendor/agent-chat`）には足さず、`RepoMessage::PromptSuggestion` で会話と同じ topic に流す。
   `suggestion` の `null` は取り下げ。`event` を持たないので、知らない client は読み飛ばす。会話の活動・進捗・turn の状態・
