@@ -2,15 +2,17 @@
 //!
 //! ```text
 //! <vp_data_dir>/bokka/companions/<id>/
-//!   bokka.kdl    名前・頭脳・色・enabled・mixin 予約枠
+//!   bokka.kdl    名前・頭脳・色・enabled・mixin 予約枠・schedule
 //!   CONTEXT.md   今の役割・口調・関心事
 //!   MEMORY.md    覚えたこと・約束・出来事
 //!   chat.json    会話履歴
+//!   schedule-state.json  予定の実行状態（[`crate::schedule`]）
 //! ```
 //!
 //! - 役割と記憶は推論エンジンの外（このディレクトリ）に置く。頭脳（[`BrainSpec`]）を替えても引き継がれる。
 //! - `CONTEXT.md` / `MEMORY.md` を書くのは、人の保存と「反映する」を押した提案だけ。
 //! - 保存は読んだ時点の revision（SHA-256）と突き合わせ、外部で変わっていたら上書きしない。
+//! - GUI と daemon の両方が書く。読む → 突き合わせる → 書く、は OS のファイルロックで直列にする。
 //! - ディレクトリもファイルも symlink は拒否し、companions の外へは読み書きしない。
 
 use std::collections::BTreeSet;
@@ -24,7 +26,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{BokkaError, Result};
+use crate::schedule::{Schedule, ScheduleNode, validate_schedules, withdraw_requests_locked};
 use crate::store::{atomic_write_bytes, hex_lower};
+
+pub mod turn;
 
 pub const META_FILE: &str = "bokka.kdl";
 pub const CONTEXT_FILE: &str = "CONTEXT.md";
@@ -36,7 +41,8 @@ pub const CORRUPT_CHAT_FILE: &str = "chat.corrupt.json";
 pub const MAX_ID_LEN: usize = 48;
 pub const MAX_NAME_CHARS: usize = 40;
 const MAX_MODEL_LEN: usize = 160;
-const MAX_META_BYTES: u64 = 16 * 1024;
+/// 予定の prompt も入るので広めに取る。
+const MAX_META_BYTES: u64 = 256 * 1024;
 /// `CONTEXT.md` / `MEMORY.md` 1 つの上限。
 pub const MAX_DOC_BYTES: u64 = 256 * 1024;
 pub const MAX_CHAT_BYTES: u64 = 2 * 1024 * 1024;
@@ -49,7 +55,12 @@ pub const MAX_PROPOSAL_CHARS: usize = 8_000;
 const MAX_PROPOSAL_REASON_CHARS: usize = 400;
 const PROPOSAL_INFO: &str = "bokka-proposal";
 
-/// 読む → 突き合わせる → 書く、をこのプロセス内で直列にする。
+/// 予定が書いた発言の ID はここから上を使う。GUI が振る ID（小さい連番）と、保存前でも重ならない。
+const SCHEDULED_ID_BASE: u64 = 1 << 52;
+/// `<data_dir>/bokka/` に置くロックファイル。
+const LOCK_FILE: &str = "companions.lock";
+
+/// 同じプロセスの中の直列化。プロセス間は [`LOCK_FILE`] が受け持つ。
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 // ── 語彙 ────────────────────────────────────────────────────────────────────────────────────
@@ -148,6 +159,7 @@ pub struct CompanionMeta {
     pub color: Option<String>,
     pub enabled: bool,
     pub mixins: Vec<ContextMixinSpec>,
+    pub schedules: Vec<Schedule>,
 }
 
 #[derive(Debug, KdlDeserialize, KdlSerialize)]
@@ -204,6 +216,8 @@ struct MetaDoc {
     enabled: Option<EnabledNode>,
     #[kdl(children, name = "mixin")]
     mixins: Vec<ContextMixinSpec>,
+    #[kdl(children, name = "schedule")]
+    schedules: Vec<ScheduleNode>,
 }
 
 impl CompanionMeta {
@@ -238,6 +252,12 @@ impl CompanionMeta {
                 other => return Err(invalid(format!("未知の brain \"{other}\""))),
             },
         };
+        let schedules = doc
+            .schedules
+            .into_iter()
+            .map(|n| n.into_schedule(&brain))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| invalid(e.to_string()))?;
         let meta = Self {
             id: dir_id.to_string(),
             name: doc.name.map_or_else(|| dir_id.to_string(), |n| n.value),
@@ -245,6 +265,7 @@ impl CompanionMeta {
             color: doc.color.map(|c| c.value),
             enabled: doc.enabled.is_none_or(|e| e.value),
             mixins: doc.mixins,
+            schedules,
         };
         meta.validated()
     }
@@ -275,6 +296,7 @@ impl CompanionMeta {
                 value: self.enabled,
             }),
             mixins: self.mixins.clone(),
+            schedules: self.schedules.iter().map(ScheduleNode::from).collect(),
         };
         club_kdl::to_string_pretty(&doc).map_err(|e| BokkaError::InvalidCompanion {
             id: self.id.clone(),
@@ -306,6 +328,7 @@ impl CompanionMeta {
             BrainSpec::Frontier { engine, .. } => BrainSpec::Frontier { engine, model },
         };
         self.name = name;
+        validate_schedules(&self.brain, &self.schedules).map_err(|e| invalid(&e.to_string()))?;
         Ok(self)
     }
 }
@@ -380,7 +403,7 @@ pub fn companions_root(data_dir: &Path) -> PathBuf {
     data_dir.join("bokka").join("companions")
 }
 
-fn io_err(context: &str, path: &Path, source: std::io::Error) -> BokkaError {
+pub(crate) fn io_err(context: &str, path: &Path, source: std::io::Error) -> BokkaError {
     BokkaError::Io {
         context: format!("{context} ({})", path.display()),
         source,
@@ -425,7 +448,7 @@ fn ensure_root(data_dir: &Path) -> Result<PathBuf> {
 }
 
 /// 既存 companion のディレクトリを jail 検証付きで返す。
-fn companion_dir(data_dir: &Path, id: &str) -> Result<PathBuf> {
+pub(crate) fn companion_dir(data_dir: &Path, id: &str) -> Result<PathBuf> {
     validate_companion_id(id)?;
     let not_found = || BokkaError::CompanionNotFound { id: id.to_string() };
     let root = existing_root(data_dir)?.ok_or_else(not_found)?;
@@ -444,7 +467,7 @@ fn companion_dir(data_dir: &Path, id: &str) -> Result<PathBuf> {
 }
 
 /// 通常ファイルだけを上限付きで読む。無ければ `None`。
-fn read_capped(dir: &Path, file: &str, max: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_capped(dir: &Path, file: &str, max: u64) -> Result<Option<Vec<u8>>> {
     let path = dir.join(file);
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -470,7 +493,7 @@ fn read_capped(dir: &Path, file: &str, max: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn write_capped(dir: &Path, file: &str, bytes: &[u8], max: u64) -> Result<()> {
+pub(crate) fn write_capped(dir: &Path, file: &str, bytes: &[u8], max: u64) -> Result<()> {
     if bytes.len() as u64 > max {
         return Err(BokkaError::CompanionFileTooLarge {
             file: file.to_string(),
@@ -493,10 +516,40 @@ fn write_capped(dir: &Path, file: &str, bytes: &[u8], max: u64) -> Result<()> {
     atomic_write_bytes(&path, bytes)
 }
 
-fn write_lock() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_LOCK
+/// 持っている間、VP のどのプロセスも companions を書き換えない。
+pub(crate) struct WriteGuard {
+    // 宣言順に drop される。ファイルロックを放してから、プロセス内の順番を譲る。
+    _file: Option<fs::File>,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+pub(crate) fn write_lock(data_dir: &Path) -> Result<WriteGuard> {
+    let process = WRITE_LOCK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bokka = data_dir.join("bokka");
+    // まだ 1 体も居なければ守るものが無い（この後の処理は「見つからない」で終わる）。
+    let file = if is_real_dir(&bokka)? {
+        let path = bokka.join(LOCK_FILE);
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(BokkaError::PathEscape { path, root: bokka });
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.lock().map(|()| f))
+            .map_err(|e| io_err("companions のロック", &path, e))?;
+        Some(file)
+    } else {
+        None
+    };
+    Ok(WriteGuard {
+        _file: file,
+        _process: process,
+    })
 }
 
 // ── Markdown 2 枚 ───────────────────────────────────────────────────────────────────────────
@@ -559,7 +612,7 @@ pub struct CompanionEntry {
     pub meta: std::result::Result<CompanionMeta, String>,
 }
 
-fn read_meta(dir: &Path, id: &str) -> Result<CompanionMeta> {
+pub(crate) fn read_meta(dir: &Path, id: &str) -> Result<CompanionMeta> {
     let invalid = |message: &str| BokkaError::InvalidCompanion {
         id: id.to_string(),
         message: message.to_string(),
@@ -602,11 +655,12 @@ pub fn create_companion_avoiding(
         color: None,
         enabled: true,
         mixins: Vec::new(),
+        schedules: Vec::new(),
     }
     .validated()?;
 
-    let _guard = write_lock();
     let root = ensure_root(data_dir)?;
+    let _guard = write_lock(data_dir)?;
     for n in 1..=9_999u32 {
         let id = if n == 1 {
             base.clone()
@@ -681,21 +735,44 @@ pub fn load_doc(data_dir: &Path, id: &str, kind: CompanionDocKind) -> Result<Com
 
 pub fn save_meta(data_dir: &Path, meta: &CompanionMeta) -> Result<CompanionMeta> {
     let meta = meta.clone().validated()?;
-    let _guard = write_lock();
+    let _guard = write_lock(data_dir)?;
     let dir = companion_dir(data_dir, &meta.id)?;
     write_capped(&dir, META_FILE, meta.to_kdl()?.as_bytes(), MAX_META_BYTES)?;
     Ok(meta)
 }
 
-/// 頭脳だけを差し替える。他の項目はディスク上の最新を保つ。
-pub fn set_brain(data_dir: &Path, id: &str, brain: BrainSpec) -> Result<CompanionMeta> {
-    let _guard = write_lock();
-    let dir = companion_dir(data_dir, id)?;
-    let mut meta = read_meta(&dir, id)?;
-    meta.brain = brain;
+/// `bokka.kdl` をディスク上の最新から書き換える。呼び出し側が [`write_lock`] を持っていること。
+pub(crate) fn update_meta_locked(
+    dir: &Path,
+    id: &str,
+    edit: impl FnOnce(&mut CompanionMeta) -> Result<()>,
+) -> Result<CompanionMeta> {
+    let mut meta = read_meta(dir, id)?;
+    edit(&mut meta)?;
     let meta = meta.validated()?;
-    write_capped(&dir, META_FILE, meta.to_kdl()?.as_bytes(), MAX_META_BYTES)?;
+    write_capped(dir, META_FILE, meta.to_kdl()?.as_bytes(), MAX_META_BYTES)?;
     Ok(meta)
+}
+
+/// 頭脳だけを差し替える。他の項目はディスク上の最新を保つ。
+///
+/// 会話を外へ送る相手が増える・変わる切り替えでは、予定をすべて OFF にする
+/// （無人のまま別の会社へ送り始めない）。待っている「今すぐ実行」も取り消す。
+pub fn set_brain(data_dir: &Path, id: &str, brain: BrainSpec) -> Result<CompanionMeta> {
+    let _guard = write_lock(data_dir)?;
+    let dir = companion_dir(data_dir, id)?;
+    update_meta_locked(&dir, id, |meta| {
+        if let BrainSpec::Frontier { engine, .. } = &brain
+            && !matches!(&meta.brain, BrainSpec::Frontier { engine: e, .. } if e == engine)
+        {
+            withdraw_requests_locked(&dir, id)?;
+            for s in &mut meta.schedules {
+                s.enabled = false;
+            }
+        }
+        meta.brain = brain;
+        Ok(())
+    })
 }
 
 /// `expected_revision` を渡すと、読んだ後に外部で変わっていた時は書かずに
@@ -707,7 +784,7 @@ pub fn save_doc(
     text: &str,
     expected_revision: Option<&str>,
 ) -> Result<CompanionDoc> {
-    let _guard = write_lock();
+    let _guard = write_lock(data_dir)?;
     let dir = companion_dir(data_dir, id)?;
     if let Some(expected) = expected_revision {
         ensure_revision(&read_doc(&dir, kind)?, kind, expected)?;
@@ -765,7 +842,7 @@ pub fn apply_proposal(
     proposal: &ContextProposal,
     base_revision: Option<&str>,
 ) -> Result<CompanionDoc> {
-    let _guard = write_lock();
+    let _guard = write_lock(data_dir)?;
     let dir = companion_dir(data_dir, id)?;
     let current = read_doc(&dir, proposal.target)?;
     if proposal.mode == ProposalMode::Replace {
@@ -786,7 +863,7 @@ pub fn apply_proposal(
 
 /// companion をディレクトリごと消す。壊れた `bokka.kdl` のものも消せる。
 pub fn delete_companion(data_dir: &Path, id: &str) -> Result<()> {
-    let _guard = write_lock();
+    let _guard = write_lock(data_dir)?;
     let dir = companion_dir(data_dir, id)?;
     // `remove_dir_all` は中の symlink を辿らず、リンクだけを消す。
     fs::remove_dir_all(&dir).map_err(|e| io_err("companion 削除", &dir, e))
@@ -837,6 +914,9 @@ pub struct CompanionMessage {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposals: Vec<ProposalRecord>,
+    /// 予定が書いた発言なら、その予定の ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -845,11 +925,56 @@ pub struct CompanionChat {
     pub messages: Vec<CompanionMessage>,
 }
 
+impl CompanionChat {
+    /// 人の発言に振る次の ID。予定の発言とは別の番号帯を使う。
+    #[must_use]
+    pub fn next_message_id(&self) -> u64 {
+        self.messages
+            .iter()
+            .map(|m| m.id)
+            .filter(|id| *id < SCHEDULED_ID_BASE)
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// 予定が書いた最後の発言の ID（無ければ 0）。ここまで見た、という目印になる。
+    #[must_use]
+    pub fn last_scheduled_id(&self) -> u64 {
+        self.messages
+            .iter()
+            .filter(|m| m.schedule.is_some())
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `other` にだけある、予定が書いた発言を末尾に足す。足した時だけ `true`。
+    ///
+    /// GUI は会話をメモリに持ち、daemon はディスクに追記する。どちらの版で書く時もこれで合わせる。
+    /// 人の発言は GUI だけが書くので、手元の版を正とする。
+    pub fn absorb_scheduled(&mut self, other: &Self) -> bool {
+        let known: BTreeSet<u64> = self.messages.iter().map(|m| m.id).collect();
+        let before = self.messages.len();
+        self.messages.extend(
+            other
+                .messages
+                .iter()
+                .filter(|m| m.schedule.is_some() && !known.contains(&m.id))
+                .cloned(),
+        );
+        self.messages.len() > before
+    }
+}
+
 /// 会話履歴を読む。壊れている・大きすぎる時は [`CORRUPT_CHAT_FILE`] に退避して空で始める。
 pub fn load_chat(data_dir: &Path, id: &str) -> Result<CompanionChat> {
-    let _guard = write_lock();
-    let dir = companion_dir(data_dir, id)?;
-    let parsed = match read_capped(&dir, CHAT_FILE, MAX_CHAT_BYTES) {
+    let _guard = write_lock(data_dir)?;
+    read_chat_locked(&companion_dir(data_dir, id)?, id)
+}
+
+pub(crate) fn read_chat_locked(dir: &Path, id: &str) -> Result<CompanionChat> {
+    let parsed = match read_capped(dir, CHAT_FILE, MAX_CHAT_BYTES) {
         Ok(None) => return Ok(CompanionChat::default()),
         Ok(Some(bytes)) => serde_json::from_slice::<CompanionChat>(&bytes).ok(),
         Err(BokkaError::CompanionFileTooLarge { .. }) => None,
@@ -865,12 +990,62 @@ pub fn load_chat(data_dir: &Path, id: &str) -> Result<CompanionChat> {
     Ok(CompanionChat::default())
 }
 
-/// 会話履歴を保存する。上限を超える分は古い順に落とす。
-pub fn save_chat(data_dir: &Path, id: &str, chat: &CompanionChat) -> Result<()> {
+fn write_chat_locked(dir: &Path, chat: &CompanionChat) -> Result<()> {
     let bytes = encode_chat_within(chat, MAX_CHAT_MESSAGES, MAX_CHAT_BYTES)?;
-    let _guard = write_lock();
+    write_capped(dir, CHAT_FILE, &bytes, MAX_CHAT_BYTES)
+}
+
+/// 会話履歴を保存する。上限を超える分は古い順に落とす。
+/// 読んだ後に予定が追記した発言は、`chat` に無くても残す。
+pub fn save_chat(data_dir: &Path, id: &str, chat: &CompanionChat) -> Result<()> {
+    let _guard = write_lock(data_dir)?;
     let dir = companion_dir(data_dir, id)?;
-    write_capped(&dir, CHAT_FILE, &bytes, MAX_CHAT_BYTES)
+    let mut merged = chat.clone();
+    merged.absorb_scheduled(&read_chat_locked(&dir, id)?);
+    write_chat_locked(&dir, &merged)
+}
+
+/// 予定 1 回分の往復。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledExchange {
+    pub schedule_id: String,
+    pub prompt: String,
+    pub reply: String,
+    pub proposals: Vec<ProposalRecord>,
+    pub brain: Option<String>,
+    pub now_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+/// 予定の往復を会話の末尾に足し、返事の ID を返す。呼び出し側が [`write_lock`] を持っていること。
+pub(crate) fn append_scheduled_locked(dir: &Path, id: &str, ex: ScheduledExchange) -> Result<u64> {
+    let mut chat = read_chat_locked(dir, id)?;
+    let after_last = chat.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+    // 時刻を混ぜるので、履歴が作り直された後も、GUI が覚えている古い発言と重ならない。
+    let user_id = after_last.max(SCHEDULED_ID_BASE.saturating_add(ex.now_ms));
+    let base = CompanionMessage {
+        id: user_id,
+        role: CompanionRole::User,
+        content: ex.prompt,
+        created_at_ms: ex.now_ms,
+        brain: None,
+        elapsed_ms: None,
+        error: None,
+        proposals: Vec::new(),
+        schedule: Some(ex.schedule_id),
+    };
+    let reply = CompanionMessage {
+        id: user_id + 1,
+        role: CompanionRole::Assistant,
+        content: ex.reply,
+        brain: ex.brain,
+        elapsed_ms: Some(ex.elapsed_ms),
+        proposals: ex.proposals,
+        ..base.clone()
+    };
+    chat.messages.extend([base, reply]);
+    write_chat_locked(dir, &chat)?;
+    Ok(user_id + 1)
 }
 
 fn encode_chat_within(

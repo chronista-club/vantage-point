@@ -1,4 +1,6 @@
 use super::*;
+use vp_bokka::chat::{BokkaChatRole, EMPTY_RESPONSE_MSG};
+use vp_bokka::companions::turn::{PROPOSAL_ONLY_TEXT, history_limit, prompt_turns};
 use vp_bokka::companions::{ContextProposal, create_companion, save_context_md, save_memory_md};
 
 const PROPOSAL: &str = "覚えておきますね。\n```bokka-proposal\n{\"target\":\"memory\",\"content\":\"- 締切は金曜\"}\n```\n";
@@ -430,11 +432,13 @@ fn rows_show_brain_badge_and_readiness() {
             color: None,
             enabled,
             mixins: Vec::new(),
+            schedules: Vec::new(),
         }),
     };
     let row = |e: &CompanionEntry, generating| {
         let r = companion_row(
             e,
+            None,
             generating,
             &[FrontierEngine::Claude],
             PresenceState::Grace,
@@ -476,4 +480,218 @@ fn proposal_record_targets_the_revision_the_brain_read() {
             reason: None,
         }
     );
+}
+
+// ── 予定 ────────────────────────────────────────────────────────────────────────────────────
+
+/// 予定を 1 つ足し、daemon 役として 1 回走らせる。
+fn run_schedule(f: &Fixture, reply: &str) {
+    use vp_bokka::schedule::{claim_next, finish_run};
+    let now = Local::now();
+    let spec = ScheduleSpec::Every { minutes: 30 };
+    let sid = add_schedule(f.dir.path(), &f.id, spec, "進み具合は？", &now)
+        .unwrap()
+        .id;
+    request_run(f.dir.path(), &f.id, &sid).unwrap();
+    let mut tried = std::collections::BTreeSet::new();
+    let claim = claim_next(f.dir.path(), &f.id, &mut tried, &now)
+        .unwrap()
+        .unwrap();
+    let (reply, proposals) = finalize_reply(reply, &ReadRevisions::default()).unwrap();
+    let exchange = vp_bokka::companions::ScheduledExchange {
+        schedule_id: sid,
+        prompt: "進み具合は？".into(),
+        reply,
+        proposals,
+        brain: Some("Claude".into()),
+        now_ms: now_epoch_ms(),
+        elapsed_ms: 10,
+    };
+    finish_run(f.dir.path(), &claim, Ok(exchange), &now).unwrap();
+}
+
+#[test]
+fn a_scheduled_reply_joins_without_touching_drafts_or_the_running_turn() {
+    let mut f = Fixture::new();
+    type_into(&mut f.core, CompanionDocKind::Context, "書きかけの役割");
+    let t = f.begin("話している途中");
+    f.core.push_delta(t.generation, "答えの");
+    run_schedule(&f, PROPOSAL);
+
+    let disk = load_chat(f.dir.path(), &f.id).unwrap();
+    assert!(f.core.absorb_scheduled(&disk));
+    assert!(!f.core.absorb_scheduled(&disk), "二度は足さない");
+    assert!(f.core.is_generating());
+    f.core.push_delta(t.generation, "続き");
+    assert!(f.core.finish_turn(t.generation, None, 2_000));
+    assert_eq!(
+        f.core.doc(CompanionDocKind::Context).draft,
+        "書きかけの役割"
+    );
+
+    save_chat(f.dir.path(), &f.id, &f.core.chat).unwrap();
+    let texts: Vec<String> = load_chat(f.dir.path(), &f.id)
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "話している途中",
+            "答えの続き",
+            "進み具合は？",
+            "覚えておきますね。"
+        ]
+    );
+
+    // 提案カードは人が押すまで何も書かない
+    assert_eq!(f.status(), ProposalStatus::Pending);
+    assert_eq!(f.disk().memory.text, "");
+    let m = f.core.chat.messages.last().unwrap().id;
+    f.accept(m).unwrap();
+    assert_eq!(f.disk().memory.text, "- 締切は金曜\n");
+    // 次の発言は、予定の番号帯に入らない
+    f.begin("次");
+    let ids: std::collections::BTreeSet<u64> = f.core.chat.messages.iter().map(|m| m.id).collect();
+    assert_eq!(ids.len(), f.core.chat.messages.len());
+}
+
+#[test]
+fn a_snapshot_reads_only_chats_that_changed() {
+    let f = Fixture::new();
+    let read = |seen| read_snapshot(0, f.dir.path(), &[(f.id.clone(), seen)]).unwrap();
+    assert!(read(None).chats.is_empty(), "まだ会話が無い");
+    run_schedule(&f, "順調です");
+    let snap = read(None);
+    assert!(snap.states[&f.id].unread);
+    let (_, stamp, chat) = &snap.chats[0];
+    assert_eq!(chat.messages.len(), 2);
+    assert!(read(*stamp).chats.is_empty());
+}
+
+#[test]
+fn a_snapshot_from_before_an_operation_is_dropped_whole() {
+    let f = Fixture::new();
+    run_schedule(&f, "前の Mina の返事");
+    let read = || read_snapshot(3, f.dir.path(), &[(f.id.clone(), None)]).unwrap();
+    assert_eq!(read().chats.len(), 1);
+    assert!(read().if_current(3).is_some());
+    assert!(
+        read().if_current(4).is_none(),
+        "削除や作り直しをまたいだ会話は使わない"
+    );
+}
+
+#[test]
+fn rows_carry_unread_and_a_quiet_schedule_mark() {
+    let f = Fixture::new();
+    let row = || {
+        let snap = read_snapshot(0, f.dir.path(), &[]).unwrap();
+        let state = snap.states.get(&f.id);
+        let r = companion_row(&snap.entries[0], state, false, &[], PresenceState::Online);
+        (r.unread, r.schedule)
+    };
+    assert_eq!(row(), (false, None));
+    run_schedule(&f, "順調です");
+    assert_eq!(row(), (true, Some("予定")));
+    let seen = load_chat(f.dir.path(), &f.id).unwrap().last_scheduled_id();
+    assert!(clear_unread(f.dir.path(), &f.id, seen).unwrap());
+    assert_eq!(row(), (false, Some("予定")));
+    let sid = f.disk().meta.schedules[0].id.clone();
+    set_schedule_enabled(f.dir.path(), &f.id, &sid, false, &Local::now()).unwrap();
+    assert_eq!(row(), (false, None));
+
+    let mut state = ScheduleState::default();
+    state.runs.entry(sid).or_default().last_status = Some(RunStatus::Error);
+    let mut meta = f.disk().meta;
+    assert_eq!(schedule_mark(&meta, Some(&state)), None);
+    meta.schedules[0].enabled = true;
+    assert_eq!(schedule_mark(&meta, Some(&state)), Some("予定失敗"));
+    // 失敗した once は、自動で OFF になった後も気づける
+    meta.schedules[0].enabled = false;
+    meta.schedules[0].spec = ScheduleKind::Once.parse("2027-01-01 08:00").unwrap();
+    assert_eq!(schedule_mark(&meta, Some(&state)), Some("予定失敗"));
+    meta.enabled = false;
+    assert_eq!(schedule_mark(&meta, Some(&state)), None);
+}
+
+#[test]
+fn schedule_rows_tell_what_happens_next() {
+    let f = Fixture::new();
+    let now = Local::now();
+    let spec = ScheduleSpec::Every { minutes: 30 };
+    let s = add_schedule(f.dir.path(), &f.id, spec, "p", &now).unwrap();
+    // daemon がまだ見ていなくても、次回は出せる
+    let row = schedule_row(&s, None, false, &now);
+    assert!(row.status.starts_with("次回 ") && !row.busy && row.last.is_none());
+    assert_eq!(schedule_row(&s, None, true, &now).status, "休止中");
+
+    request_run(f.dir.path(), &f.id, &s.id).unwrap();
+    let mut state = read_schedule_state(f.dir.path(), &f.id).unwrap();
+    let row = schedule_row(&s, Some(&state), false, &now);
+    assert!(row.busy && row.status.contains("順番待ち"));
+
+    let run = state.runs.get_mut(&s.id).unwrap();
+    run.run_requested = false;
+    run.last_status = Some(RunStatus::Error);
+    run.last_error = Some("接続できません".into());
+    run.last_run_at = Some(now.with_timezone(&chrono::Utc));
+    run.run_count_today = 3;
+    state.day = Some(now.date_naive());
+    let row = schedule_row(&s, Some(&state), false, &now);
+    let last = row.last.unwrap();
+    assert!(
+        last.contains("失敗") && last.contains("今日 3 回"),
+        "{last}"
+    );
+    assert_eq!(row.error.as_deref(), Some("接続できません"));
+    // 日付が変わったら、昨日の回数は出さない
+    let tomorrow = now + chrono::Duration::days(1);
+    let row = schedule_row(&s, Some(&state), false, &tomorrow);
+    assert!(row.last.unwrap().contains("今日 0 回"));
+
+    let off = Schedule {
+        enabled: false,
+        ..s
+    };
+    assert_eq!(schedule_row(&off, Some(&state), false, &now).status, "OFF");
+}
+
+#[test]
+fn the_form_accepts_everyday_writing() {
+    let at = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+    for raw in ["08:00", "8:00", " ８：００ "] {
+        let spec = ScheduleSpec::Daily { at: at(8, 0) };
+        assert_eq!(ScheduleKind::Daily.parse(raw), Ok(spec), "{raw}");
+    }
+    for raw in ["5", "５分", "5 分"] {
+        let spec = ScheduleSpec::Every { minutes: 5 };
+        assert_eq!(ScheduleKind::Every.parse(raw), Ok(spec), "{raw}");
+    }
+    let day = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+    for raw in ["2027-01-02 08:30", "2027-01-02T08:30", "2027/1/2 8:30"] {
+        let spec = ScheduleSpec::Once {
+            at: day.and_time(at(8, 30)),
+        };
+        assert_eq!(ScheduleKind::Once.parse(raw), Ok(spec), "{raw}");
+    }
+    for (kind, raw) in [
+        (ScheduleKind::Daily, "25:00"),
+        (ScheduleKind::Daily, ""),
+        (ScheduleKind::Every, "-5"),
+        (ScheduleKind::Once, "2027-02-30 08:00"),
+    ] {
+        assert!(kind.parse(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn only_outside_brains_warn_about_sending_and_cost() {
+    assert_eq!(schedule_warning(&BrainSpec::default()), None);
+    let w = schedule_warning(&frontier(FrontierEngine::Codex)).unwrap();
+    for needle in ["Codex", "MEMORY.md", "料金", "24 回"] {
+        assert!(w.contains(needle), "{needle}");
+    }
 }

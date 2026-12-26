@@ -6,14 +6,18 @@
 //! `vpcode` 側の「`~/.cache/vpcode/models/` を mmap で読むだけ・ダウンロード機構を持たない」境界を守り、
 //! ネットワーク取得・Range レジューム・SHA-256 検証・台帳（`.bokka.json`）管理を VP 側へ隔離する。
 
+pub mod chat;
 pub mod companions;
 pub mod config;
 pub mod error;
+pub mod frontier;
 pub mod hf;
 pub mod overview;
 pub mod repo_id;
 pub mod resident;
 pub mod roles;
+pub mod schedule;
+pub mod scheduler;
 pub mod store;
 
 use std::collections::BTreeSet;

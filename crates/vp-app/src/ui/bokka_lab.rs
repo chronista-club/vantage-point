@@ -35,11 +35,10 @@ use vp_bokka::resident::{
     probe_models, read_status, resolve_infer_base_url, touch, validate_loopback_url,
 };
 
+use vp_bokka::chat::{build_chat_completions_url, resolve_chat_model_with_hint};
+
 use super::VpShell;
-use super::bokka_chat::{
-    LAB_UNLOADED_MODEL_HINT, build_chat_completions_url, format_elapsed_ms,
-    resolve_chat_model_with_hint,
-};
+use super::bokka_chat::{LAB_UNLOADED_MODEL_HINT, format_elapsed_ms};
 use super::bokka_models::{BokkaBaseTab, model_lab_key};
 use super::world_center::split_models_by_kind;
 

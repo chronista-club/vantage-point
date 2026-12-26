@@ -1,4 +1,5 @@
 //! 育つ常駐 Bokka のフロンティア頭脳 — 手元の CLI（`claude` / `codex` / `agy`）を 1 ターンだけ呼ぶ。
+//! GUI の会話と daemon のスケジューラが、この 1 本を共有する。
 //!
 //! 会話相手としてだけ使うので、CLI にはファイルもシェルも触らせない:
 //!
@@ -14,17 +15,20 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::chat::{BokkaChatRole, MAX_RESPONSE_BYTES, truncate_error_body};
+use crate::companions::FrontierEngine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use vp_bokka::companions::FrontierEngine;
 
-use super::bokka_chat::{BokkaChatRole, MAX_RESPONSE_BYTES, truncate_error_body};
-
-pub(crate) const FRONTIER_TIMEOUT: Duration = Duration::from_secs(300);
+pub const FRONTIER_TIMEOUT: Duration = Duration::from_secs(300);
 /// CLI が終わった後、残った出力を読み切るまでの猶予。
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// agy の stream-json は途中経過も流れるので、本文の上限より広く取る。
 const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// console の無い親（GUI・daemon）から起こした時に、黒い窓を出さない。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SYSTEM_FILE: &str = "system.md";
 /// VP が engine に焼く identity。lane の engine ではないので持たせない。
@@ -46,16 +50,16 @@ const PARENT_SESSION_ENV: [&str; 9] = [
 
 /// 1 ターンの呼び出し内容（純粋）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FrontierCall {
-    pub(crate) engine: FrontierEngine,
-    pub(crate) args: Vec<String>,
-    pub(crate) stdin: String,
+pub struct FrontierCall {
+    pub engine: FrontierEngine,
+    pub args: Vec<String>,
+    pub stdin: String,
     /// 一時ディレクトリの `system.md` に置く本文（claude だけ）。
-    pub(crate) system_file: Option<String>,
+    pub system_file: Option<String>,
 }
 
 /// engine ごとの引数と stdin を組む。`system_path` は `system.md` を置く予定のパス。
-pub(crate) fn build_frontier_call(
+pub fn build_frontier_call(
     engine: FrontierEngine,
     model: Option<&str>,
     system_prompt: &str,
@@ -159,7 +163,7 @@ fn render_conversation(turns: &[(BokkaChatRole, &str)]) -> String {
 }
 
 /// CLI の終了結果から返事を取り出す（純粋）。
-pub(crate) fn parse_frontier_output(
+pub fn parse_frontier_output(
     engine: FrontierEngine,
     success: bool,
     stdout: &str,
@@ -216,7 +220,7 @@ fn redact_emails(text: &str) -> String {
 
 /// 使える CLI を `path_var` から探す。
 #[must_use]
-pub(crate) fn find_cli(engine: FrontierEngine, path_var: &OsStr) -> Option<PathBuf> {
+pub fn find_cli(engine: FrontierEngine, path_var: &OsStr) -> Option<PathBuf> {
     #[cfg(windows)]
     let names = [
         format!("{}.exe", engine.id()),
@@ -248,7 +252,7 @@ fn is_executable(path: &Path) -> bool {
 
 /// 今この machine で使えるフロンティア engine。
 #[must_use]
-pub(crate) fn detect_engines() -> Vec<FrontierEngine> {
+pub fn detect_engines() -> Vec<FrontierEngine> {
     let path = vp_paths::spawn_env::augmented_spawn_path();
     FrontierEngine::ALL
         .into_iter()
@@ -327,7 +331,7 @@ fn base_command(
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(windows)]
-    cmd.creation_flags(crate::daemon::launcher::CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW);
     for key in inherited_agent_env {
         cmd.env_remove(key);
     }
@@ -350,7 +354,7 @@ async fn read_capped(mut from: impl AsyncRead + Unpin, max: usize, into: &mut Ve
 }
 
 /// フロンティア CLI に 1 ターン答えさせる。future を drop すると CLI も止まる。
-pub(crate) async fn run_frontier_turn(
+pub async fn run_frontier_turn(
     engine: FrontierEngine,
     model: Option<&str>,
     system_prompt: &str,
@@ -680,7 +684,7 @@ mod tests {
         }
 
         /// 実 CLI の smoke。ログインと通信が要るので手で流す:
-        /// `cargo test -p vp-app --lib real_clis -- --ignored --nocapture`
+        /// `cargo test -p vp-bokka --lib real_clis -- --ignored --nocapture`
         #[tokio::test]
         #[ignore = "実 CLI を呼ぶ（課金・通信あり）"]
         async fn real_clis_answer_but_cannot_read_outside_the_cwd() {

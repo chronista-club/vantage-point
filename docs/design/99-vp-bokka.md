@@ -172,10 +172,11 @@ L-Peek `World`（`⇧⌘W`）は「World ツリー（Lead `World Agent` → 子 
 
 | ファイル | 中身 | 書き手 |
 |---|---|---|
-| `bokka.kdl` | `id` / `name` / `brain` / `color`（任意）/ `enabled` / `mixin`（予約枠） | 作成・頭脳の切替・人 |
+| `bokka.kdl` | `id` / `name` / `brain` / `color`（任意）/ `enabled` / `mixin`（予約枠）/ `schedule` | 作成・頭脳の切替・予定の操作・人 |
 | `CONTEXT.md` | 今の役割・口調・関心事 | 人の保存・反映した提案 |
 | `MEMORY.md` | 覚えたこと・約束・出来事 | 人の保存・反映した提案 |
-| `chat.json` | 会話履歴（新しい 400 件・2 MiB まで。古い順に落とす） | VP |
+| `chat.json` | 会話履歴（新しい 400 件・2 MiB まで。古い順に落とす） | VP（GUI と daemon） |
+| `schedule-state.json` | 予定の実行記録と未読 | VP（GUI と daemon） |
 
 ```kdl
 id "mina"
@@ -189,7 +190,7 @@ mixin "creo-atlas" source="vantage-point"
 
 - ID は `[a-z0-9-]`（先頭は英数字、48 文字まで）。名前から作り、日本語だけの名前は `bokka` / `bokka-2` … になる。
 - `bokka` 以下のディレクトリとファイルは symlink を拒否し、正規化したパスが companions 直下であることを確かめる。`data_dir` 自体の symlink はユーザーの置き方として認める。
-- 保存は読んだ時点の revision（SHA-256）と突き合わせ、外部で変わっていれば書かずに食い違いとして返す。突き合わせと書き込みは VP のプロセス内で直列。他プロセスがその間に書いた場合までは防げない。
+- 保存は読んだ時点の revision（SHA-256）と突き合わせ、外部で変わっていれば書かずに食い違いとして返す。突き合わせと書き込みは `<vp_data_dir>/bokka/companions.lock` の OS ファイルロックで、VP のプロセス間でも直列。エディタなど VP の外のプログラムがその間に書いた場合までは防げない。
 - 壊れた `chat.json` は `chat.corrupt.json` へ退避して空で始める。壊れた `bokka.kdl` は一覧に `破損` と出し、理由を見て直すか削除できる。
 - `color` は保存だけで、画面ではまだ使っていない。
 
@@ -199,8 +200,8 @@ mixin "creo-atlas" source="vantage-point"
 
 載せる過去の会話は直近 12 往復まで、合計ローカル 8,000 文字・フロンティア 60,000 文字まで。過去の発言は 1 つを上限の 1/4 までに縮めるので、長文を貼った後でも直近の往復は残る。最新の発言は縮めない。
 
-- **Bokka ローカル**: `Bokka Chat` と同じ loopback 限定の SSE 経路（`stream_local_chat`）。
-- **フロンティア**（`crates/vp-app/src/ui/bokka_frontier.rs`）: 手元の CLI を 1 ターンだけ非対話で呼ぶ。会話と 2 枚の Markdown が各社に送られるので、入力欄の下に明示する。
+- **Bokka ローカル**: `Bokka Chat` と同じ loopback 限定の SSE 経路（`crates/vp-bokka/src/chat.rs` の `stream_local_chat`）。
+- **フロンティア**（`crates/vp-bokka/src/frontier.rs`）: 手元の CLI を 1 ターンだけ非対話で呼ぶ。会話と 2 枚の Markdown が各社に送られるので、入力欄の下に明示する。
 
 | engine | ファイル・シェルを塞ぐ引数 |
 |---|---|
@@ -208,7 +209,7 @@ mixin "creo-atlas" source="vantage-point"
 | `codex` | `--sandbox read-only` + `--ignore-user-config` + `--disable shell_tool` / `unified_exec` / `view_image` 等 |
 | `agy` | `--sandbox` + `--settings` で `permissions.deny` に全種類 |
 
-`claude` の `--restricted` は外せない。`--tools ""` だけだと、本文の `@/path` 展開が cwd の外のファイルを読む（2.1.355 で実測）。`agy` は deny が無いと非対話でも許可待ちで返らない（1.6.4 で実測）。実 CLI の確認は `cargo test -p vp-app --lib real_clis -- --ignored --nocapture`。
+`claude` の `--restricted` は外せない。`--tools ""` だけだと、本文の `@/path` 展開が cwd の外のファイルを読む（2.1.355 で実測）。`agy` は deny が無いと非対話でも許可待ちで返らない（1.6.4 で実測）。実 CLI の確認は `cargo test -p vp-bokka --lib real_clis -- --ignored --nocapture`。
 
 共通の守り: cwd は毎回作って捨てる空ディレクトリ（0700）。prompt は argv に載せず stdin と一時ファイルで渡す。親 agent のセッションを示す環境変数（Claude / Codex / Antigravity）と `VP_REPO` / `VP_LANE` / `VP_SESSION_KEY` は渡さない。300 秒で打ち切り、中止・破棄では process group ごと止める（Windows は直接の子だけ）。prompt と出力はログに書かず、エラー文のメールアドレスは伏せる。`agy` は会話を自分の履歴（`~/.gemini`）に残し、止める引数は見つかっていない。
 
@@ -232,9 +233,54 @@ Bokka は返事の末尾に `bokka-proposal` フェンスで提案できる。**
 
 右側の `CONTEXT.md` / `MEMORY.md` で直接編集する（保存はボタンか ⌘Enter / Ctrl+Enter）。下書きは別の画面へ移っても残るが、**アプリを閉じると消える**。編集中に外部で変わったら、どちらの版を採るか選ぶ。改行が CRLF のファイルは、編集して保存すると LF になる。
 
-### Phase 2 以降
+### スケジューラ（Phase 2a）
 
-Mixin の実通信（Creo Memories Atlas・repo の `AGENTS.md`）、`vp wire` の宛先、cron やイベントでの自律発火。
+「朝 8 時に」「5 分おきに」を Bokka に頼む。走らせるのは daemon なので、GUI を閉じていても動く。
+
+```kdl
+schedule "daily-0800" kind="daily" at="08:00" enabled=#true prompt="今日やることを一緒に決めて"
+schedule "every-30m" kind="every" minutes=30 enabled=#false prompt="休憩をすすめて"
+schedule "once-20270101-0800" kind="once" at="2027-01-01T08:00" enabled=#true prompt="新年の抱負を聞いて"
+```
+
+| kind | 指定 | 次に走る時 |
+|---|---|---|
+| `daily` | `at="HH:MM"` | 今より後の、最初のその時刻 |
+| `every` | `minutes=N`（1〜10080、外部の頭脳では 5 以上） | 前回の開始から N 分後 |
+| `once` | `at="YYYY-MM-DDTHH:MM"` | その時刻に 1 回。終わると `enabled=#false` になる |
+
+- 時刻はローカル時刻。夏時間で飛ぶ時刻は直後の実在する時刻に、2 回ある時刻は早い方の 1 回だけにする。
+- 予定は 1 体 20 件、prompt は 2,000 文字まで。`enabled` を省くと、ローカルの頭脳では ON、外部の頭脳では OFF。
+- 画面での操作や `once` の自動 OFF では VP が `bokka.kdl` を書き直すので、手で書いたコメントは残らない。
+- 不正な予定が 1 つでもある `bokka.kdl` は、一覧に `破損` と理由を出す。直すまでその Bokka の予定は 1 つも走らない。
+
+**逃した分**: スリープや daemon の停止で何回分過ぎても、復帰後に走るのは予定ごとに 1 回。次は通常の周期に戻る。OFF や休止中に過ぎた `daily` / `every` は走らない。
+
+**実行**（`crates/vp-bokka/src/scheduler.rs`）: `supervisor.lock` を持つ supervisor が、常駐の見回りとは別の task で 5 秒ごとに期日を見る。`vp bokka serve` がロックを持つ間はそちらが走らせる。`VP_BOKKA_RESIDENT=off` では予定も走らない。
+
+- 全 Bokka の予定を 1 件ずつ走らせる。1 回の上限は 600 秒。周期より長くかかった `every` は、終わってから次の周期を待つ。
+- 走らせる**前に**「走った」と記録する。途中で daemon が止まった回は失敗として残し、やり直さない。
+- 走っている間に予定か Bokka を消すと、その回の返事は捨てる。
+- 失敗は `last_error` に残して次の周期へ進む。会話には足さず、ツリーに `予定失敗` と出す。
+- ローカルの頭脳は、起動中やアイドル中の常駐モデルを最大 180 秒待つ。「セッションの命名」が OFF だと VP の常駐モデルは居ないので、LM Studio 等が `:1234` に居なければ失敗になる。
+- 「今すぐ実行」は記録ファイルに印を付け、daemon が拾う。OFF の予定にも頼める。待っている間に予定を OFF にすると取り消す。`once` をその時刻より前に試しても、本番は残る。
+
+**外部の頭脳**: 実行のたびに会話と 2 枚の Markdown が各社へ送られ、利用枠や料金を使う。無人で送るので、次の歯止めを置く。
+
+- 新しい予定は OFF で作る。`Schedules` タブに注意を常に出す。
+- 自動実行は Bokka 1 体につき 1 日 24 回まで（「今すぐ実行」を含む。失敗した回も数える）。予定を作り直しても戻らない。
+- 画面で頭脳をローカルから外部へ、または別の会社へ切り替えると、予定をすべて OFF にし、待っている「今すぐ実行」も取り消す。
+- 1 日の上限に達した後に時刻が来た `once` は、走らないまま失敗として終わる。
+
+**会話への合流**: GUI は会話をメモリに持ち、daemon はディスクに追記する。`save_chat` は、手元に無い予定の発言をディスクから拾って残す。予定の発言は ID の番号帯を分けるので、GUI の保存前の発言とも重ならない。GUI は World を開いている間 3 秒ごとに読み直し、予定の発言だけを末尾に足す（下書き・応答中の発言には触らない）。提案は保留のカードとして届き、押すまで反映しない。
+
+**未読**: 予定の返事が届くとツリーに点が付き、その Bokka を開くと、画面に取り込んだ返事の分まで消える。開いたまま届いた時は、VP のウィンドウが前面にある時だけ既読にする。
+
+`schedule-state.json` が壊れていたら `schedule-state.corrupt.json` に退避して空から始める（その日の回数も 0 に戻る）。
+
+### Phase 2b 以降
+
+cron 式や曜日の指定、`vp wire` への通知と宛先、イベントでの発火、Mixin の実通信（Creo Memories Atlas・repo の `AGENTS.md`）。
 
 ## やってはいけないこと / Non-goals
 

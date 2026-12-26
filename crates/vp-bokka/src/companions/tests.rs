@@ -23,6 +23,7 @@ fn message(id: u64, content: &str) -> CompanionMessage {
         elapsed_ms: None,
         error: None,
         proposals: Vec::new(),
+        schedule: None,
     }
 }
 
@@ -655,6 +656,7 @@ fn meta(brain: BrainSpec) -> CompanionMeta {
         color: None,
         enabled: true,
         mixins: Vec::new(),
+        schedules: Vec::new(),
     }
 }
 
