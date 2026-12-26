@@ -104,6 +104,9 @@ pub enum RepoMessage {
         /// `context_usage` の内訳。共有語彙（event）に無い Claude 固有の値なので外側に添える。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         context_breakdown: Vec<crate::conversation::ContextCategory>,
+        /// replay した `user_message` のうち、直前までファイルを戻せる発話の id。同じ理由で外側に添える。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<String>,
     },
     /// Claude が出した次の発話の候補。`None` は取り下げ。共有語彙（event）に無い Claude 固有の値で、
     /// `event` を持たないので、知らない client は読み飛ばす。
@@ -122,6 +125,9 @@ pub enum RepoMessage {
         queued: Vec<crate::conversation::QueuedMessage>,
         #[serde(default)]
         withdrawn: Vec<String>,
+        /// turn を始めた発話。直前までファイルを戻せる。
+        #[serde(default)]
+        turn_starts: Vec<String>,
     },
     SwitchLane {
         lane: String,

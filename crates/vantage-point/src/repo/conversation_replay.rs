@@ -2,6 +2,7 @@
 //! flight 中に来た demand は自分では配送せず rerun を予約する。
 
 use super::state::RepoState;
+use crate::conversation::transcript::ReplayEvent;
 
 /// claude は message を完了時にしか transcript へ flush しないので、生成中の分は host の in-flight tail を後ろに継ぐ。
 pub(crate) async fn handle_conversation_demand_start(
@@ -215,13 +216,16 @@ async fn replay_once(
         };
         let count = buffered.len();
         let mut events = Vec::with_capacity(count + 2);
-        events.push(crate::conversation::ConversationEvent::ReplayStart);
-        events.extend(buffered);
-        events.push(crate::conversation::ConversationEvent::ReplayEnd { in_flight: false });
+        events.push(crate::conversation::ConversationEvent::ReplayStart.into());
+        events.extend(buffered.into_iter().map(ReplayEvent::from));
+        events.push(crate::conversation::ConversationEvent::ReplayEnd { in_flight: false }.into());
         if let Some(message) = spawn_error {
-            events.push(crate::conversation::ConversationEvent::Error {
-                message: message.to_string(),
-            });
+            events.push(
+                crate::conversation::ConversationEvent::Error {
+                    message: message.to_string(),
+                }
+                .into(),
+            );
         }
         splice_session_init(
             &mut events,
@@ -252,15 +256,25 @@ async fn replay_once(
 
     let (mut events, tail_len) =
         replay_with_in_flight(state, addr, resolved.key, &session_id).await?;
+    // 発話の id を渡していない CLI は戻せない（別の版の CLI が残した控えが transcript にあっても）。
+    if !can_rewind(state, addr, resolved.key).await {
+        events.iter_mut().for_each(|e| e.checkpoint = None);
+    }
     // replay 列は TurnCompleted を運ばないので、生成中でなければここで streaming を下ろす。
     // 下ろさないと「応答中」が残り、turn 完了契機の処理が二度と発火しない。
-    events.push(crate::conversation::ConversationEvent::ReplayEnd {
-        in_flight: tail_len > 0,
-    });
+    events.push(
+        crate::conversation::ConversationEvent::ReplayEnd {
+            in_flight: tail_len > 0,
+        }
+        .into(),
+    );
     if let Some(message) = spawn_error {
-        events.push(crate::conversation::ConversationEvent::Error {
-            message: message.to_string(),
-        });
+        events.push(
+            crate::conversation::ConversationEvent::Error {
+                message: message.to_string(),
+            }
+            .into(),
+        );
     }
     splice_session_init(
         &mut events,
@@ -295,15 +309,25 @@ async fn replay_once(
 /// `SessionInit` は起動 / resume で一度きり流れ transcript にも載らないので、配り直さないと
 /// GUI を開き直した時に model / permission mode / slash_commands が復元されない。
 fn splice_session_init(
-    events: &mut Vec<crate::conversation::ConversationEvent>,
+    events: &mut Vec<ReplayEvent>,
     init: Option<crate::conversation::ConversationEvent>,
 ) {
     let Some(init) = init else { return };
     let at = usize::from(matches!(
-        events.first(),
+        events.first().map(|e| &e.event),
         Some(crate::conversation::ConversationEvent::ReplayStart)
     ));
-    events.insert(at, init);
+    events.insert(at, init.into());
+}
+
+/// 稼働中の CLI が `rewind_files` で発話を指せるか。
+async fn can_rewind(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    session: crate::lane::session_registry::SessionKey,
+) -> bool {
+    let queues = state.lane_pool.read().await.lane_send_queues(addr);
+    queues.iter().any(|(key, _)| *key == session)
 }
 
 async fn replay_with_in_flight(
@@ -311,7 +335,7 @@ async fn replay_with_in_flight(
     addr: &crate::repo::lane::LaneAddress,
     session: crate::lane::session_registry::SessionKey,
     session_id: &str,
-) -> Result<(Vec<crate::conversation::ConversationEvent>, usize), String> {
+) -> Result<(Vec<ReplayEvent>, usize), String> {
     const MAX_ATTEMPTS: usize = 3;
 
     for _ in 0..MAX_ATTEMPTS {
@@ -343,7 +367,7 @@ async fn replay_with_in_flight(
             continue;
         }
         let tail_len = in_flight.tail.len();
-        events.extend(in_flight.tail);
+        events.extend(in_flight.tail.into_iter().map(ReplayEvent::from));
         return Ok((events, tail_len));
     }
 
@@ -474,12 +498,12 @@ async fn route_conversation(
     state: &RepoState,
     lane: &str,
     session: crate::lane::session_registry::SessionKey,
-    events: Vec<crate::conversation::ConversationEvent>,
+    events: Vec<impl Into<ReplayEvent>>,
 ) {
-    for event in events
-        .into_iter()
-        .filter_map(super::conversation_pump::sanitize_conversation_event)
-    {
+    for ReplayEvent { event, checkpoint } in events.into_iter().map(Into::into) {
+        let Some(event) = super::conversation_pump::sanitize_conversation_event(event) else {
+            continue;
+        };
         state
             .topic_router
             .route(crate::protocol::RepoMessage::ConversationEvent {
@@ -487,6 +511,7 @@ async fn route_conversation(
                 session,
                 event,
                 context_breakdown: Vec::new(),
+                checkpoint,
             })
             .await;
     }
@@ -509,6 +534,28 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         pool.insert(lane);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_message_keeps_its_checkpoint_outside_the_event() {
+        use super::ReplayEvent;
+        let _isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let (_, mut rx) = state
+            .topic_router
+            .subscribe("repo/conversation/data/r~lane~lead/event")
+            .await;
+        let message = |text: &str, checkpoint: Option<&str>| ReplayEvent {
+            event: ConversationEvent::UserMessage { text: text.into() },
+            checkpoint: checkpoint.map(str::to_string),
+        };
+        let events = vec![message("a", Some("u1")), message("b", None)];
+        super::route_conversation(&state, "r/lane/lead", 1, events).await;
+        let mut next = || serde_json::to_value(rx.try_recv().unwrap().1).unwrap();
+        let (first, second) = (next(), next());
+        assert_eq!(first["checkpoint"], "u1");
+        assert!(first["event"].get("checkpoint").is_none());
+        assert!(second.get("checkpoint").is_none());
     }
 
     #[tokio::test]
@@ -742,26 +789,26 @@ mod tests {
     #[test]
     fn session_init_goes_after_replay_start() {
         let mut ev = vec![
-            ConversationEvent::ReplayStart,
-            ConversationEvent::ReplayEnd { in_flight: false },
+            ConversationEvent::ReplayStart.into(),
+            ConversationEvent::ReplayEnd { in_flight: false }.into(),
         ];
         super::splice_session_init(&mut ev, Some(init_ev()));
-        assert!(matches!(ev[0], ConversationEvent::ReplayStart));
-        assert!(matches!(ev[1], ConversationEvent::SessionInit { .. }));
+        assert!(matches!(ev[0].event, ConversationEvent::ReplayStart));
+        assert!(matches!(ev[1].event, ConversationEvent::SessionInit { .. }));
     }
 
     #[test]
     fn no_retained_init_leaves_events_untouched() {
-        let mut ev = vec![ConversationEvent::ReplayStart];
+        let mut ev = vec![ConversationEvent::ReplayStart.into()];
         super::splice_session_init(&mut ev, None);
         assert_eq!(ev.len(), 1);
     }
 
     #[test]
     fn without_replay_start_it_goes_first() {
-        let mut ev = vec![ConversationEvent::ReplayEnd { in_flight: false }];
+        let mut ev = vec![ConversationEvent::ReplayEnd { in_flight: false }.into()];
         super::splice_session_init(&mut ev, Some(init_ev()));
-        assert!(matches!(ev[0], ConversationEvent::SessionInit { .. }));
+        assert!(matches!(ev[0].event, ConversationEvent::SessionInit { .. }));
     }
 
     #[tokio::test]

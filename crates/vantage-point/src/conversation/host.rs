@@ -12,6 +12,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use super::claude_context::ClaudeContext;
 use super::claude_queries::{McpServerStatus, mcp_servers, suggested_paths};
 use super::claude_queue::{QueuedMessage, SendQueue};
+use super::claude_rewind::RewindFilesResult;
 use super::claude_settings::{
     ClaudeCatalog, ClaudeSettings, commands_changed, normalized_effort,
     normalized_non_default_model, normalized_output_style,
@@ -30,6 +31,8 @@ const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 // 応答しない MCP server への再接続は、CLI が 30 秒で諦めて理由を返す（実測）。それを受け取れる長さにする。
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+// 戻すファイルの数だけ読み書きする。途中で諦めると、戻ったかどうかが分からなくなる。
+const REWIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 type ControlReceiver = oneshot::Receiver<Result<serde_json::Value, String>>;
@@ -81,6 +84,9 @@ fn fold_in_flight(f: &mut InFlight, out: &super::claude_translate::Ingested) {
 }
 
 pub const RESUME_INTERRUPTED_TURN_ENV: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
+
+/// `rewind_files` が戻せるよう、turn ごとにファイルの控えを取らせる。
+const FILE_CHECKPOINTING_ENV: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
 
 /// stdin が閉じた後、`claude -p` が残った背景の仕事を待つ上限（ミリ秒）。
 ///
@@ -463,6 +469,20 @@ impl ClaudeConfigHandle {
             .ok_or_else(|| "cancel_async_message の応答に結果がありません".to_string())
     }
 
+    /// `user_message_id` の発話の直前までファイルを戻す。`dry_run` なら何が変わるかだけを返す。
+    pub async fn rewind_files(
+        &self,
+        user_message_id: &str,
+        dry_run: bool,
+    ) -> Result<RewindFilesResult, String> {
+        let request = serde_json::json!({
+            "subtype": "rewind_files", "user_message_id": user_message_id, "dry_run": dry_run,
+        });
+        let response = self.query_within(request, REWIND_TIMEOUT).await?;
+        RewindFilesResult::from_response(&response, dry_run)
+            .ok_or_else(|| "rewind_files の応答を読めません".to_string())
+    }
+
     async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
         self.query_within(request, QUERY_TIMEOUT).await
     }
@@ -650,6 +670,12 @@ impl CliFlags {
         }
         args
     }
+
+    /// 戻す先は発話の `uuid` で指す。それを渡せない CLI では、ファイルの控えを取っても使えない。
+    fn envs(self) -> Option<(&'static str, &'static str)> {
+        self.replay_user_messages
+            .then_some((FILE_CHECKPOINTING_ENV, "1"))
+    }
 }
 
 // --help / --version は未知 option を黙殺するため probe に使わない。
@@ -800,6 +826,7 @@ impl ClaudeHost {
 
         let flags = supported_cli_flags(&claude_path);
         cmd.args(flags.args());
+        cmd.envs(flags.envs());
 
         cmd.args(permission_mode_args(config.permission_mode.as_deref()));
 
@@ -1738,6 +1765,23 @@ mod tests {
     }
 
     #[test]
+    fn files_are_checkpointed_only_when_messages_can_be_named() {
+        let envs = |replay_user_messages| {
+            CliFlags {
+                forward_subagent_text: true,
+                prompt_suggestions: true,
+                replay_user_messages,
+            }
+            .envs()
+        };
+        assert_eq!(
+            envs(true),
+            Some(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"))
+        );
+        assert_eq!(envs(false), None);
+    }
+
+    #[test]
     fn only_supported_flags_are_passed() {
         let args = |forward_subagent_text, prompt_suggestions, replay_user_messages| {
             CliFlags {
@@ -2371,6 +2415,114 @@ mod tests {
             text.contains("CHARLIE") && !text.contains("BRAVO"),
             "{text}"
         );
+        host.stop().await.ok();
+    }
+
+    /// 実 CLI が、turn を始めた発話の直前までファイルを戻す。途中に入った発話へは戻せない。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、2 turn）"]
+    async fn real_cli_rewinds_files_to_the_message_that_started_the_turn() {
+        use std::time::Duration;
+
+        let [start, steer, next] = [(); 3].map(|()| uuid::Uuid::new_v4().to_string());
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (file, created) = (tmp.path().join("f.txt"), tmp.path().join("new.txt"));
+        std::fs::write(&file, "before\n").unwrap();
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: Some("bypassPermissions".to_string()),
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let queue = host.send_queue().expect("--replay-user-messages 対応");
+        let mut events = host.subscribe();
+        let send = |id: &str, text: &'static str| {
+            let id = id.to_string();
+            let host = &host;
+            async move {
+                let origin = SubmitOrigin::Human {
+                    client_id: Some(&id),
+                    typed: None,
+                };
+                host.submit_with_images(text, &[], origin).await.unwrap();
+            }
+        };
+        let handle = host.config_handle();
+        let session = tokio::time::timeout(Duration::from_secs(150), async {
+            send(
+                &start,
+                "Do these in order: 1) Read f.txt. 2) Use the Edit tool to replace before with after \
+                 in f.txt. 3) Use the Write tool to create new.txt containing hi. \
+                 4) Run bash `sleep 5` in the foreground. 5) Reply DONE.",
+            )
+            .await;
+            loop {
+                if let ConversationEvent::ToolCall { name, .. } = events.recv().await.unwrap()
+                    && name == "Bash"
+                {
+                    break;
+                }
+            }
+            send(&steer, "Also say BRAVO.").await;
+            let mut turns = 0;
+            loop {
+                if let ConversationEvent::TurnCompleted { session_id, .. } =
+                    events.recv().await.unwrap()
+                {
+                    turns += 1;
+                    if turns == 2 {
+                        break session_id;
+                    }
+                    send(&next, "Reply only: hi").await;
+                }
+            }
+        })
+        .await
+        .expect("turn が終わらない");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+
+        let steered = handle.rewind_files(&steer, true).await.unwrap();
+        assert!(
+            !steered.can_rewind && steered.error.is_some(),
+            "{steered:?}"
+        );
+        let unchanged = handle.rewind_files(&next, true).await.unwrap();
+        assert_eq!(unchanged.files_changed, Some(vec![]));
+
+        let preview = handle.rewind_files(&start, true).await.unwrap();
+        println!("preview: {preview:?}");
+        assert_eq!(preview.files_changed.as_ref().map(Vec::len), Some(2));
+        assert_eq!((preview.insertions, preview.deletions), (1, 2));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "after\n",
+            "下見は変えない"
+        );
+
+        let done = handle.rewind_files(&start, false).await.unwrap();
+        println!("rewound: {done:?}");
+        assert!(done.can_rewind);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+        assert!(!created.exists(), "新しく作られたファイルは消える");
+        assert!(!host.is_finished(), "engine は動いたまま");
+
+        // live と replay のどちらから見ても、戻せる発話は同じ。
+        assert_eq!(queue.snapshot().turn_starts, [start.clone(), next.clone()]);
+        let replayed: Vec<String> = crate::conversation::transcript::replay_events(&session)
+            .into_iter()
+            .filter_map(|e| e.checkpoint)
+            .collect();
+        assert_eq!(replayed, [start, next]);
         host.stop().await.ok();
     }
 

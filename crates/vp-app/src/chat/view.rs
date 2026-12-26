@@ -1263,6 +1263,11 @@ pub(crate) fn render_chat_view(
     {
         root = root.child(suggestion);
     }
+    if let Some(rewind) =
+        super::claude_rewind::render_claude_rewind(shell, lane, session_key, &chat, cwd, cx)
+    {
+        root = root.child(rewind);
+    }
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
     let sweep_band = super::engine_strip::render_composer_sweep_band(shell, lane, &chat, cx);
@@ -2564,6 +2569,7 @@ fn render_single_item(
             text,
             image_count,
             submission_id,
+            checkpoint,
             thumbnails,
             ..
         } => {
@@ -2598,6 +2604,15 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
+            header = header.children(super::claude_rewind::render_rewind_chip(
+                shell,
+                lane,
+                session_key,
+                chat,
+                checkpoint.as_deref(),
+                &theme,
+                cx,
+            ));
             let mut band = flat_user_band(&theme).child(header);
             if !thumbnails.is_empty() {
                 band = band.child(render_zoomable_thumbnail_strip(

@@ -1026,6 +1026,7 @@ pub(crate) async fn drop_closing_shells<T>(
                     session,
                     event: crate::conversation::stopped_shell(event),
                     context_breakdown: Vec::new(),
+                    checkpoint: None,
                 })
                 .await;
         }

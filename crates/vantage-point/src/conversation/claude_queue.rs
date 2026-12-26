@@ -24,6 +24,8 @@ pub(crate) struct QueueSnapshot {
     pub queued: Vec<QueuedMessage>,
     /// Claude に渡らずに取り消された発話。
     pub withdrawn: Vec<String>,
+    /// turn を始めた発話。ファイルを戻せるのはこれだけ（`rewind_files`）。
+    pub turn_starts: Vec<String>,
 }
 
 /// stdout の 1 行が伝える、発話の行方。
@@ -31,6 +33,8 @@ pub(crate) struct QueueSnapshot {
 enum Progress {
     Queued(String),
     Cancelled(String),
+    /// エコーより先に届けば、その発話で turn が始まった。後なら、turn の途中に入ったか、次の発話とまとめられた。
+    Started(String),
     /// Claude に渡った、または待ち行列から消えた。
     Left(String),
 }
@@ -47,6 +51,7 @@ fn progress(line: &str) -> Option<Progress> {
         "command_lifecycle" => Some(match v["state"].as_str() {
             Some("queued") => Progress::Queued(id("command_uuid")),
             Some("cancelled") => Progress::Cancelled(id("command_uuid")),
+            Some("started") => Progress::Started(id("command_uuid")),
             _ => Progress::Left(id("command_uuid")),
         }),
         "user" if v["isReplay"] == true => Some(Progress::Left(id("uuid"))),
@@ -67,14 +72,20 @@ pub(crate) struct State {
     entries: Vec<Entry>,
     /// engine が終わるまで捨てない: 欠けた id を、client は Claude に渡ったと読む。
     withdrawn: Vec<String>,
+    /// 同じく捨てない: 配信はまとめられるので、途中の一覧は client に届かないことがある。
+    turn_starts: Vec<String>,
 }
 
 impl State {
     /// 見える状態が変わったら true。
     fn apply(&mut self, progress: &Progress) -> bool {
-        let (Progress::Queued(id) | Progress::Cancelled(id) | Progress::Left(id)) = progress;
+        let (Progress::Queued(id)
+        | Progress::Cancelled(id)
+        | Progress::Started(id)
+        | Progress::Left(id)) = progress;
         let Some(at) = self.entries.iter().position(|e| e.message.id == *id) else {
             // 渡った後の `cancelled` は、実行中の turn の中断。発話は会話に残っている。
+            // エコーの後の `started` は、turn の始まりではない。
             return false;
         };
         match progress {
@@ -82,6 +93,11 @@ impl State {
             Progress::Cancelled(_) => {
                 self.entries.remove(at);
                 self.withdrawn.push(id.clone());
+                true
+            }
+            Progress::Started(_) => {
+                self.entries.remove(at);
+                self.turn_starts.push(id.clone());
                 true
             }
             Progress::Left(_) => self.entries.remove(at).waiting,
@@ -114,6 +130,7 @@ impl SendQueue {
                 .map(|e| e.message.clone())
                 .collect(),
             withdrawn: state.withdrawn.clone(),
+            turn_starts: state.turn_starts.clone(),
         }
     }
 
@@ -211,7 +228,8 @@ mod tests {
             queue.observe_line(&lifecycle("a", "queued"));
             assert_eq!(queue.snapshot().queued, [message("a")]);
             queue.observe_line(&left);
-            assert_eq!(queue.snapshot(), QueueSnapshot::default(), "{left}");
+            assert!(queued(&queue).is_empty(), "{left}");
+            assert!(queue.snapshot().withdrawn.is_empty(), "{left}");
         }
     }
 
@@ -231,6 +249,31 @@ mod tests {
         queue.observe_line(&lifecycle("a", "cancelled"));
         assert_eq!(queued(&queue), ["b"]);
         assert!(queue.snapshot().withdrawn.is_empty());
+    }
+
+    /// 2.1.355 で実測した並び。`started` がエコーより先に来た発話にだけ checkpoint があった。
+    #[test]
+    fn only_a_message_that_started_its_turn_can_be_rewound_to() {
+        let queue = waiting(&["first", "steered", "merged", "last"]);
+        for line in [
+            lifecycle("first", "started"),
+            echo("first"),
+            // turn の途中に入った。
+            echo("steered"),
+            lifecycle("steered", "started"),
+            lifecycle("steered", "completed"),
+            lifecycle("first", "completed"),
+            // 待っていた 2 つが、次の 1 つの turn にまとめられた。
+            echo("merged"),
+            lifecycle("merged", "started"),
+            lifecycle("last", "started"),
+            echo("last"),
+        ] {
+            assert!(queue.observe_line(&line));
+        }
+        assert_eq!(queue.snapshot().turn_starts, ["first", "last"]);
+        queue.clear();
+        assert_eq!(queue.snapshot().turn_starts, ["first", "last"]);
     }
 
     #[test]
@@ -267,6 +310,7 @@ mod tests {
         let queue = SendQueue::default();
         let mut rx = queue.subscribe();
         queue.sending(message("a"));
+        queue.observe_line(&echo("a"));
         queue.observe_line(&lifecycle("a", "started"));
         queue.clear();
         assert!(!rx.has_changed().unwrap());

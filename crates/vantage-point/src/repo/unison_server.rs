@@ -98,6 +98,9 @@ pub(crate) async fn dispatch_repo_method(
         "conversation_cancel_queued" => {
             claude_control_ops::handle_cancel_queued(state, payload).await
         }
+        "conversation_rewind_files" => {
+            claude_control_ops::handle_rewind_files(state, payload).await
+        }
         "conversation_session_list" => {
             conversation_ops::handle_conversation_session_list(state, payload).await
         }

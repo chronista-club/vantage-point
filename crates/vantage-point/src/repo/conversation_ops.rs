@@ -395,6 +395,7 @@ pub(crate) async fn handle_conversation_interrupt(
                     message: format!("停止の時に engine が動いていませんでした: {e}"),
                 },
                 context_breakdown: Vec::new(),
+                checkpoint: None,
             })
             .await;
     }
@@ -1219,6 +1220,7 @@ pub(crate) async fn handle_session_now(
                 text: text.to_string(),
             },
             context_breakdown: Vec::new(),
+            checkpoint: None,
         })
         .await;
     Ok(serde_json::json!({ "ok": true, "lane": lane, "session": session }))
@@ -1389,6 +1391,7 @@ pub(crate) async fn handle_conversation_set_settings(
                         session,
                         event,
                         context_breakdown: Vec::new(),
+                        checkpoint: None,
                     })
                     .await;
             }

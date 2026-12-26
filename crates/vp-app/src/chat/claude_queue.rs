@@ -32,6 +32,8 @@ struct Snapshot {
     queued: Vec<QueuedMessage>,
     #[serde(default)]
     withdrawn: Vec<String>,
+    #[serde(default)]
+    turn_starts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,10 +168,23 @@ impl ChatState {
                 text: landed.message.text,
                 submission_id: None,
                 client_id: Some(landed.message.id),
+                checkpoint: None,
                 image_count: landed.message.image_count,
                 images: Vec::new(),
                 thumbnails: Vec::new(),
             }));
+        }
+        // 会話に戻した後で印を付ける。待ってから turn を始めた発話も対象になる。
+        for item in &mut self.items {
+            if let ChatItem::User {
+                client_id: Some(id),
+                checkpoint: checkpoint @ None,
+                ..
+            } = item
+                && snapshot.turn_starts.contains(id)
+            {
+                *checkpoint = Some(id.clone());
+            }
         }
         // 応答を待っていない依頼は、発話が渡っていたら終わり。
         self.claude_queue.cancels.retain(|c| {

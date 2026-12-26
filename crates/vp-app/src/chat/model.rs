@@ -985,6 +985,8 @@ pub enum ChatItem {
         text: String,
         submission_id: Option<String>,
         client_id: Option<String>,
+        /// この発話の直前までファイルを戻せる時の id（Claude）。
+        checkpoint: Option<String>,
         image_count: usize,
         images: Vec<WireImage>,
         thumbnails: Vec<Arc<gpui::Image>>,
@@ -1425,6 +1427,8 @@ pub struct ChatState {
     pub claude_live: super::claude_tasks::ClaudeLive,
     /// Claude の中で順番を待っている発話。
     pub(super) claude_queue: super::claude_queue::ClaudeQueue,
+    /// 発話の前までファイルを戻す操作の確認と結果。
+    pub(super) claude_rewind: super::claude_rewind::ClaudeRewind,
     /// Claude が出した次の発話の候補。出してよいかは [`Self::offered_suggestion`] が決める。
     prompt_suggestion: Option<String>,
     pub replaying: bool,
@@ -1813,6 +1817,7 @@ impl ChatState {
         }
         self.prompt_suggestion = None;
         self.claude_queue.clear_error();
+        self.claude_rewind.close();
         // UUID の id は Claude への発話だけ（`VpShell::next_submission_id`）。
         if !images.is_empty()
             && (self.is_streaming || self.has_unanswered_prompt())
@@ -1844,6 +1849,7 @@ impl ChatState {
             text,
             submission_id: Some(request_id.clone()),
             client_id: Some(request_id),
+            checkpoint: None,
             image_count,
             images,
             thumbnails: Vec::new(),
@@ -1852,16 +1858,20 @@ impl ChatState {
         true
     }
 
+    /// 会話が止まっている: 応答中でも、送信中でも、回答待ちでも、読み直し中でもない。
+    pub(super) fn between_turns(&self) -> bool {
+        !self.is_streaming
+            && !self.replaying
+            && self.submission.is_none()
+            && !self.has_unanswered_prompt()
+    }
+
     /// 今出してよい候補。入力を始めたら隠し、消して空に戻せばまた出す。
     #[must_use]
     pub fn offered_suggestion(&self, draft_empty: bool) -> Option<&str> {
-        let between_turns = !self.is_streaming
-            && !self.replaying
-            && self.submission.is_none()
-            && !self.has_unanswered_prompt();
         self.prompt_suggestion
             .as_deref()
-            .filter(|_| draft_empty && between_turns)
+            .filter(|_| draft_empty && self.between_turns())
     }
 
     /// 候補を取り出して閉じる（入力欄へ入れる時・✕ で閉じる時）。
@@ -2415,6 +2425,10 @@ impl ChatState {
                     text,
                     submission_id: None,
                     client_id: echo_client_id.map(str::to_string),
+                    checkpoint: ev
+                        .get("checkpoint")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                     image_count,
                     images: Vec::new(),
                     thumbnails,
@@ -2908,6 +2922,9 @@ impl ChatState {
                 });
             }
             _ => {}
+        }
+        if !self.between_turns() {
+            self.claude_rewind.close();
         }
     }
 

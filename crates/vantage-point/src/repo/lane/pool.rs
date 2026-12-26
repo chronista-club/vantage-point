@@ -1338,6 +1338,7 @@ impl LanePool {
                         message: error.to_string(),
                     },
                     context_breakdown: Vec::new(),
+                    checkpoint: None,
                 })
                 .await;
         }

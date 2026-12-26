@@ -263,6 +263,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                             session,
                             event,
                             context_breakdown,
+                            checkpoint: None,
                         })
                         .await;
                 }
@@ -416,6 +417,7 @@ pub(crate) async fn deliver_send_queue(
             session,
             queued: snapshot.queued,
             withdrawn: snapshot.withdrawn,
+            turn_starts: snapshot.turn_starts,
         })
         .await;
 }
@@ -471,6 +473,7 @@ async fn deliver_replay(
                     session,
                     event,
                     context_breakdown: Vec::new(),
+                    checkpoint: None,
                 })
                 .await;
         }
