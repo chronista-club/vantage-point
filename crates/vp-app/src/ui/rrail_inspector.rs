@@ -515,7 +515,8 @@ pub(crate) fn inspect_target_chip(
 
 /// R-Peek に埋め込む `InspectRack`（ROTO ⇄ LPD8）の VP 側の見せ方（calculation）。
 /// faceplate の役割名は VP 語彙の `INSPECT`（上流の既定値と同じ値を、VP の契約として明示する）。
-/// ノブの列数は上流の `Auto` に任せ、R-Peek の実幅に合わせて `4×2` / `2×4` / `1×8` を切り替える。
+/// ノブの列数は上流の `Auto`（実幅が 268px 未満で `4×2`、600px 以上で `1×8`、その間は `2×4`）に任せる。
+/// drawer 幅は 320〜560px なので、今の R-Peek では `2×4` になる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VpInspectRackLayout {
     pub(crate) role_label: &'static str,

@@ -759,7 +759,8 @@ pub(crate) fn render_settings_overlay(
         .max_w(logical_px(720.))
         .h(gpui::relative(0.88))
         .max_h(logical_px(760.))
-        .rounded(logical_px(tokens::RADIUS_M))
+        // 中身の `CreoEdgeShell` は矩形の地を敷き、角丸を指定できないので、枠は小さい半径にする
+        .rounded(logical_px(tokens::RADIUS_S))
         .overflow_hidden()
         .shadow_lg()
         .border_1()

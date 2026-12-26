@@ -26,7 +26,7 @@ pub(crate) const COMPOSER_LINE_HEIGHT_PX: f32 =
 pub(crate) const COMPOSER_TEXTAREA_BLEED_Y_PX: f32 = 2.0;
 
 /// 入力欄の器をデッキの内縁から上と左右に入れる量。器は矩形でしか切れないので、角丸（`RADIUS_S` = 8px）の
-/// デッキの上 2 隅から地がはみ出さないだけ内側へ入れる（8px では 2.05px より大きい値が要る）。
+/// デッキの上 2 隅で地が枠の内縁より外へ出ないだけ内側へ入れる（8px では 2.05px より大きい値が要る）。
 pub(crate) const COMPOSER_INPUT_INSET_PX: f32 = 3.0;
 
 /// デッキ内枠から入力テキスト開始位置までの左右余白（`CreoTextarea` 既定 `SPACING_M` の半分）。
@@ -39,7 +39,7 @@ pub(crate) const COMPOSER_TEXTAREA_BLEED_X_PX: f32 =
 
 /// デッキのうち、入力欄の文字領域以外が使う高さ:
 /// textarea の上下 padding（`SPACING_S` × 2）と自前枠（1px × 2）から押し出し（2px × 2）を引いた残り
-/// + 器の上の inset 1px + 区切り線 1px + ボタン段（ボタン 32px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
+/// + 器の上の inset 3px + 区切り線 1px + ボタン段（ボタン 32px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
 pub(crate) const COMPOSER_DECK_CHROME_BUDGET_PX: f32 = tokens::SPACING_S * 2.0 + 2.0
     - COMPOSER_TEXTAREA_BLEED_Y_PX * 2.0
     + COMPOSER_INPUT_INSET_PX

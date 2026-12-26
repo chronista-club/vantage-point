@@ -909,6 +909,8 @@ pub(crate) fn render_lane_switcher_overlay(
         .border_t_1()
         .border_color(to_rgba(theme.surface_border_subtle))
         .bg(to_rgba(theme.surface_bg_subtle))
+        // card の角丸は矩形でしか切れないので、下端の地は内縁の半径で丸める
+        .rounded_b(logical_px(tokens::RADIUS_M - 1.0))
         .flex()
         .items_center()
         .justify_between()
