@@ -42,6 +42,11 @@ pub(crate) const LANES_SEARCH_KEY_CONTEXT: &str = "LanesSearch";
 
 /// 検索欄の高さ。`CreoInput` は 44px のタップ高を持つので、上下を切り落として 1 行のヘッダーに収める。
 const FIELD_HEIGHT_PX: f32 = 28.0;
+/// `CreoInput` を切る矩形を、丸い枠の内側へ入れる量（左右）。gpui の切り抜きは矩形なので、
+/// 隅が枠の角丸の内縁に収まるだけ内側に寄せる。
+const FIELD_CLIP_INSET_X_PX: f32 = 5.0;
+/// 同じく上下。大きくすると入力行（22.4px）の上下が欠ける。
+const FIELD_CLIP_INSET_Y_PX: f32 = 2.0;
 
 /// 検索語と、結果の中で選んでいる位置（data）。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -263,12 +268,12 @@ pub(crate) fn render_search_field(
 ) -> AnyElement {
     let theme = cx.creo_theme();
     let search = &shell.lanes_panel.search;
-    // 右端の席。`CreoInput` の左右の余白（18px）に、虫眼鏡と `×` がそれぞれ収まる
+    // 右端の席。`CreoInput` の左右の余白（枠 1px + `SPACING_M`）に、虫眼鏡と `×` がそれぞれ収まる
     let trailing = div()
         .absolute()
         .top_0()
         .bottom_0()
-        .right(logical_px(2.0))
+        .right(logical_px(1.0))
         .flex()
         .items_center();
     let trailing = if search.cursor.query.is_empty() {
@@ -356,17 +361,36 @@ pub(crate) fn render_search_field(
         .flex_1()
         .min_w_0()
         .h(logical_px(FIELD_HEIGHT_PX))
-        .overflow_hidden()
         .rounded(logical_px(tokens::RADIUS_S))
+        // 地は外側の角丸の div が塗る。`CreoInput` は内側の矩形で切り、隅を丸い枠の中に収める
+        .bg(to_rgba(theme.surface_bg_base))
+        // 切り抜きの外（縁の数 px）を押しても入力欄に入れるようにする
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|shell, _ev, window, cx| {
+                let focus = shell.lanes_panel.search.input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }),
+        )
         .child(
             div()
                 .absolute()
-                .top(logical_px(
-                    (FIELD_HEIGHT_PX - tokens::LAYOUT_TARGET_TAP) * 0.5,
-                ))
-                .left_0()
-                .right_0()
-                .child(search.input.clone()),
+                .top(logical_px(FIELD_CLIP_INSET_Y_PX))
+                .bottom(logical_px(FIELD_CLIP_INSET_Y_PX))
+                .left(logical_px(FIELD_CLIP_INSET_X_PX))
+                .right(logical_px(FIELD_CLIP_INSET_X_PX))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .top(logical_px(
+                            (FIELD_HEIGHT_PX - tokens::LAYOUT_TARGET_TAP) * 0.5
+                                - FIELD_CLIP_INSET_Y_PX,
+                        ))
+                        .left(logical_px(-FIELD_CLIP_INSET_X_PX))
+                        .right(logical_px(-FIELD_CLIP_INSET_X_PX))
+                        .child(search.input.clone()),
+                ),
         )
         .child(field_border)
         .child(
@@ -667,6 +691,19 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn search_field_clip_stays_inside_the_rounded_border_and_keeps_the_text_line() {
+        // 角丸の中心から切り抜き矩形の隅までが、枠の内縁（半径 r - 1）より内側
+        let r = tokens::RADIUS_S;
+        let corner = (r - FIELD_CLIP_INSET_X_PX)
+            .max(0.0)
+            .hypot((r - FIELD_CLIP_INSET_Y_PX).max(0.0));
+        assert!(corner < r - 1.0, "corner={corner} inner_r={}", r - 1.0);
+        // `CreoInput` の行の高さ（文字サイズ × 1.4）が、切り抜いた高さに収まる
+        let line = tokens::TYPOGRAPHY_SIZE_M * 1.4;
+        assert!(FIELD_HEIGHT_PX - FIELD_CLIP_INSET_Y_PX * 2.0 >= line);
     }
 
     #[test]

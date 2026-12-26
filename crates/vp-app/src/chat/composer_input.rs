@@ -25,21 +25,21 @@ pub(crate) const COMPOSER_LINE_HEIGHT_PX: f32 =
 /// 完全に追い出す（1px だと 4 隅で内側の円弧が覗く）。
 pub(crate) const COMPOSER_TEXTAREA_BLEED_Y_PX: f32 = 2.0;
 
-/// 入力欄の器をデッキの内縁から上と左右に入れる量。デッキ外枠 1px + この 1px で、押し出した textarea の
-/// 角丸の中心がデッキ外縁の角丸の中心と重なり、地が角丸の外へはみ出さない。
-pub(crate) const COMPOSER_INPUT_INSET_PX: f32 = 1.0;
+/// 入力欄の器をデッキの内縁から上と左右に入れる量。器は矩形でしか切れないので、角丸（`RADIUS_S` = 8px）の
+/// デッキの上 2 隅で地が枠の内縁より外へ出ないだけ内側へ入れる（8px では 2.05px より大きい値が要る）。
+pub(crate) const COMPOSER_INPUT_INSET_PX: f32 = 3.0;
 
-/// デッキ内枠から入力テキスト開始位置までの左右余白（`CreoTextarea` 既定 `SPACING_M` = 18px の半分 = 9px）。
+/// デッキ内枠から入力テキスト開始位置までの左右余白（`CreoTextarea` 既定 `SPACING_M` の半分）。
 pub(crate) const COMPOSER_TEXTAREA_PAD_X_PX: f32 = tokens::SPACING_M * 0.5;
 
-/// textarea を左右に器の外へ押し出す量。`CreoTextarea` 自前の 1px 枠 + `SPACING_M`（18px）の横余白のうち
-/// 余分をクリップ外へ逃がし、デッキ内縁からの実効横余白を [`COMPOSER_TEXTAREA_PAD_X_PX`]（9px）に揃える。
+/// textarea を左右に器の外へ押し出す量。`CreoTextarea` 自前の 1px 枠 + `SPACING_M` の横余白のうち
+/// 余分をクリップ外へ逃がし、デッキ内縁からの実効横余白を [`COMPOSER_TEXTAREA_PAD_X_PX`] に揃える。
 pub(crate) const COMPOSER_TEXTAREA_BLEED_X_PX: f32 =
     COMPOSER_INPUT_INSET_PX + 1.0 + tokens::SPACING_M - COMPOSER_TEXTAREA_PAD_X_PX;
 
 /// デッキのうち、入力欄の文字領域以外が使う高さ:
 /// textarea の上下 padding（`SPACING_S` × 2）と自前枠（1px × 2）から押し出し（2px × 2）を引いた残り
-/// + 器の上の inset 1px + 区切り線 1px + ボタン段（ボタン 32px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
+/// + 器の上の inset 3px + 区切り線 1px + ボタン段（ボタン 32px + 上下 `SPACING_XS`）+ デッキ外枠の上下 1px。
 pub(crate) const COMPOSER_DECK_CHROME_BUDGET_PX: f32 = tokens::SPACING_S * 2.0 + 2.0
     - COMPOSER_TEXTAREA_BLEED_Y_PX * 2.0
     + COMPOSER_INPUT_INSET_PX
@@ -132,9 +132,9 @@ mod tests {
 
     #[test]
     fn chrome_budget_matches_the_deck_layout() {
-        // 14（textarea の padding 16 + 自前枠 2 − 押し出し 4）+ 1（器の上の inset）+ 1（区切り線）
+        // 14（textarea の padding 16 + 自前枠 2 − 押し出し 4）+ 3（器の上の inset）+ 1（区切り線）
         // + 32（ボタン）+ 8（ボタン段の上下余白）+ 2（外枠）
-        assert!((CHROME - 58.0).abs() < 1e-5, "chrome={CHROME}");
+        assert!((CHROME - 60.0).abs() < 1e-5, "chrome={CHROME}");
     }
 
     #[test]
@@ -160,14 +160,14 @@ mod tests {
 
     #[test]
     fn effective_horizontal_pad_is_half_of_textarea_default_and_stays_unclipped() {
-        // デッキ内縁からの実効左右余白 = 器 inset (1) - 横押し出し + textarea 枠 (1) + SPACING_M (18) = 9px
+        // デッキ内縁からの実効左右余白 = 器 inset - 横押し出し + textarea 枠 (1) + SPACING_M = SPACING_M の半分
         let effective_pad_x =
             COMPOSER_INPUT_INSET_PX - COMPOSER_TEXTAREA_BLEED_X_PX + 1.0 + tokens::SPACING_M;
         assert!(
-            (effective_pad_x - 9.0).abs() < 1e-5,
+            (effective_pad_x - tokens::SPACING_M * 0.5).abs() < 1e-5,
             "effective_pad_x={effective_pad_x}"
         );
-        // 器のクリップ端からテキスト領域までの距離（8px）が正で、先頭カーソル（2px）が欠けないこと
+        // 器のクリップ端からテキスト領域までの距離が正で、先頭カーソル（2px）が欠けないこと
         let clip_to_text_x = -COMPOSER_TEXTAREA_BLEED_X_PX + 1.0 + tokens::SPACING_M;
         assert!(
             clip_to_text_x >= 4.0,

@@ -71,7 +71,7 @@ const CHAT_SCROLL_EPSILON_PX: f32 = 0.5;
 
 /// Chat 面の左右インセット（フラット・ストリーム）。タイムラインの各要素・Status Header・Notices・
 /// Plan・Dock・Engine Strip・Composer のテキスト開始位置をこの 1 本の縦ラインに揃える。
-/// `tokens::SPACING_M` は 18px なので使えず、実値 12px を持つ（`SPACING_S` は 8px）。
+/// `tokens::SPACING_M` は 16px なので使えず、実値 12px を持つ（`SPACING_S` は 8px）。
 pub(super) const CHAT_CONTENT_PAD_X_PX: f32 = 12.0;
 /// 左端アクセント線（User 帯・HITL の図・作業の縦ガイド）の太さ。
 const CHAT_ACCENT_W_PX: f32 = 2.0;
@@ -4765,7 +4765,8 @@ fn render_slash_popup(
         .w_full()
         .flex()
         .flex_col()
-        .py(logical_px(tokens::SPACING_XS))
+        // 全幅の行の地が角丸の外へ出ないだけ、上下を空ける
+        .py(logical_px(tokens::SPACING_XS + 2.0))
         .rounded(logical_px(tokens::RADIUS_M))
         .bg(to_rgba(theme.surface_surface))
         .border_1()
@@ -5201,8 +5202,8 @@ fn render_composer(
     );
     // 上段 = 入力欄。`CreoTextarea` 自前の枠（1px・角丸）を、overflow_hidden の器（gpui のクリップは矩形）の
     // 外へ押し出して切る。textarea の地は `surface_bg_base` でデッキの地と同色なので、切った縁は見えない。
-    // 器を上と左右に 1px 内側へ入れるのは、押し出した textarea の角丸（半径 RADIUS_S）の中心を
-    // デッキ外縁の角丸の中心に重ねるため（入れないと、上の 2 隅で地がデッキの角丸の外へ僅かにはみ出す）。
+    // 器を上と左右に `COMPOSER_INPUT_INSET_PX` だけ内側へ入れるのは、矩形で切られた地の上 2 隅を
+    // デッキの角丸（半径 RADIUS_S）の枠の内縁に収めるため（足りないと、地が隅で枠線にかかる・はみ出す）。
     let input_wrapper = div()
         .min_w_0()
         .mt(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))

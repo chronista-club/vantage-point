@@ -387,7 +387,12 @@ pub(crate) fn render_zoomed_attachment(
             .w(logical_px(ZOOM_MEDIUM_W_PX))
             .max_h(logical_px(ZOOM_MEDIUM_MAX_H_PX)),
     };
-    frame.child(img(image).size_full().object_fit(ObjectFit::Contain))
+    frame.child(
+        img(image)
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .rounded(logical_px(tokens::RADIUS_S - 1.0)),
+    )
 }
 
 fn icon_button(
@@ -487,6 +492,7 @@ fn render_image_card(
         Some(image) => img(image)
             .size_full()
             .object_fit(ObjectFit::Contain)
+            .rounded_b(logical_px(tokens::RADIUS_S - 1.0))
             .into_any_element(),
         None => div()
             .size_full()

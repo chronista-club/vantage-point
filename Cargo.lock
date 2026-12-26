@@ -1933,8 +1933,8 @@ dependencies = [
 
 [[package]]
 name = "creo-ui"
-version = "0.12.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+version = "0.15.0"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=89a70196a695ba78245519781456e19065d32671#89a70196a695ba78245519781456e19065d32671"
 dependencies = [
  "kdl",
 ]
@@ -1942,7 +1942,7 @@ dependencies = [
 [[package]]
 name = "creo-ui-gpui"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=89a70196a695ba78245519781456e19065d32671#89a70196a695ba78245519781456e19065d32671"
 dependencies = [
  "async-channel",
  "creo-ui",
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "creo-ui-inspector"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=89a70196a695ba78245519781456e19065d32671#89a70196a695ba78245519781456e19065d32671"
 dependencies = [
  "anyhow",
  "creo-ui",

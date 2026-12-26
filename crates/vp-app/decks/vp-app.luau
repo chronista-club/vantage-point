@@ -44,6 +44,10 @@ local macros = {
     end,
 }
 
+-- Lane ページの密度ノブ。control id は deck 内で一意なので別名にし、展開は同じ handler を使う
+-- （ノブの位置は 2 ページで別々に持つ）。
+macros["macro.lane_density"] = macros["macro.sidebar_density"]
+
 return {
     deck = deck,
     apply = function(control_id: string, val: any, app)

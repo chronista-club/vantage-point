@@ -1779,8 +1779,8 @@ mod tests {
         }
     }
 
-    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 26 フィールド（+ 3 マクロ = 29 コントロール）を
-    // ROTO 1 Setup（4 ページ = 4 バンク、各 8 席以内）に収め、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
+    // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 26 フィールド（+ 3 マクロ）を
+    // ROTO の 5 バンク（1 ページ = 1 バンク、各 8 席以内。DAW/MIX 投影なので 4 ページの Setup 上限は無い）に載せ、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
     #[test]
     fn bundled_vp_app_kdl_and_luau_deck_projects_all_26_controls_and_yields_to_local_override() {
         use creo_ui_inspector::{
@@ -1792,11 +1792,7 @@ mod tests {
 
         let spec = DeckSpec::parse_kdl(VP_APP_DECK_KDL).expect("bundled vp-app.kdl must parse");
         assert_eq!(spec.id, VP_APP_DECK_STEM);
-        assert_eq!(
-            spec.pages.len(),
-            4,
-            "bundled deck fits 1 ROTO Setup (4 pages = 4 banks)"
-        );
+        assert_eq!(spec.pages.len(), 5, "bundled deck has 5 pages = 5 banks");
         for page in &spec.pages {
             assert!(
                 !page.controls.is_empty() && page.controls.len() <= 8,
@@ -1818,14 +1814,15 @@ mod tests {
             .flat_map(|p| p.controls.iter())
             .map(|c| c.bind.as_deref().unwrap_or(c.id.as_str()))
             .collect();
-        // 29 コントロール = 26 実フィールド + 3 マクロ（`macro.*` は bind を持たず Luau が展開する）
-        assert_eq!(deck_bound_ids.len(), 29);
+        // 37 コントロール = 26 実フィールド + 3 マクロ（`macro.*` は bind を持たず Luau が展開する）
+        // + Lane ページの再掲 8（実フィールド 7 + `macro.lane_density`）
+        assert_eq!(deck_bound_ids.len(), 37);
         assert_eq!(
             deck_bound_ids
                 .iter()
                 .filter(|id| id.starts_with("macro."))
                 .count(),
-            3
+            4
         );
         assert_eq!(
             tunable_ids.len(),
@@ -1873,12 +1870,12 @@ mod tests {
         );
         assert_eq!(projected.source.error, None);
         let slots = projected.global_bank_slots.expect("curated 8-slot banks");
-        assert_eq!(slots.len(), 32, "4 pages * 8 seats = 32 ROTO seats");
+        assert_eq!(slots.len(), 40, "5 pages * 8 seats = 40 ROTO seats");
         let page_sizes: Vec<usize> = spec.pages.iter().map(|p| p.controls.len()).collect();
         assert_eq!(
             page_sizes,
-            vec![8, 8, 8, 5],
-            "Layout / View / Rhythm / Ambient"
+            vec![8, 8, 8, 5, 8],
+            "Layout / View / Rhythm / Ambient / Lane"
         );
         assert_eq!(
             spec.pages[0]
@@ -1922,6 +1919,49 @@ mod tests {
                 FIELD_SIDEBAR_GAP,
             ],
             "Ambient bank holds opacity faders + status/card/list"
+        );
+
+        // Lane ページは他ページの実フィールドを別名の control id で再掲する
+        // （parser は control id の重複を deck 全体で拒否するため）
+        let lane = &spec.pages[4];
+        assert_eq!(lane.id, "lane");
+        assert_eq!(
+            lane.controls
+                .iter()
+                .map(|c| c.bind.as_deref().unwrap_or(c.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                FIELD_SIDEBAR_WIDTH,
+                FIELD_SIDEBAR_PADDING,
+                FIELD_SIDEBAR_GAP,
+                FIELD_SIDEBAR_REPO_ICON_SIZE,
+                FIELD_SHOW_NOW_LINE,
+                FIELD_SHOW_BRANCH_META,
+                "macro.lane_density",
+                FIELD_AMBIENT_GUIDE_OPACITY,
+            ],
+        );
+        for c in &lane.controls {
+            let lcd = c.lcd.as_deref().expect("lane control declares lcd");
+            assert!(lcd.len() <= 12, "lane lcd `{lcd}` must be <= 12 chars");
+        }
+        let lane_page = &projected.global_pages[4];
+        assert_eq!(lane_page.lcd, "LANE");
+        assert!(lane_page.accent.is_some());
+        assert_eq!(lane_page.bank_start, 4);
+        assert_eq!(
+            mgr.route_set(&raw, "lane.sidebar.width", json!(320.0)),
+            vec![InspectorInbound::Set {
+                id: FIELD_SIDEBAR_WIDTH.into(),
+                value: json!(320.0),
+            }]
+        );
+        // 別名 macro も元の macro と同じ展開になる（handler 未登録だと黙って何もしない）
+        let lane_density = mgr.route_set(&raw, "macro.lane_density", json!(0.5));
+        assert_eq!(lane_density.len(), 3);
+        assert_eq!(
+            lane_density,
+            mgr.route_set(&raw, "macro.sidebar_density", json!(0.5))
         );
 
         let center_mutations = mgr.route_set(&raw, "macro.center_width", json!(0.5));
