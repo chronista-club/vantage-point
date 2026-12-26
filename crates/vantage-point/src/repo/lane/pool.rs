@@ -1558,7 +1558,7 @@ impl LanePool {
                     .and_then(crate::conversation::EngineSettings::claude)
                     .cloned()
                     .unwrap_or_default();
-                ChatHost::Claude(
+                ChatHost::Claude(Box::new(
                     crate::conversation::ClaudeHost::spawn_with_projection_observer(
                         crate::conversation::ClaudeHostConfig {
                             cwd: cwd.clone(),
@@ -1575,7 +1575,7 @@ impl LanePool {
                         self.projection_notify.clone(),
                     )
                     .map_err(spawn_error)?,
-                )
+                ))
             }
             // engine を持たない agent。focused は上流の mode ガードで塞がれるが、非 focused はここが唯一の防壁。
             None => {
@@ -3512,7 +3512,7 @@ mod tests {
         pool.chat_engines.entry(addr.clone()).or_default().insert(
             key,
             crate::conversation::ChatEngineSlot {
-                host: crate::conversation::ChatHost::Claude(host),
+                host: crate::conversation::ChatHost::Claude(Box::new(host)),
                 pump: tokio::spawn(async {}),
                 last_event_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

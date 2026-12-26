@@ -13,7 +13,7 @@ use tokio::sync::watch;
 /// 覚えておく取り消しの数。取り消しは 1 回の配信で伝わるので、配信がまとまっても足りる長さにする。
 const MAX_WITHDRAWN: usize = 32;
 
-/// 順番を待っている発話。`id` は発話の `uuid` で、CLI の transcript でも同じ値になる。
+/// 順番を待っている発話。`id` は CLI へ渡した発話の `uuid`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedMessage {
     pub id: String,
@@ -97,18 +97,21 @@ impl State {
 
 /// 今の待ち行列。値は 1 つだけで、古い状態が後から配られることはない。
 #[derive(Clone, Default)]
-pub(crate) struct SendQueue {
-    state: Arc<watch::Sender<State>>,
-    delivery: Arc<tokio::sync::Mutex<()>>,
+pub(crate) struct SendQueue(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    state: watch::Sender<State>,
+    delivery: tokio::sync::Mutex<()>,
 }
 
 impl SendQueue {
     pub(crate) fn subscribe(&self) -> watch::Receiver<State> {
-        self.state.subscribe()
+        self.0.state.subscribe()
     }
 
     pub(crate) fn snapshot(&self) -> QueueSnapshot {
-        let state = self.state.borrow();
+        let state = self.0.state.borrow();
         QueueSnapshot {
             queued: state
                 .entries
@@ -122,12 +125,12 @@ impl SendQueue {
 
     /// 配信の順番待ち。握っている間に [`Self::snapshot`] を読んで配れば、最後に配る値が必ず最新になる。
     pub(crate) async fn delivery(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.delivery.lock().await
+        self.0.delivery.lock().await
     }
 
     /// 送る前に覚える（CLI の返事が先に届いても取りこぼさない）。
     pub(crate) fn sending(&self, message: QueuedMessage) {
-        self.state.send_if_modified(|state| {
+        self.0.state.send_if_modified(|state| {
             state.entries.push(Entry {
                 message,
                 waiting: false,
@@ -151,12 +154,12 @@ impl SendQueue {
     }
 
     fn apply(&self, progress: &Progress) {
-        self.state.send_if_modified(|state| state.apply(progress));
+        self.0.state.send_if_modified(|state| state.apply(progress));
     }
 
     /// engine が終わった。待っていた発話の行方は、もう届かない。
     pub(crate) fn clear(&self) {
-        self.state.send_if_modified(|state| {
+        self.0.state.send_if_modified(|state| {
             let shown = state.entries.iter().any(|e| e.waiting);
             state.entries.clear();
             shown

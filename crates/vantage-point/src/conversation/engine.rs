@@ -225,7 +225,7 @@ impl<'a> SubmitOrigin<'a> {
 }
 
 pub enum ChatHost {
-    Claude(ClaudeHost),
+    Claude(Box<ClaudeHost>),
     Codex(CodexAgentHost),
     Grok(AcpAgentHost),
     OpenCode(AcpAgentHost),

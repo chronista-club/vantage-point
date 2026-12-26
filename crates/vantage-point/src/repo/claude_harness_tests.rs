@@ -161,7 +161,7 @@ impl Rig {
                 &self.addr,
                 1,
                 ChatEngineSlot {
-                    host: ChatHost::Claude(host),
+                    host: ChatHost::Claude(Box::new(host)),
                     pump,
                     // 0 は「活動未観測」で、寝かせる対象にならない。
                     last_event_at: Arc::new(1.into()),

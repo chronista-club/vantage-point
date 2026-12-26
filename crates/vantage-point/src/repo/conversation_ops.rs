@@ -2134,7 +2134,7 @@ mod tests {
                 &addr,
                 1,
                 ChatEngineSlot {
-                    host: ChatHost::Claude(host),
+                    host: ChatHost::Claude(Box::new(host)),
                     pump: tokio::spawn(async {}),
                     last_event_at: Default::default(),
                     turn_active: Default::default(),
@@ -4303,7 +4303,7 @@ done
             &addr,
             1,
             ChatEngineSlot {
-                host: ChatHost::Claude(host),
+                host: ChatHost::Claude(Box::new(host)),
                 pump: tokio::spawn(async {}),
                 last_event_at: Default::default(),
                 turn_active: Default::default(),
@@ -4603,7 +4603,7 @@ done
             &addr,
             1,
             ChatEngineSlot {
-                host: ChatHost::Claude(host),
+                host: ChatHost::Claude(Box::new(host)),
                 pump: tokio::spawn(async {}),
                 last_event_at: Default::default(),
                 turn_active: Default::default(),
@@ -4713,7 +4713,7 @@ done
             &addr,
             1,
             ChatEngineSlot {
-                host: ChatHost::Claude(exited_host),
+                host: ChatHost::Claude(Box::new(exited_host)),
                 pump: tokio::spawn(async {}),
                 last_event_at: Default::default(),
                 turn_active: Default::default(),

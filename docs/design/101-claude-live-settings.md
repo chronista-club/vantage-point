@@ -231,7 +231,9 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 | `priority: "later"` | turn の終わりまで待つ。複数あると 1 つの turn にまとめて実行される |
 
 - **id**: GUI は Claude への発話の id を UUID にし、daemon はそれをそのまま `uuid` として渡す（UUID でなければ daemon が作る）。
-  会話の吹き出しの `client_id` が CLI の `uuid` と同じ値になる。`rewind_files` の `user_message_id` にはこの値を使える。
+  この GUI で送った吹き出しの `client_id` が CLI の `uuid` と同じ値になり、`rewind_files` の `user_message_id` に使える。
+  ただし巻き戻せるのは turn を始めた発話だけ。turn の途中に入った発話は `canRewind: false`（checkpoint が無い）で、transcript でも
+  `user` 行ではなく `queued_command` の `source_uuid` に id が載る（2.1.355 で実測）。
 - **エコーは translator に渡さない**: 親の user 行は transcript の commit 境界に数えるので、渡すと生成中の本文が replay から落ちる。
   発話が渡った合図としてだけ読む。
 - **取り消しの見分け**: 待っている発話に付いた `cancelled` だけを取り消しとして扱う。

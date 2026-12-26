@@ -5906,7 +5906,7 @@ impl VpShell {
         }
     }
 
-    /// 送る発話の id。Claude には UUID を渡し、手元の発話と CLI の発話（transcript も）を同じ id で指す。
+    /// 送る発話の id。Claude には UUID を渡し、手元の発話と CLI の発話を同じ id で指す。
     fn next_submission_id(&self, lane: &str, session: u32, prefix: &str) -> String {
         if self.session_display_agent(lane, session) == "claude" {
             uuid::Uuid::new_v4().to_string()
