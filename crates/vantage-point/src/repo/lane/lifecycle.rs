@@ -987,23 +987,23 @@ pub(crate) async fn drop_closing_shells<T>(
     let (result, ended, withdrawn) = {
         let mut pool = state.lane_pool.write().await;
         let mut ended = pool.lane_running_shells(addr);
-        let mut withdrawn = pool.lane_suggesting_sessions(addr);
+        let mut withdrawn = pool.lane_prompt_suggestions(addr);
         let result = drop_engines(&mut pool);
         let alive = pool.lane_running_shells(addr);
         ended.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
-        withdrawn.retain(|key| !alive.iter().any(|(k, _)| k == key));
+        withdrawn.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
         (result, ended, withdrawn)
     };
     // 落としている間に届いた候補も残さないよう、出していたかを問わず取り下げる。
-    for session in withdrawn {
-        state
-            .topic_router
-            .route(crate::protocol::RepoMessage::PromptSuggestion {
-                lane: addr.canonical(),
-                session,
-                suggestion: None,
-            })
-            .await;
+    for (session, suggestions) in withdrawn {
+        suggestions.retire();
+        crate::repo::conversation_pump::deliver_suggestion(
+            &state.topic_router,
+            &addr.canonical(),
+            session,
+            &suggestions,
+        )
+        .await;
     }
     for (session, shells) in ended {
         for event in shells {

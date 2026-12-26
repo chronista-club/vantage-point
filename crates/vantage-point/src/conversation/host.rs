@@ -2187,7 +2187,8 @@ mod tests {
             .await
             .expect("TurnCompleted");
             let _ = tokio::time::timeout(Duration::from_secs(5), offers.changed()).await;
-            offered = offers.borrow_and_update().text();
+            offers.mark_unchanged();
+            offered = suggestions.current();
             if offered.is_some() {
                 break;
             }

@@ -1209,13 +1209,15 @@ impl LanePool {
     }
 
     /// 次の発話の候補を出し得る session（今出しているとは限らない）。
-    pub(crate) fn lane_suggesting_sessions(&self, addr: &LaneAddress) -> Vec<SessionKey> {
+    pub(crate) fn lane_prompt_suggestions(
+        &self,
+        addr: &LaneAddress,
+    ) -> Vec<(SessionKey, crate::conversation::PromptSuggestions)> {
         self.chat_engines
             .get(addr)
             .into_iter()
             .flatten()
-            .filter(|(_, slot)| slot.host.prompt_suggestions().is_some())
-            .map(|(key, _)| *key)
+            .filter_map(|(key, slot)| Some((*key, slot.host.prompt_suggestions()?)))
             .collect()
     }
 

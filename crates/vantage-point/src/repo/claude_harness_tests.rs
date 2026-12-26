@@ -1044,6 +1044,32 @@ async fn a_suggestion_arriving_while_the_engine_is_dropped_is_withdrawn() {
     assert_eq!(last, Value::Null);
 }
 
+/// pump が配信の途中にいても、取り下げは必ずその後に届く。
+#[tokio::test]
+async fn the_withdrawal_waits_for_a_delivery_in_progress() {
+    let rig = Rig::new("suggest-order").await;
+    let mut feed = start_with_feed(&rig).await;
+    let suggestions = rig
+        .state
+        .lane_pool
+        .read()
+        .await
+        .prompt_suggestions_for_test(&rig.addr, 1);
+    let delivering = suggestions.delivery().await;
+    let (state, addr) = (Arc::clone(&rig.state), rig.addr.clone());
+    let dropping = tokio::spawn(async move {
+        crate::repo::lane::lifecycle::drop_closing_shells(&state, &addr, |pool| {
+            pool.drop_root_entities(&addr)
+        })
+        .await;
+    });
+    rig.settle().await;
+    assert_no_suggestion(&mut feed);
+    drop(delivering);
+    assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+    dropping.await.unwrap();
+}
+
 /// 知らない option を渡すと CLI は起動しないので、対応する CLI にだけ渡す。
 #[tokio::test]
 async fn unknown_option_is_told_apart_from_other_failures() {

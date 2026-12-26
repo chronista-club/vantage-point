@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::conversation::ConversationEvent;
 use crate::conversation::replay_log::{self, ReplayLogTap};
 use crate::conversation::replay_source::{AttachFuture, ReplayAttach, ReplayPort};
+use crate::conversation::{ConversationEvent, PromptSuggestions};
 use crate::protocol::RepoMessage;
 use crate::repo::session_title_watcher::SessionTitleHandle;
 use crate::repo::topic_router::TopicRouter;
@@ -109,7 +109,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     mut replay: Option<ReplayPort>,
     title_watcher: Option<Arc<SessionTitleHandle>>,
     context: Option<crate::conversation::ContextLink>,
-    suggestions: Option<crate::conversation::PromptSuggestions>,
+    suggestions: Option<PromptSuggestions>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     tokio::spawn(async move {
@@ -117,7 +117,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
         let mut replaying = false;
         let mut attaching: Option<AttachFuture> = None;
         let mut answered = replay.as_mut().and_then(|port| port.answered.take());
-        let mut suggestions = suggestions.map(|s| s.subscribe());
+        let mut suggestions = suggestions.map(|s| (s.subscribe(), s));
         // 控えを配り直す engine（ACP）の未回答カード。Claude は host が持つ。
         let mut cards = replay.is_some().then(OpenCards::default);
         loop {
@@ -133,14 +133,8 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     Ok(ConversationEvent::PermissionCancelled { request_id })
                 }
                 // 会話の活動ではないので、活動時刻・進捗・turn の状態・控えには触れない。
-                suggestion = next_suggestion(&mut suggestions) => {
-                    topic_router
-                        .route(RepoMessage::PromptSuggestion {
-                            lane: lane.clone(),
-                            session,
-                            suggestion,
-                        })
-                        .await;
+                suggestions = suggestion_changed(&mut suggestions) => {
+                    deliver_suggestion(&topic_router, &lane, session, &suggestions).await;
                     continue;
                 }
                 request = next_replay_request(&mut replay), if attaching.is_none() => {
@@ -352,18 +346,36 @@ async fn next_answered(
     std::future::pending().await
 }
 
-/// 候補が変わるたびに今の値を返す（`None` は取り下げ）。
-async fn next_suggestion(
-    suggestions: &mut Option<tokio::sync::watch::Receiver<crate::conversation::Offer>>,
-) -> Option<String> {
-    if let Some(rx) = suggestions
+type SuggestionFeed = (
+    tokio::sync::watch::Receiver<crate::conversation::Offer>,
+    PromptSuggestions,
+);
+
+/// 候補が変わる（取り下げを含む）まで待つ。`suggestions` が送信側も持つので、待ちは閉じない。
+async fn suggestion_changed(feed: &mut Option<SuggestionFeed>) -> PromptSuggestions {
+    if let Some((rx, suggestions)) = feed
         && rx.changed().await.is_ok()
     {
-        return rx.borrow_and_update().text();
+        return suggestions.clone();
     }
-    // host が終わった。以後は待たない（`changed` は閉じた後すぐ返り続ける）。
-    *suggestions = None;
     std::future::pending().await
+}
+
+/// 今の候補を配る（`null` は取り下げ）。配る直前に順番を取って読むので、古い値が新しい値を追い越さない。
+pub(crate) async fn deliver_suggestion(
+    topic_router: &TopicRouter,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+    suggestions: &PromptSuggestions,
+) {
+    let _delivery = suggestions.delivery().await;
+    topic_router
+        .route(RepoMessage::PromptSuggestion {
+            lane: lane.to_string(),
+            session,
+            suggestion: suggestions.current(),
+        })
+        .await;
 }
 
 async fn next_replay_request(replay: &mut Option<ReplayPort>) -> Option<()> {

@@ -24,41 +24,48 @@ pub(crate) fn prompt_suggestion(line: &str) -> Option<String> {
 }
 
 /// 今出してよい候補。値は 1 つだけで、古い候補が後から配られることはない。
-#[derive(Clone)]
-pub(crate) struct PromptSuggestions(Arc<watch::Sender<Offer>>);
+#[derive(Clone, Default)]
+pub(crate) struct PromptSuggestions {
+    offer: Arc<watch::Sender<Offer>>,
+    delivery: Arc<tokio::sync::Mutex<()>>,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Offer {
     /// 直前の turn が終わり、次の turn がまだ始まっていない。
     open: bool,
+    /// engine を落とした。以後は何が届いても受けない。
+    retired: bool,
     text: Option<String>,
-}
-
-impl Offer {
-    pub(crate) fn text(&self) -> Option<String> {
-        self.text.clone()
-    }
-}
-
-impl Default for PromptSuggestions {
-    fn default() -> Self {
-        Self(Arc::new(watch::Sender::new(Offer::default())))
-    }
 }
 
 impl PromptSuggestions {
     pub(crate) fn subscribe(&self) -> watch::Receiver<Offer> {
-        self.0.subscribe()
+        self.offer.subscribe()
     }
 
-    #[cfg(test)]
     pub(crate) fn current(&self) -> Option<String> {
-        self.0.borrow().text()
+        self.offer.borrow().text.clone()
+    }
+
+    /// 配信の順番待ち。握っている間に [`Self::current`] を読んで配れば、最後に配る値が必ず最新になる。
+    pub(crate) async fn delivery(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.delivery.lock().await
+    }
+
+    /// engine を落とした後に呼ぶ。読み手の task がまだ動いていても、もう候補を受けない。
+    pub(crate) fn retire(&self) {
+        self.offer.send_modify(|offer| {
+            *offer = Offer {
+                retired: true,
+                ..Offer::default()
+            }
+        });
     }
 
     /// turn の外で届いた候補だけを受ける（送信と行き違った前の turn の候補を捨てる）。
     pub(crate) fn offer(&self, text: String) {
-        self.0.send_if_modified(|offer| {
+        self.offer.send_if_modified(|offer| {
             if offer.open {
                 offer.text = Some(text);
             }
@@ -68,7 +75,7 @@ impl PromptSuggestions {
 
     /// 次の turn に入った。
     pub(crate) fn close(&self) {
-        self.0.send_if_modified(|offer| {
+        self.offer.send_if_modified(|offer| {
             offer.open = false;
             offer.text.take().is_some()
         });
@@ -78,8 +85,8 @@ impl PromptSuggestions {
     pub(crate) fn observe(&self, event: &ConversationEvent) {
         match event {
             ConversationEvent::TurnCompleted { .. } => {
-                self.0.send_if_modified(|offer| {
-                    offer.open = true;
+                self.offer.send_if_modified(|offer| {
+                    offer.open = !offer.retired;
                     offer.text.take().is_some()
                 });
             }
@@ -165,6 +172,18 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_offered_after_the_engine_is_retired() {
+        let s = PromptSuggestions::default();
+        s.observe(&completed());
+        s.offer("next".into());
+        s.retire();
+        assert_eq!(s.current(), None);
+        s.observe(&completed());
+        s.offer("late".into());
+        assert_eq!(s.current(), None);
+    }
+
+    #[test]
     fn subscribers_wake_only_when_the_text_changes() {
         let s = PromptSuggestions::default();
         let mut rx = s.subscribe();
@@ -174,7 +193,7 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
         s.observe(&completed());
         s.offer("next".into());
-        assert_eq!(rx.borrow_and_update().text().as_deref(), Some("next"));
+        assert_eq!(rx.borrow_and_update().text.as_deref(), Some("next"));
         s.close();
         assert!(rx.has_changed().unwrap());
     }
