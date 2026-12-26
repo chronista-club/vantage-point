@@ -457,7 +457,7 @@ fn fits_in_prompt_agrees_with_the_built_prompt() {
             let text = format!("{}\n", "あ".repeat(len));
             assert_eq!(fits_in_prompt(&brain, &text), fits);
             let p = build_companion_system_prompt(&meta(brain.clone()), "", &text);
-            assert_eq!(p.contains(&"あ".repeat(limit + 1)), false);
+            assert!(!p.contains(&"あ".repeat(limit + 1)));
             assert_eq!(p.contains(&format!("{OMITTED}\nあ")), !fits);
         }
     }

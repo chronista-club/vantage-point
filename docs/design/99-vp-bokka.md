@@ -197,6 +197,8 @@ mixin "creo-atlas" source="vantage-point"
 
 役割と記憶はエンジンの外にあり、**発言のたびにディスクから読み直して** system prompt を組む。頭脳を替えても同じ人格・役割・記憶・会話で続く。
 
+載せる過去の会話は直近 12 往復まで、合計ローカル 8,000 文字・フロンティア 60,000 文字まで。過去の発言は 1 つを上限の 1/4 までに縮めるので、長文を貼った後でも直近の往復は残る。最新の発言は縮めない。
+
 - **Bokka ローカル**: `Bokka Chat` と同じ loopback 限定の SSE 経路（`stream_local_chat`）。
 - **フロンティア**（`crates/vp-app/src/ui/bokka_frontier.rs`）: 手元の CLI を 1 ターンだけ非対話で呼ぶ。会話と 2 枚の Markdown が各社に送られるので、入力欄の下に明示する。
 
@@ -208,7 +210,7 @@ mixin "creo-atlas" source="vantage-point"
 
 `claude` の `--restricted` は外せない。`--tools ""` だけだと、本文の `@/path` 展開が cwd の外のファイルを読む（2.1.355 で実測）。`agy` は deny が無いと非対話でも許可待ちで返らない（1.6.4 で実測）。実 CLI の確認は `cargo test -p vp-app --lib real_clis -- --ignored --nocapture`。
 
-共通の守り: cwd は毎回作って捨てる空ディレクトリ（0700）。prompt は argv に載せず stdin と一時ファイルで渡す。親 agent の環境変数と `VP_REPO` / `VP_LANE` / `VP_SESSION_KEY` は渡さない。300 秒で打ち切り、中止・破棄では process group ごと止める（Windows は直接の子だけ）。prompt と出力はログに書かず、エラー文のメールアドレスは伏せる。`agy` は会話を自分の履歴（`~/.gemini`）に残し、止める引数は見つかっていない。
+共通の守り: cwd は毎回作って捨てる空ディレクトリ（0700）。prompt は argv に載せず stdin と一時ファイルで渡す。親 agent のセッションを示す環境変数（Claude / Codex / Antigravity）と `VP_REPO` / `VP_LANE` / `VP_SESSION_KEY` は渡さない。300 秒で打ち切り、中止・破棄では process group ごと止める（Windows は直接の子だけ）。prompt と出力はログに書かず、エラー文のメールアドレスは伏せる。`agy` は会話を自分の履歴（`~/.gemini`）に残し、止める引数は見つかっていない。
 
 ### 提案カード
 

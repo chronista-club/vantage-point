@@ -2,7 +2,7 @@
 //!
 //! - 正本は [`vp_bokka::companions`]（ディスク上の `CONTEXT.md` / `MEMORY.md`）。ここは会話と編集の状態だけを持つ。
 //! - 送信のたびにディスクから読み直して system prompt を組む。頭脳を替えても同じ役割と記憶で話す。
-//! - ファイルを書くのは「保存」と、提案カードの「反映する」だけ。
+//! - `CONTEXT.md` / `MEMORY.md` を書くのは「保存」と、提案カードの「反映する」だけ。
 //! - 判断は GPUI 非依存の [`CompanionCore`] / [`DocState`] に置き、描画と分ける。
 
 use std::collections::HashMap;
@@ -33,11 +33,12 @@ use vp_bokka::companions::{
 
 use super::VpShell;
 use super::bokka_chat::{
-    BokkaChatRole, EMPTY_RESPONSE_MSG, INTERRUPTED_ON_RESTART_MSG, MAX_RESPONSE_BYTES, PromptEntry,
-    STOPPED_RESPONSE_MSG, StreamEvent, build_chat_body, format_elapsed_ms, now_epoch_ms,
-    select_prompt_turns, stream_local_chat, strip_think_blocks,
+    BokkaChatRole, EMPTY_RESPONSE_MSG, INTERRUPTED_ON_RESTART_MSG, MAX_HISTORY_CHARS,
+    MAX_RESPONSE_BYTES, PromptEntry, STOPPED_RESPONSE_MSG, StreamEvent, build_chat_body,
+    format_elapsed_ms, now_epoch_ms, select_prompt_turns, stream_local_chat, strip_think_blocks,
 };
 use super::bokka_frontier::{detect_engines, run_frontier_turn};
+use super::bokka_recall::truncate_chars;
 use super::world_center::WorldSelection;
 use super::world_panel::{BOKKA_NODE_LABEL, ensure_bokka_overview_fresh};
 
@@ -133,10 +134,22 @@ struct ActiveTurn {
     generation: u64,
     assistant_id: u64,
     raw: String,
+    /// ローカルモデルは `<think>` を本文に混ぜる。フロンティアの返事にある `<think>` は本文そのもの。
+    hides_think: bool,
     started_at_ms: u64,
     /// この返事を書く時に全文を読ませた 2 枚の revision（省略した時は `None`）。
     context_revision: Option<String>,
     memory_revision: Option<String>,
+}
+
+impl ActiveTurn {
+    fn reply(&self) -> String {
+        if self.hides_think {
+            strip_think_blocks(&self.raw)
+        } else {
+            self.raw.clone()
+        }
+    }
 }
 
 /// 1 ターンの実行に要るもの一式。
@@ -244,6 +257,7 @@ impl CompanionCore {
             generation,
             assistant_id: user_id + 1,
             raw: String::new(),
+            hides_think: matches!(self.meta.brain, BrainSpec::Local { .. }),
             started_at_ms: now_ms,
             context_revision: read_revision(&saved.context),
             memory_revision: read_revision(&saved.memory),
@@ -284,7 +298,7 @@ impl CompanionCore {
             return false;
         };
         active.raw.push_str(delta);
-        let visible = visible_streaming_text(&strip_think_blocks(&active.raw));
+        let visible = visible_streaming_text(&active.reply());
         if let Some(m) = self.active_message(generation) {
             m.content = visible;
         }
@@ -308,7 +322,7 @@ impl CompanionCore {
         let Some(active) = self.active.take() else {
             return false;
         };
-        let text = strip_think_blocks(&active.raw);
+        let text = active.reply();
         let (mut content, mut proposals) = (visible_streaming_text(&text), Vec::new());
         let mut error = error;
         if error.is_none() {
@@ -464,21 +478,50 @@ impl CompanionCore {
 
 // ── 頭脳の実行 ──────────────────────────────────────────────────────────────────────────────
 
-fn prompt_turns(history: &[CompanionMessage]) -> Vec<(BokkaChatRole, &str)> {
-    select_prompt_turns(history.iter().map(|m| PromptEntry {
+/// 過去の会話を prompt に載せる上限（文字、最新の発言は含まない）。
+const fn history_limit(brain: &BrainSpec) -> usize {
+    match brain {
+        BrainSpec::Local { .. } => MAX_HISTORY_CHARS,
+        BrainSpec::Frontier { .. } => 60_000,
+    }
+}
+
+/// prompt に載せる発言を選ぶ。最新の発言はそのまま、過去の発言は 1 つを上限の 1/4 までに縮める。
+/// こうすると、長文を貼った後でも直近の往復は必ず残る。
+fn prompt_turns(brain: &BrainSpec, history: &[CompanionMessage]) -> Vec<(BokkaChatRole, String)> {
+    let limit = history_limit(brain);
+    let latest = history.len().saturating_sub(1);
+    let texts: Vec<String> = history
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i == latest {
+                m.content.clone()
+            } else {
+                truncate_chars(&m.content, limit / 4)
+            }
+        })
+        .collect();
+    let latest_chars = texts.last().map_or(0, |t| t.chars().count());
+    let entries = history.iter().zip(&texts).map(|(m, text)| PromptEntry {
         role: match m.role {
             CompanionRole::User => BokkaChatRole::User,
             CompanionRole::Assistant => BokkaChatRole::Assistant,
         },
-        content: &m.content,
+        content: text,
         failed: m.error.is_some(),
-    }))
+    });
+    select_prompt_turns(entries, limit + latest_chars)
+        .into_iter()
+        .map(|(role, text)| (role, text.to_string()))
+        .collect()
 }
 
 /// 1 ターン実行して `tx` へ流す。task を abort すると HTTP / CLI ごと止まる。
 async fn run_companion_turn(ticket: CompanionTicket, tx: async_channel::Sender<StreamEvent>) {
     let started = Instant::now();
-    let turns = prompt_turns(&ticket.history);
+    let owned = prompt_turns(&ticket.brain, &ticket.history);
+    let turns: Vec<(BokkaChatRole, &str)> = owned.iter().map(|(r, t)| (*r, t.as_str())).collect();
     let (model, error) = match &ticket.brain {
         BrainSpec::Local { model } => {
             // 中止は task の abort で行うので、この旗は倒れない。
@@ -733,7 +776,10 @@ impl VpShell {
         let loaded = load_companion(&state.data_dir, id);
         if let Some(view) = state.views.get_mut(id) {
             match loaded {
-                Ok(latest) => view.core.observe_disk(latest),
+                Ok(latest) => {
+                    view.core.observe_disk(latest);
+                    view.notice = None;
+                }
                 // 下書きを失わないよう、画面は残して理由だけ出す。
                 Err(e) => view.notice = Some(e.to_string()),
             }
@@ -988,6 +1034,10 @@ impl VpShell {
         let words = words_input.read(cx).text().to_string();
         match create_companion(&state.data_dir, &name, state.form.brain.clone()) {
             Ok(meta) => {
+                // 開いている間に外で消された同名の Bokka の画面を、新しい方に引き継がない。
+                if let Some(old) = state.views.remove(&meta.id) {
+                    *old.persisted.lock().unwrap_or_else(PoisonError::into_inner) = u64::MAX;
+                }
                 state.form.open = false;
                 state.form.error = None;
                 state.form.brain = BrainSpec::default();

@@ -215,10 +215,10 @@ fn switching_brain_carries_role_memory_and_talk_over() {
         assert!(t.system_prompt.contains("役割: 編集者"));
         assert!(t.system_prompt.contains("- 締切は金曜"));
         assert!(!t.system_prompt.contains("書きかけ"), "未保存は使わない");
-        let turns = prompt_turns(&t.history);
-        assert_eq!(turns[0], (BokkaChatRole::User, "やあ"));
-        assert_eq!(turns[1], (BokkaChatRole::Assistant, "こんにちは"));
-        assert_eq!(turns.last(), Some(&(BokkaChatRole::User, "続き")));
+        let turns = prompt_turns(&t.brain, &t.history);
+        assert_eq!(turns[0], (BokkaChatRole::User, "やあ".into()));
+        assert_eq!(turns[1], (BokkaChatRole::Assistant, "こんにちは".into()));
+        assert_eq!(turns.last(), Some(&(BokkaChatRole::User, "続き".into())));
         assert!(
             f.core
                 .switch_brain(f.dir.path(), BrainSpec::default())
@@ -226,6 +226,27 @@ fn switching_brain_carries_role_memory_and_talk_over() {
             "応答中は切り替えない"
         );
         f.core.cancel_turn(2_000);
+    }
+}
+
+#[test]
+fn a_long_paste_does_not_wipe_the_talk() {
+    for brain in [BrainSpec::default(), frontier(FrontierEngine::Claude)] {
+        let mut f = Fixture::new();
+        f.core.switch_brain(f.dir.path(), brain.clone()).unwrap();
+        let long = |head: &str| format!("{head}{}", "あ".repeat(100_000));
+        let t = f.begin(&long("貼った資料"));
+        f.core.push_delta(t.generation, &"い".repeat(40_000));
+        f.core.finish_turn(t.generation, None, 1_100);
+        let latest = long("次の資料");
+        let t = f.begin(&latest);
+        let turns = prompt_turns(&brain, &t.history);
+        assert_eq!(turns.len(), 3, "直近の往復が残る");
+        assert!(turns[0].1.starts_with("貼った資料"));
+        assert!(turns[1].1.starts_with('い'));
+        assert_eq!(turns[2].1, latest, "最新の発言は縮めない");
+        let past: usize = turns[..2].iter().map(|(_, t)| t.chars().count()).sum();
+        assert!(past <= history_limit(&brain));
     }
 }
 
@@ -372,6 +393,14 @@ fn thinking_is_hidden_and_an_empty_reply_is_an_error() {
     f.talk("<think>内緒</think>");
     let last = f.core.chat.messages.last().unwrap();
     assert_eq!(last.error.as_deref(), Some(EMPTY_RESPONSE_MSG));
+    // フロンティアが `<think>` について話す時は本文
+    f.core
+        .switch_brain(f.dir.path(), frontier(FrontierEngine::Claude))
+        .unwrap();
+    let reply = "<think> は思考の区切りです";
+    f.talk(reply);
+    let last = f.core.chat.messages.last().unwrap();
+    assert_eq!((last.content.as_str(), &last.error), (reply, &None));
 }
 
 #[test]

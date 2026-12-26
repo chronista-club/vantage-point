@@ -452,11 +452,14 @@ pub(crate) fn build_chat_request_body_with_recall(
     recall_prompt_block: Option<&str>,
 ) -> serde_json::Value {
     let system_prompt = build_system_prompt_with_block(SYSTEM_PROMPT, recall_prompt_block);
-    let turns = select_prompt_turns(history.iter().map(|m| PromptEntry {
-        role: m.role,
-        content: &m.content,
-        failed: m.error.is_some(),
-    }));
+    let turns = select_prompt_turns(
+        history.iter().map(|m| PromptEntry {
+            role: m.role,
+            content: &m.content,
+            failed: m.error.is_some(),
+        }),
+        MAX_HISTORY_CHARS,
+    );
     build_chat_body(model, &system_prompt, &turns)
 }
 
@@ -472,6 +475,7 @@ pub(crate) struct PromptEntry<'a> {
 #[must_use]
 pub(crate) fn select_prompt_turns<'a>(
     history: impl IntoIterator<Item = PromptEntry<'a>>,
+    max_chars: usize,
 ) -> Vec<(BokkaChatRole, &'a str)> {
     let history: Vec<PromptEntry<'a>> = history.into_iter().collect();
     // 1. 有効な (user, assistant) 完了ペアと、末尾の現在プロンプト (user) を抽出
@@ -506,7 +510,7 @@ pub(crate) fn select_prompt_turns<'a>(
         }
     }
 
-    // 2. 末尾から MAX_HISTORY_TURNS / MAX_HISTORY_CHARS の範囲に過去ペアを絞る
+    // 2. 末尾から MAX_HISTORY_TURNS / max_chars の範囲に過去ペアを絞る
     let mut used_chars = current_user.map_or(0, |u| u.chars().count());
     let mut kept_pairs: Vec<(&'a str, &'a str)> = Vec::new();
     for pair in pairs.into_iter().rev() {
@@ -514,7 +518,7 @@ pub(crate) fn select_prompt_turns<'a>(
             break;
         }
         let pair_chars = pair.0.chars().count() + pair.1.chars().count();
-        if used_chars.saturating_add(pair_chars) > MAX_HISTORY_CHARS {
+        if used_chars.saturating_add(pair_chars) > max_chars {
             break;
         }
         used_chars = used_chars.saturating_add(pair_chars);

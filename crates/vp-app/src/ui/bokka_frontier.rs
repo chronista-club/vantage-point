@@ -30,6 +30,20 @@ const SYSTEM_FILE: &str = "system.md";
 /// VP が engine に焼く identity。lane の engine ではないので持たせない。
 const IDENTITY_ENV: [&str; 3] = ["VP_REPO", "VP_LANE", "VP_SESSION_KEY"];
 
+/// VP を起こした親 agent のセッションの印。別セッションの CLI に続きだと思わせない。
+/// 設定や認証（`CODEX_HOME`・API key 等）はユーザーのものなので残す。
+const PARENT_SESSION_ENV: [&str; 9] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_TOOL_CALL_ID",
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+];
+
 /// 1 ターンの呼び出し内容（純粋）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FrontierCall {
@@ -250,6 +264,7 @@ struct TurnDir {
 impl TurnDir {
     fn create() -> std::io::Result<Self> {
         let root = std::env::temp_dir().join(format!("vp-bokka-{}", uuid::Uuid::new_v4()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -316,7 +331,7 @@ fn base_command(
     for key in inherited_agent_env {
         cmd.env_remove(key);
     }
-    for key in IDENTITY_ENV {
+    for key in IDENTITY_ENV.into_iter().chain(PARENT_SESSION_ENV) {
         cmd.env_remove(key);
     }
     cmd
@@ -557,7 +572,7 @@ mod tests {
     fn child_env_drops_the_parent_agent_and_lane_identity() {
         let inherited = vp_paths::spawn_env::agent_host_env_to_strip([
             "CLAUDECODE",
-            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_ENTRYPOINT",
             "HOME",
         ]);
         let cmd = base_command(Path::new("x"), Path::new("/"), &inherited);
@@ -569,14 +584,20 @@ mod tests {
             .collect();
         for key in [
             "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            // 以下は親が Claude でなくても（inherited が空でも）外れる
             "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
             "VP_REPO",
             "VP_LANE",
             "VP_SESSION_KEY",
         ] {
             assert!(removed.iter().any(|k| k == key), "{key}");
         }
-        assert!(!removed.iter().any(|k| k == "HOME"));
+        for key in ["HOME", "CODEX_HOME", "CODEX_API_KEY"] {
+            assert!(!removed.iter().any(|k| k == key), "{key}");
+        }
     }
 
     #[cfg(unix)]
