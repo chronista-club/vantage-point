@@ -29,7 +29,7 @@ use super::midi_navigation::parse_hex_rgba;
 use super::repo_icon::{REPO_ICON_FIGURE_PX, REPO_ICON_GROUND_PX, RepoIconCtx, repo_icon_element};
 use super::repo_icon_luau::{IconRhythm, IconState};
 use super::{NavSection, SwitcherCancel, SwitcherConfirm, SwitcherDown, SwitcherUp, VpShell};
-use crate::pane::SidebarState;
+use crate::pane::{RepoPaneState, SidebarState};
 
 /// Key context attached to the open Lane Switcher overlay container so `↑/↓/Ctrl+P/Ctrl+N/Enter/Esc`
 /// work seamlessly while `CreoInput` holds keyboard focus.
@@ -102,11 +102,29 @@ pub fn collect_switcher_candidates(
     wire_unread_counts: &HashMap<String, usize>,
     pins: &PinSettings,
 ) -> Vec<SwitcherCandidate> {
+    collect_candidates_by(state, ui_focused, wire_unread_counts, pins, |repo| {
+        Some(repo.state.as_deref() == Some("running"))
+    })
+}
+
+/// [`collect_switcher_candidates`] の本体。Repo の扱いは `placement` が決める:
+/// `None` = 候補に出さない、`Some(true)` = 稼働中（lane を並べる）、`Some(false)` = 停止中。
+/// サイドバーのインライン検索（`lanes_search`）と共有する。
+#[must_use]
+pub(crate) fn collect_candidates_by(
+    state: &SidebarState,
+    ui_focused: &HashMap<String, u32>,
+    wire_unread_counts: &HashMap<String, usize>,
+    pins: &PinSettings,
+    placement: impl Fn(&RepoPaneState) -> Option<bool>,
+) -> Vec<SwitcherCandidate> {
     let mut running_candidates = Vec::new();
     let mut stopped_candidates = Vec::new();
 
     for repo in ordered_repos(state) {
-        let is_running = repo.state.as_deref() == Some("running");
+        let Some(is_running) = placement(repo) else {
+            continue;
+        };
         let lanes = state
             .lanes_by_repo
             .get(&repo.path)
@@ -977,7 +995,6 @@ pub(crate) fn render_lane_switcher_overlay(
 mod tests {
     use super::*;
     use crate::daemon_wire::LaneInfo;
-    use crate::pane::{RepoPaneState, SidebarState};
 
     fn lane_cand(is_root: bool, lane: &str, custom: Option<&str>) -> SwitcherCandidate {
         SwitcherCandidate {

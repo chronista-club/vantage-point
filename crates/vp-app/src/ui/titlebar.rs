@@ -193,8 +193,8 @@ pub(crate) struct TitlebarPinSlotModel {
     pub(crate) aria_label: String,
 }
 
-struct TitlebarPinTooltip {
-    text: SharedString,
+pub(crate) struct TitlebarPinTooltip {
+    pub(crate) text: SharedString,
 }
 
 impl Render for TitlebarPinTooltip {

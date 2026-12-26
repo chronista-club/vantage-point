@@ -31,9 +31,9 @@ pub use super::devices_panel::{first_free_pin_slot, pin_number_of, pin_number_of
 use super::editor_host::EditorMetrics;
 use super::lanes_layers::{
     DOT_SELECTION_RING_OUTSET_PX, FLIP_FRAME, FlipTrack, LiveBand, LiveSortKey, MeasuredRow,
-    NeonState, VSpan, apply_frozen_order, compute_flip_starts, display_repo_name,
-    dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon, order_live_repos, pin_monogram,
-    reveal_scroll_offset, session_chips, sub_status_tokens,
+    NeonState, VSpan, apply_frozen_order, center_scroll_offset, compute_flip_starts,
+    display_repo_name, dot_ring_stub_drop, dot_selection_ring_diameter, lane_neon,
+    order_live_repos, pin_monogram, reveal_scroll_offset, session_chips, sub_status_tokens,
 };
 use super::lanes_tree::{
     BranchFlags, DOT_TITLE_GAP_PX, LANE_ROW_HEIGHT_PX, LANE_ROW_PAD_LEFT_PX, LEAD_DOT_DIAMETER_PX,
@@ -74,6 +74,40 @@ pub(crate) struct PendingFocusOnReady {
     pub(crate) repo_path: String,
     pub(crate) started_at: Instant,
     pub(crate) select_dispatched: bool,
+    /// 選択が届いたら行を中央へ寄せる（検索から起こした時）。
+    pub(crate) center: bool,
+}
+
+/// 選択中の行の寄せ方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevealAlign {
+    /// 視界外の時だけ、近い端へ寄せる（通常の選択移動）。
+    Edge,
+    /// 常に縦中央へ置く（検索からの選択）。
+    Center,
+}
+
+impl RevealAlign {
+    /// この寄せ方でのスクロール量（calculation）。動かさなくてよければ `None`。
+    fn scroll_offset(
+        self,
+        viewport: VSpan,
+        item: VSpan,
+        offset_y: f32,
+        max_offset_y: f32,
+    ) -> Option<f32> {
+        match self {
+            Self::Edge => reveal_scroll_offset(viewport, item, offset_y, max_offset_y),
+            Self::Center => center_scroll_offset(viewport, item, offset_y, max_offset_y),
+        }
+    }
+}
+
+/// 選択が移った先の行へ寄せる予約。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingReveal {
+    pub(crate) address: String,
+    pub(crate) align: RevealAlign,
 }
 
 /// Lanes パネルの空間状態（スクロール・並びの凍結・席替え）と、楽観的な起動 / 停止の状態。
@@ -92,8 +126,10 @@ pub(crate) struct LanesSpatialState {
     pub(crate) processings_selected_seen: bool,
     /// 前のコマで選択中だった lane の address。
     pub(crate) processings_last_selected: Option<String>,
-    /// 視界外なら見える位置へ寄せる予約（選択が移った先の lane の address）。
-    pub(crate) processings_pending_reveal: Option<String>,
+    /// 選択が移った先の行へ寄せる予約。
+    pub(crate) processings_pending_reveal: Option<PendingReveal>,
+    /// 検索から選んだ lane の address。選択中になったら中央へ寄せる（選択の反映は後のコマになりうる）。
+    pub(crate) processings_center_target: Option<String>,
     /// 予約した reveal を試したコマ数（測れないまま居座らないための上限に使う）。
     pub(crate) processings_reveal_attempts: u8,
     /// 稼働リストにカーソルが乗っている。
@@ -130,6 +166,7 @@ impl LanesSpatialState {
             processings_selected_seen: false,
             processings_last_selected: None,
             processings_pending_reveal: None,
+            processings_center_target: None,
             processings_reveal_attempts: 0,
             processings_hovered: false,
             processings_frozen: None,
@@ -212,6 +249,10 @@ impl LanesSpatialState {
             if !awaiting_restart_cycle && live_state == Some("running") {
                 if active_in_pending {
                     self.pending_focus_repo_on_ready = None;
+                    if pending.center {
+                        self.processings_center_target
+                            .clone_from(&state.active_lane_address);
+                    }
                 } else if !pending.select_dispatched {
                     let origin = state.origin_by_repo.get(&pending_path).map(String::as_str);
                     if let Some(root) = preferred_root_lane(lanes, origin) {
@@ -238,6 +279,19 @@ impl LanesSpatialState {
     /// Cancel any pending focus-on-ready intent when the user manually selects another lane.
     pub(crate) fn cancel_pending_focus(&mut self) {
         self.pending_focus_repo_on_ready = None;
+        self.processings_center_target = None;
+    }
+
+    /// 検索から選んだ lane が選択中になったら、中央へ寄せるよう予約する。
+    pub(crate) fn center_when_selected(&mut self, address: &str) {
+        self.processings_center_target = Some(address.to_string());
+    }
+
+    /// 起動待ちの Repo（[`Self::focus_when_ready`]）を、選択が届いたら中央へ寄せるようにする。
+    pub(crate) fn center_pending_focus(&mut self) {
+        if let Some(pending) = self.pending_focus_repo_on_ready.as_mut() {
+            pending.center = true;
+        }
     }
 
     /// Record an optimistic resume (`Paused` -> live list).
@@ -277,6 +331,7 @@ impl LanesSpatialState {
             repo_path: repo_path.to_string(),
             started_at: now,
             select_dispatched: false,
+            center: false,
         });
     }
 
@@ -314,19 +369,31 @@ impl LanesSpatialState {
 
     /// [`Self::observe_processings_selected`] に加えて、別の lane へ切り替わったら視界外 reveal を予約する。
     /// 最初の選択の描画では予約しない（起動直後にスクロール位置を動かさない）。選択が消えたら予約も消す。
+    /// 検索から選んだ lane（[`Self::center_when_selected`]）なら、選択が変わらなくても中央へ寄せる。
     pub(crate) fn observe_processings_selected_and_arm_reveal(
         &mut self,
         selected: Option<&str>,
     ) -> bool {
         let first = !self.processings_selected_seen && selected.is_some();
         let changed = self.observe_processings_selected(selected);
-        if changed {
+        let center = selected.is_some() && self.processings_center_target.as_deref() == selected;
+        // 予約した lane に着いたか、別の lane へ移ったら、中央寄せの予約は役目を終える
+        if center || (changed && selected.is_some()) {
+            self.processings_center_target = None;
+        }
+        if changed || center {
             self.processings_reveal_attempts = 0;
-            self.processings_pending_reveal = if first {
-                None
-            } else {
-                selected.map(str::to_string)
-            };
+            self.processings_pending_reveal =
+                selected
+                    .filter(|_| center || !first)
+                    .map(|address| PendingReveal {
+                        address: address.to_string(),
+                        align: if center {
+                            RevealAlign::Center
+                        } else {
+                            RevealAlign::Edge
+                        },
+                    });
         }
         changed
     }
@@ -510,7 +577,7 @@ pub(crate) fn preferred_root_lane<'a>(
 }
 
 /// World の Repo か。World は専用の Peek が持つので、Lanes には出さない。
-fn is_world_repo(state: &SidebarState, repo_path: &str) -> bool {
+pub(crate) fn is_world_repo(state: &SidebarState, repo_path: &str) -> bool {
     state
         .activity
         .world_path
@@ -1020,6 +1087,7 @@ pub(crate) struct LanesPanelState {
     pending_local_url_reqs: HashMap<String, LocalUrlReqMeta>,
     next_local_url_req: u64,
     pub(crate) spatial: RefCell<LanesSpatialState>,
+    pub(crate) search: super::lanes_search::LanesSearchState,
     /// 最後に描いた選択中の行の位置（描画中に書くので `spatial` とは別の cell）。
     selected_row: Rc<RefCell<Option<MeasuredLaneRow>>>,
 }
@@ -1072,6 +1140,7 @@ impl LanesPanelState {
             pending_local_url_reqs: HashMap::new(),
             next_local_url_req: 1,
             spatial: RefCell::new(LanesSpatialState::new()),
+            search: super::lanes_search::LanesSearchState::new(cx),
             selected_row: Rc::new(RefCell::new(None)),
         }
     }
@@ -2800,12 +2869,12 @@ pub(crate) fn resume_repo_and_focus(
     cx.notify();
 }
 
-/// 稼働中の Repo の Lead へ移る。lane がまだ届いていなければ、届き次第移る。
+/// 稼働中の Repo の Lead へ移り、その address を返す。lane がまだ届いていなければ `None` で、届き次第移る。
 pub(crate) fn jump_to_running_repo(
     shell: &mut VpShell,
     repo_path: &str,
     cx: &mut Context<VpShell>,
-) {
+) -> Option<String> {
     let state = &shell.ui.sidebar_state;
     let origin = state.origin_by_repo.get(repo_path).map(String::as_str);
     let target = state
@@ -2814,7 +2883,7 @@ pub(crate) fn jump_to_running_repo(
         .and_then(|lanes| preferred_root_lane(lanes, origin))
         .map(|lane| lane.address.key());
     let mut spatial = shell.lanes_panel.spatial.borrow_mut();
-    if let Some(address) = target {
+    if let Some(address) = target.clone() {
         spatial.cancel_pending_focus();
         drop(spatial);
         shell.select_lane(repo_path.to_string(), address, cx);
@@ -2824,6 +2893,7 @@ pub(crate) fn jump_to_running_repo(
         schedule_optimistic_timeout_notify(cx);
         cx.notify();
     }
+    target
 }
 
 fn resume_repo_background(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>) {
@@ -2895,7 +2965,7 @@ fn pause_repo(shell: &mut VpShell, repo_path: String, cx: &mut Context<VpShell>)
     cx.notify();
 }
 
-fn micro_icon_btn(
+pub(crate) fn micro_icon_btn(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     icon: CreoIconName,
@@ -3212,7 +3282,7 @@ const SUBAGENT_TITLE_LINE_PX: f32 = 14.0;
 const SUBAGENT_ROW_PAD_Y_PX: f32 = SUBAGENT_BRANCH_Y_PX - SUBAGENT_TITLE_LINE_PX * 0.5;
 
 /// 控えめな行のホバーの面の不透明度（選択中の面 1.0 と段差をつける）。
-const ROW_HOVER_BG_ALPHA: f32 = 0.55;
+pub(crate) const ROW_HOVER_BG_ALPHA: f32 = 0.55;
 /// lane の `PresenceDot`。通電中だけ外周に `brand_primary` のリング（`◉`）を重ねる。
 /// 外側の箱は dot の直径のままで、選択の有無でレイアウト（幅・高さ・中心）は動かない。
 /// リングは箱の外へ張り出すので、行の側で `overflow_hidden` を掛けない。
@@ -3948,7 +4018,7 @@ fn measure_processings_rows(
         .collect()
 }
 
-/// 予約した視界外 reveal を、前のコマの layout で測って当てる（action）。
+/// 予約した reveal（端寄せ / 中央寄せ）を、前のコマの layout で測って当てる（action）。
 /// 詳細を開いた行の高さは切り替えたコマの layout にしか出ないので、切り替えた次のコマ以降に試す。
 /// 寄せる先は Repo の塊ではなく選択中の行そのもの（下の方の sub-lane でも見える）。
 /// すでに別の lane へ切り替わっていれば古い予約は捨てる。測れなければ次のコマで試し直し、
@@ -3962,14 +4032,15 @@ fn apply_pending_processings_reveal(
     let Some(target) = spatial.processings_pending_reveal.clone() else {
         return false;
     };
-    if current_selected != Some(target.as_str()) {
+    let PendingReveal { address, align } = target;
+    if current_selected != Some(address.as_str()) {
         spatial.processings_pending_reveal = None;
         spatial.processings_reveal_attempts = 0;
         return false;
     }
     // 前のコマで選択中として描いていなければ、まだ高さが測れない
-    let laid_out = spatial.processings_last_selected.as_deref() == Some(target.as_str());
-    let measured = measured_row.filter(|row| laid_out && row.address == target);
+    let laid_out = spatial.processings_last_selected.as_deref() == Some(address.as_str());
+    let measured = measured_row.filter(|row| laid_out && row.address == address);
     let Some(row) = measured else {
         spatial.processings_reveal_attempts = spatial.processings_reveal_attempts.saturating_add(1);
         if spatial.processings_reveal_attempts >= PROCESSINGS_REVEAL_MAX_ATTEMPTS {
@@ -3988,7 +4059,7 @@ fn apply_pending_processings_reveal(
         bottom: row.span.bottom - dy,
     };
     let offset = scroll.offset();
-    if let Some(y) = reveal_scroll_offset(
+    if let Some(y) = align.scroll_offset(
         VSpan {
             top: viewport.top().as_f32(),
             bottom: viewport.bottom().as_f32(),
@@ -4026,7 +4097,7 @@ struct LiveListCtx<'a> {
 }
 
 /// 行頭の `#N`（枠なしの等幅数字）。
-fn render_pin_number(number: usize, theme: &creo_ui_gpui::CreoTheme) -> AnyElement {
+pub(crate) fn render_pin_number(number: usize, theme: &creo_ui_gpui::CreoTheme) -> AnyElement {
     div()
         .w(logical_px(PIN_SLOT_WIDTH_PX))
         .flex_shrink_0()
@@ -4064,7 +4135,7 @@ fn render_quiet_signal(signal: QuietSignal, theme: &creo_ui_gpui::CreoTheme) -> 
 }
 
 /// 行のタイトルの文字。
-fn row_title(text: String, color: gpui::Rgba) -> gpui::Div {
+pub(crate) fn row_title(text: String, color: gpui::Rgba) -> gpui::Div {
     div()
         .min_w_0()
         .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
@@ -5384,21 +5455,30 @@ pub(crate) fn render_lanes_panel(
         .open_repo()
         .is_some_and(|open| latest_order.iter().any(|p| p == open));
 
+    // 検索中は稼働リストを描かないので、行の位置は測れない。寄せる予約は、一覧へ戻るまで持ち越す
+    let searching = shell.lanes_panel.search.cursor.is_active();
+    if searching {
+        *shell.lanes_panel.selected_row.borrow_mut() = None;
+    }
+
     let (display_order, start_flip, reveal_next_frame, offsets, live_scroll, drawer) = {
         let mut spatial = shell.lanes_panel.spatial.borrow_mut();
         // 視界外 reveal は前のコマの layout で測るので、記録を進める前に当てる
         let measured_row = shell.lanes_panel.selected_row.borrow().clone();
-        let retry = apply_pending_processings_reveal(
-            &mut spatial,
-            active_address,
-            measured_row.as_ref(),
-            now,
-        );
+        let retry = !searching
+            && apply_pending_processings_reveal(
+                &mut spatial,
+                active_address,
+                measured_row.as_ref(),
+                now,
+            );
         let selected_changed = spatial.observe_processings_selected_and_arm_reveal(active_address);
-        let reveal_next_frame = retry || spatial.processings_pending_reveal.is_some();
+        let reveal_next_frame =
+            !searching && (retry || spatial.processings_pending_reveal.is_some());
         let order = spatial.resolve_processings_order(&latest_order, hold_order);
         // 選択の切り替えや行数の変化があったコマは、測った高さが古いので滑らせない
-        let animate = !reduced_motion && !selected_changed && spatial.last_shapes == shapes;
+        let animate =
+            !searching && !reduced_motion && !selected_changed && spatial.last_shapes == shapes;
         let measured = if animate {
             measure_processings_rows(&spatial, now)
         } else {
@@ -5412,7 +5492,12 @@ pub(crate) fn render_lanes_panel(
             now,
             metrics.rhythm_bpm,
         );
-        spatial.last_shapes = shapes;
+        // 検索から戻った最初のコマも、測った高さが古いので滑らせない
+        spatial.last_shapes = if searching {
+            std::collections::BTreeMap::new()
+        } else {
+            shapes
+        };
         let offsets: HashMap<String, f32> = order
             .iter()
             .map(|k| (k.clone(), spatial.flip_offset(k, now)))
@@ -5464,37 +5549,41 @@ pub(crate) fn render_lanes_panel(
         .border_color(to_rgba(theme.surface_border_subtle))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(logical_px(tokens::SPACING_XS))
+        .gap(logical_px(tokens::SPACING_S))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(logical_px(tokens::SPACING_XS))
-                .child(
-                    div()
-                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(to_rgba(theme.text_primary))
-                        .child("Lanes"),
-                )
-                .child(
-                    CreoPill::new(SharedString::from(format!("{total_repo_count}")))
-                        .variant(CreoPillVariant::Neutral)
-                        .size(CreoPillSize::S),
-                ),
+                .flex_shrink_0()
+                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(to_rgba(theme.text_primary))
+                .child("Lanes"),
         )
-        .child(
-            CreoButton::new("lanes-add-repo", "+ Repo")
-                .variant(CreoButtonVariant::Secondary)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(|shell, _ev, _win, cx| {
-                    shell.send_sidebar_ipc(r#"{"t":"repo:add"}"#);
-                    cx.notify();
-                })),
-        );
+        .child(super::lanes_search::render_search_field(
+            shell,
+            total_repo_count,
+            cx,
+        ))
+        .child(super::lanes_search::render_add_repo_button(&theme, cx));
+    if searching {
+        // 一覧ごと消えると hover の離脱が来ないので、ここで解いておく
+        shell
+            .lanes_panel
+            .spatial
+            .borrow_mut()
+            .set_processings_hovered(false);
+        // Paused の Repo も結果に出るので、下の引き出しは重ねて出さない
+        return div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(super::lanes_search::render_search_results(
+                shell, metrics, cx,
+            ))
+            .into_any_element();
+    }
     let empty_text = if total_repo_count == 0 {
-        "登録済み Repo がありません（+ Repo でフォルダを追加）"
+        "登録済み Repo がありません（+ でフォルダを追加）"
     } else {
         "稼働中の Repo はありません（下の Paused から起動できます）"
     };
@@ -5992,6 +6081,113 @@ mod tests {
     use crate::pane::RepoPaneState;
     use crate::ui::devices_panel::PIN_SLOT_COUNT;
 
+    /// 端寄せの予約先（中央寄せの予約なら `None`）。
+    fn edge_target(s: &LanesSpatialState) -> Option<&str> {
+        s.processings_pending_reveal
+            .as_ref()
+            .filter(|p| p.align == RevealAlign::Edge)
+            .map(|p| p.address.as_str())
+    }
+
+    fn center_target(s: &LanesSpatialState) -> Option<&str> {
+        s.processings_pending_reveal
+            .as_ref()
+            .filter(|p| p.align == RevealAlign::Center)
+            .map(|p| p.address.as_str())
+    }
+
+    #[test]
+    fn reveal_align_moves_a_visible_row_only_when_centering() {
+        let span = |top, bottom| VSpan { top, bottom };
+        let (viewport, visible) = (span(100.0, 400.0), span(320.0, 360.0));
+        assert_eq!(
+            RevealAlign::Edge.scroll_offset(viewport, visible, 0.0, 1000.0),
+            None
+        );
+        assert_eq!(
+            RevealAlign::Center.scroll_offset(viewport, visible, 0.0, 1000.0),
+            Some(-90.0)
+        );
+    }
+
+    #[test]
+    fn lane_chosen_from_search_is_centered_once_and_later_moves_use_the_edge() {
+        let mut s = LanesSpatialState::new();
+        s.observe_processings_selected_and_arm_reveal(Some("/a"));
+        s.center_when_selected("/b");
+        // 選択がまだ届いていないコマでは待つ
+        assert!(!s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert!(s.processings_pending_reveal.is_none());
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
+        assert_eq!(center_target(&s), Some("/b"));
+        // 次の通常の選択移動は端寄せ
+        assert!(s.observe_processings_selected_and_arm_reveal(Some("/c")));
+        assert_eq!(edge_target(&s), Some("/c"));
+    }
+
+    #[test]
+    fn choosing_the_already_selected_lane_from_search_still_centers_it() {
+        let mut s = LanesSpatialState::new();
+        s.observe_processings_selected_and_arm_reveal(Some("/a"));
+        s.center_when_selected("/a");
+        // 選択は変わっていないので FLIP は止めない（戻り値 false）が、中央へは寄せる
+        assert!(!s.observe_processings_selected_and_arm_reveal(Some("/a")));
+        assert_eq!(center_target(&s), Some("/a"));
+        assert!(s.processings_center_target.is_none());
+    }
+
+    #[test]
+    fn center_request_is_dropped_when_selection_goes_elsewhere_or_is_cancelled() {
+        let mut s = LanesSpatialState::new();
+        s.observe_processings_selected_and_arm_reveal(Some("/a"));
+        s.center_when_selected("/b");
+        s.observe_processings_selected_and_arm_reveal(Some("/c"));
+        assert_eq!(edge_target(&s), Some("/c"));
+        s.observe_processings_selected_and_arm_reveal(Some("/b"));
+        assert_eq!(edge_target(&s), Some("/b"), "古い中央寄せは残らない");
+
+        s.center_when_selected("/d");
+        s.cancel_pending_focus();
+        s.observe_processings_selected_and_arm_reveal(Some("/d"));
+        assert_eq!(edge_target(&s), Some("/d"));
+    }
+
+    #[test]
+    fn paused_repo_started_from_search_is_centered_when_its_lane_lands() {
+        let run = |center: bool| {
+            let mut state = SidebarState {
+                processes: vec![test_repo("/r/a", "a", Some("stopped"))],
+                ..Default::default()
+            };
+            let now = Instant::now();
+            let mut s = LanesSpatialState::new();
+            s.observe_processings_selected_and_arm_reveal(Some("other/lane/lead"));
+            s.mark_resuming_with_state("/r/a", true, Some("stopped"), now);
+            if center {
+                s.center_pending_focus();
+            }
+            assert!(s.reconcile(&state, now).is_none());
+            state.processes[0].state = Some("running".into());
+            state
+                .lanes_by_repo
+                .insert("/r/a".into(), vec![test_lane("a", "lead")]);
+            let (_, addr) = s.reconcile(&state, now).expect("lane が届いたら選ぶ");
+            state.active_lane_address = Some(addr.clone());
+            assert!(s.reconcile(&state, now).is_none());
+            s.observe_processings_selected_and_arm_reveal(Some(&addr));
+            (
+                center_target(&s).map(str::to_string),
+                edge_target(&s).map(str::to_string),
+                addr,
+            )
+        };
+        let (center, edge, addr) = run(true);
+        assert_eq!((center, edge), (Some(addr), None));
+        // Paused 引き出しからの起動は従来どおり端寄せ
+        let (center, edge, addr) = run(false);
+        assert_eq!((center, edge), (None, Some(addr)));
+    }
+
     #[test]
     fn observe_processings_selected_reports_only_real_changes() {
         let mut s = LanesSpatialState::new();
@@ -6011,18 +6207,21 @@ mod tests {
         assert!(s.processings_pending_reveal.is_none());
         // 別の lane に移ったら reveal を予約する
         assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
-        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        assert_eq!(edge_target(&s), Some("/b"));
         // 同じ lane のままなら予約を増やさない
         s.processings_pending_reveal = None;
         assert!(!s.observe_processings_selected_and_arm_reveal(Some("/b")));
         assert!(s.processings_pending_reveal.is_none());
         // 選択が消えたら予約も消す
-        s.processings_pending_reveal = Some("/b".into());
+        s.processings_pending_reveal = Some(PendingReveal {
+            address: "/b".into(),
+            align: RevealAlign::Edge,
+        });
         assert!(s.observe_processings_selected_and_arm_reveal(None));
         assert!(s.processings_pending_reveal.is_none());
         // 一度選択を見た後なら、全停止（None）からの再開（Some）では reveal を予約する
         assert!(s.observe_processings_selected_and_arm_reveal(Some("/c")));
-        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/c"));
+        assert_eq!(edge_target(&s), Some("/c"));
     }
 
     #[test]
@@ -6036,7 +6235,7 @@ mod tests {
         assert!(s.processings_pending_reveal.is_none());
         // その後に別の lane へ切り替えたとき初めて reveal を予約する
         assert!(s.observe_processings_selected_and_arm_reveal(Some("/b")));
-        assert_eq!(s.processings_pending_reveal.as_deref(), Some("/b"));
+        assert_eq!(edge_target(&s), Some("/b"));
     }
 
     #[test]
@@ -6046,7 +6245,7 @@ mod tests {
         assert!(s.observe_processings_selected_and_arm_reveal(Some("a/lane/lead")));
         // 同じ Repo の中で sub-lane へ移っても寄せる
         assert!(s.observe_processings_selected_and_arm_reveal(Some("a/lane/x")));
-        assert_eq!(s.processings_pending_reveal.as_deref(), Some("a/lane/x"));
+        assert_eq!(edge_target(&s), Some("a/lane/x"));
         // 測る前に別の lane へ切り替わった場合、古い予約は即捨てる
         assert!(!apply_pending_processings_reveal(
             &mut s,
@@ -6058,7 +6257,7 @@ mod tests {
         assert_eq!(s.processings_reveal_attempts, 0);
         // 同じコマで新しい選択の予約が立つ
         assert!(s.observe_processings_selected_and_arm_reveal(Some("c/lane/lead")));
-        assert_eq!(s.processings_pending_reveal.as_deref(), Some("c/lane/lead"));
+        assert_eq!(edge_target(&s), Some("c/lane/lead"));
     }
 
     #[test]
