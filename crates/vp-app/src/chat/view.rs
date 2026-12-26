@@ -4765,7 +4765,8 @@ fn render_slash_popup(
         .w_full()
         .flex()
         .flex_col()
-        .py(logical_px(tokens::SPACING_XS))
+        // 全幅の行の地が角丸の外へ出ないだけ、上下を空ける
+        .py(logical_px(tokens::SPACING_XS + 2.0))
         .rounded(logical_px(tokens::RADIUS_M))
         .bg(to_rgba(theme.surface_surface))
         .border_1()

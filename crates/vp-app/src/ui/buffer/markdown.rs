@@ -1196,6 +1196,7 @@ fn render_node<V: 'static>(
                 .px(logical_px(tokens::SPACING_S))
                 .py(logical_px(4.0))
                 .bg(to_rgba(theme.surface_bg_emphasis))
+                .rounded_t(logical_px(tokens::RADIUS_S - 1.0))
                 .border_b_1()
                 .border_color(to_rgba(theme.surface_border_subtle))
                 .flex()
