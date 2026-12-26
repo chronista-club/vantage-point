@@ -989,6 +989,16 @@ async fn prompt_suggestion_is_not_replayed() {
         .await;
     rig.settle().await;
     assert_no_suggestion(&mut feed);
+
+    // 開き直した後に届いた候補は、直前の turn のものなので出す。
+    let suggestions = rig
+        .state
+        .lane_pool
+        .read()
+        .await
+        .prompt_suggestions_for_test(&rig.addr, 1);
+    suggestions.offer("fresh".into());
+    assert_eq!(next_suggestion(&mut feed).await, "fresh");
 }
 
 /// restart / reset は pump ごと落とすので、候補も個別に取り下げる。
@@ -1005,6 +1015,33 @@ async fn dropping_the_engine_withdraws_the_prompt_suggestion() {
     })
     .await;
     assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+}
+
+/// engine を落とし始めてから届いた候補も残さない。
+#[tokio::test]
+async fn a_suggestion_arriving_while_the_engine_is_dropped_is_withdrawn() {
+    let rig = Rig::new("suggest-race").await;
+    let mut feed = start_with_feed(&rig).await;
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        let suggestions = pool.prompt_suggestions_for_test(&rig.addr, 1);
+        suggestions.observe(&crate::conversation::ConversationEvent::TurnCompleted {
+            session_id: "s".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        });
+        suggestions.offer("late".into());
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    let mut last = next_suggestion(&mut feed).await;
+    while let Ok((_, message)) = feed.0.try_recv() {
+        let message = serde_json::to_value(message).unwrap();
+        if message["type"] == "prompt_suggestion" {
+            last = message["suggestion"].clone();
+        }
+    }
+    assert_eq!(last, Value::Null);
 }
 
 /// 知らない option を渡すと CLI は起動しないので、対応する CLI にだけ渡す。

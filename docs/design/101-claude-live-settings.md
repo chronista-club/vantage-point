@@ -211,8 +211,8 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   `suggestion` の `null` は取り下げ。`event` を持たないので、知らない client は読み飛ばす。会話の活動・進捗・turn の状態・
   replay log には触れない。
 - **受ける時**: host は、turn が終わってから次が始まるまでに届いた候補だけを受ける。発話の送信（別の client や wire の注入も
-  含む）、CLI が自分から始めた turn、engine の終了、restart / reset で取り下げる。
-- **開き直し**: 配り直さない（`ReplayStart` で消えたままになる）。
+  含む）、CLI が自分から始めた turn、engine の終了、lane の restart / reset で取り下げる。
+- **開き直し**: 出していた候補は `ReplayStart` で消え、配り直さない。直前の turn の候補がまだ届いていなければ、replay の後に届いた時に出す。
 - **表示**: Composer の上に 1 行のチップを出す。押すと入力欄に入るだけで、送信はしない。応答中・入力や添付がある間・
   未回答のカードがある間は隠す。`ChatState` が session ごとに持つので、別の session には出ない。
 

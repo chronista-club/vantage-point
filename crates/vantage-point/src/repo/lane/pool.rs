@@ -1196,17 +1196,25 @@ impl LanePool {
             .collect()
     }
 
-    /// 次の発話の候補を出している session。
+    #[cfg(test)]
+    pub(crate) fn prompt_suggestions_for_test(
+        &self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> crate::conversation::PromptSuggestions {
+        self.chat_engines[addr][&key]
+            .host
+            .prompt_suggestions()
+            .expect("Claude host")
+    }
+
+    /// 次の発話の候補を出し得る session（今出しているとは限らない）。
     pub(crate) fn lane_suggesting_sessions(&self, addr: &LaneAddress) -> Vec<SessionKey> {
         self.chat_engines
             .get(addr)
             .into_iter()
             .flatten()
-            .filter(|(_, slot)| {
-                slot.host
-                    .prompt_suggestions()
-                    .is_some_and(|s| s.current().is_some())
-            })
+            .filter(|(_, slot)| slot.host.prompt_suggestions().is_some())
             .map(|(key, _)| *key)
             .collect()
     }

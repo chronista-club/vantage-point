@@ -994,6 +994,7 @@ pub(crate) async fn drop_closing_shells<T>(
         withdrawn.retain(|key| !alive.iter().any(|(k, _)| k == key));
         (result, ended, withdrawn)
     };
+    // 落としている間に届いた候補も残さないよう、出していたかを問わず取り下げる。
     for session in withdrawn {
         state
             .topic_router

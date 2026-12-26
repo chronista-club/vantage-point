@@ -3220,8 +3220,7 @@ impl ChatState {
 fn withdraws_prompt_suggestion(kind: &str) -> bool {
     matches!(
         kind,
-        "session_init"
-            | "user_message"
+        "user_message"
             | "message_chunk"
             | "thought_chunk"
             | "tool_call"
@@ -4230,7 +4229,6 @@ mod tests {
     fn suggestion_is_withdrawn_when_the_conversation_moves_on() {
         for next in [
             json!({"kind":"prompt_suggestion","suggestion":null}),
-            json!({"kind":"session_init","session_id":"s"}),
             json!({"kind":"user_message","text":"別の client から"}),
             json!({"kind":"message_chunk","text":"a"}),
             json!({"kind":"thought_chunk","text":"a"}),
@@ -4248,6 +4246,8 @@ mod tests {
         }
         let mut st = suggested();
         st.fold_event(&json!({"kind":"notice","message":"n"}));
+        // model の変更は turn の外でも `session_init` を配り直す。
+        st.fold_event(&json!({"kind":"session_init","session_id":"s","model":"m"}));
         st.fold_event(&json!({"kind":"context_usage","context_tokens":1,"context_window":2}));
         assert!(st.offered_suggestion(true).is_some());
         assert!(st.begin_submission("r".into(), "hi".into(), Vec::new(), false));

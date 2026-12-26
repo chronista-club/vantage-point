@@ -618,6 +618,20 @@ struct CliFlags {
     prompt_suggestions: bool,
 }
 
+impl CliFlags {
+    fn args(self) -> Vec<&'static str> {
+        let mut args = Vec::new();
+        if self.forward_subagent_text {
+            args.push("--forward-subagent-text");
+        }
+        if self.prompt_suggestions {
+            // 値は省略できる。後ろは必ず `--` で始まる option にする（位置引数だと値に食われる）。
+            args.push("--prompt-suggestions");
+        }
+        args
+    }
+}
+
 // --help / --version は未知 option を黙殺するため probe に使わない。
 // 既知・未知とも非ゼロ終了するので stderr の unknown option で判定する。
 fn supported_cli_flags(claude_path: &str) -> CliFlags {
@@ -756,14 +770,7 @@ impl ClaudeHost {
             .arg("--include-partial-messages")
             .arg("--verbose");
 
-        let flags = supported_cli_flags(&claude_path);
-        if flags.forward_subagent_text {
-            cmd.arg("--forward-subagent-text");
-        }
-        if flags.prompt_suggestions {
-            // 値は省略できる。後ろは必ず `--` で始まる option にする（位置引数だと値に食われる）。
-            cmd.arg("--prompt-suggestions");
-        }
+        cmd.args(supported_cli_flags(&claude_path).args());
 
         cmd.args(permission_mode_args(config.permission_mode.as_deref()));
 
@@ -1646,6 +1653,23 @@ mod tests {
         assert_eq!(v["type"], "control_request");
         assert_eq!(v["request_id"], "interrupt-7");
         assert_eq!(v["request"]["subtype"], "interrupt");
+    }
+
+    #[test]
+    fn only_supported_flags_are_passed() {
+        let args = |forward_subagent_text, prompt_suggestions| {
+            CliFlags {
+                forward_subagent_text,
+                prompt_suggestions,
+            }
+            .args()
+        };
+        assert!(args(false, false).is_empty());
+        assert_eq!(args(false, true), ["--prompt-suggestions"]);
+        assert_eq!(
+            args(true, true),
+            ["--forward-subagent-text", "--prompt-suggestions"]
+        );
     }
 
     #[test]

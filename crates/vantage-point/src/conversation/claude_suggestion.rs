@@ -51,6 +51,7 @@ impl PromptSuggestions {
         self.0.subscribe()
     }
 
+    #[cfg(test)]
     pub(crate) fn current(&self) -> Option<String> {
         self.0.borrow().text()
     }
