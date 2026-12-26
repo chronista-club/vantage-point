@@ -142,6 +142,82 @@ impl RrailTab {
         }
     }
 
+    /// このタブを開くショートカット（GPUI の keystroke 表記）。keymap（`ui::rrail_tab_keybindings`）と
+    /// レールの案内はここから読む。macOS は巡回の `⌥⌘[` / `⌥⌘]` と同じ `⌥⌘`。Windows / Linux は
+    /// `Alt+Shift` の P / A / L が使用済みなので `Ctrl+Alt+Shift`（AltGr を兼ねる配列では、GPUI が
+    /// 入力欄での文字入力を優先する）。
+    #[must_use]
+    pub(crate) const fn shortcut_keystroke(self, is_macos: bool) -> &'static str {
+        match (self, is_macos) {
+            (Self::Prs, true) => "alt-cmd-p",
+            (Self::Code, true) => "alt-cmd-e",
+            (Self::Skills, true) => "alt-cmd-s",
+            (Self::Subagents, true) => "alt-cmd-a",
+            (Self::Chains, true) => "alt-cmd-c",
+            (Self::Logs, true) => "alt-cmd-l",
+            (Self::Inspector, true) => "alt-cmd-i",
+            (Self::Plugins, true) => "alt-cmd-u",
+            (Self::Prs, false) => "ctrl-alt-shift-p",
+            (Self::Code, false) => "ctrl-alt-shift-e",
+            (Self::Skills, false) => "ctrl-alt-shift-s",
+            (Self::Subagents, false) => "ctrl-alt-shift-a",
+            (Self::Chains, false) => "ctrl-alt-shift-c",
+            (Self::Logs, false) => "ctrl-alt-shift-l",
+            (Self::Inspector, false) => "ctrl-alt-shift-i",
+            (Self::Plugins, false) => "ctrl-alt-shift-u",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn shortcut_hint(self, is_macos: bool) -> &'static str {
+        match (self, is_macos) {
+            (Self::Prs, true) => "⌥⌘P",
+            (Self::Code, true) => "⌥⌘E",
+            (Self::Skills, true) => "⌥⌘S",
+            (Self::Subagents, true) => "⌥⌘A",
+            (Self::Chains, true) => "⌥⌘C",
+            (Self::Logs, true) => "⌥⌘L",
+            (Self::Inspector, true) => "⌥⌘I",
+            (Self::Plugins, true) => "⌥⌘U",
+            (Self::Prs, false) => "Ctrl+Alt+Shift+P",
+            (Self::Code, false) => "Ctrl+Alt+Shift+E",
+            (Self::Skills, false) => "Ctrl+Alt+Shift+S",
+            (Self::Subagents, false) => "Ctrl+Alt+Shift+A",
+            (Self::Chains, false) => "Ctrl+Alt+Shift+C",
+            (Self::Logs, false) => "Ctrl+Alt+Shift+L",
+            (Self::Inspector, false) => "Ctrl+Alt+Shift+I",
+            (Self::Plugins, false) => "Ctrl+Alt+Shift+U",
+        }
+    }
+
+    /// アイコンの下に添える案内の行。非 macOS の全文はレール幅（36px）に入らないので 2 行にする。
+    #[must_use]
+    pub(crate) const fn rail_hint_lines(self, is_macos: bool) -> &'static [&'static str] {
+        match (self, is_macos) {
+            (Self::Prs, true) => &["⌥⌘P"],
+            (Self::Code, true) => &["⌥⌘E"],
+            (Self::Skills, true) => &["⌥⌘S"],
+            (Self::Subagents, true) => &["⌥⌘A"],
+            (Self::Chains, true) => &["⌥⌘C"],
+            (Self::Logs, true) => &["⌥⌘L"],
+            (Self::Inspector, true) => &["⌥⌘I"],
+            (Self::Plugins, true) => &["⌥⌘U"],
+            (Self::Prs, false) => &["Ctrl⇧", "Alt+P"],
+            (Self::Code, false) => &["Ctrl⇧", "Alt+E"],
+            (Self::Skills, false) => &["Ctrl⇧", "Alt+S"],
+            (Self::Subagents, false) => &["Ctrl⇧", "Alt+A"],
+            (Self::Chains, false) => &["Ctrl⇧", "Alt+C"],
+            (Self::Logs, false) => &["Ctrl⇧", "Alt+L"],
+            (Self::Inspector, false) => &["Ctrl⇧", "Alt+I"],
+            (Self::Plugins, false) => &["Ctrl⇧", "Alt+U"],
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn aria_label(self, is_macos: bool) -> String {
+        format!("{} ({})", self.label(), self.shortcut_hint(is_macos))
+    }
+
     /// `vp-app.kdl` の `rrail-tab-width tab=…` の値に使う安定な識別子。
     #[must_use]
     pub const fn slug(self) -> &'static str {
@@ -746,6 +822,18 @@ pub fn order_prs<'a>(
 // GPUI Rendering
 // ---------------------------------------------------------------------------
 
+/// ショートカット押下で起きること。`None` はレールに出ていないタブ（plugin が無い `Plugins`）。
+fn shortcut_press(
+    has_plugins: bool,
+    open: bool,
+    stack: &stack::Stack,
+    focus_tab: RrailTab,
+    tab: RrailTab,
+) -> Option<focus::RailClick> {
+    (tab != RrailTab::Plugins || has_plugins)
+        .then(|| focus::rail_click(open, stack, focus_tab, tab))
+}
+
 /// Render the collapsible Right Drawer (when open) + live-resizable Right EdgeRail.
 pub(crate) fn render_rrail(
     shell: &mut VpShell,
@@ -969,6 +1057,8 @@ fn status_label(text: String, running: bool, shell: &VpShell, cx: &Context<VpShe
 // レールの位置は件数に左右されない。開閉は同じ色の明度だけで表す。
 fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
     let theme = shell.creo_theme(cx);
+    let is_macos = cfg!(target_os = "macos");
+    let show_hints = shell.ui.settings.show_shortcut_hints_enabled();
     let mut rail = div()
         .size_full()
         .py(logical_px(tokens::SPACING_S))
@@ -988,50 +1078,82 @@ fn render_slim_bar(shell: &VpShell, cx: &mut Context<VpShell>) -> AnyElement {
             "非表示"
         };
         let level = shell.rrail_ui.levels[tab.index()];
-        rail = rail.child(
-            div()
-                .id(SharedString::from(format!("rrail-tab-{}", tab.slug())))
-                .role(Role::Button)
-                .aria_label(SharedString::from(
-                    match (tab, shell.rpeek_host.shortcut_hint()) {
-                        (RrailTab::Plugins, Some(hint)) => {
-                            format!("{} ({hint}) · {state}", shell.rrail_tab_label(tab))
-                        }
-                        _ => format!("{} · {state}", shell.rrail_tab_label(tab)),
-                    },
-                ))
-                .cursor_pointer()
-                .w(logical_px(28.))
-                .h(logical_px(30.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(level)
-                .hover(move |s| s.opacity((level + 0.1).min(1.)))
-                .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx)))
-                .relative()
-                .child(
-                    CreoIcon::new(shell.rrail_tab_icon(tab))
-                        .size(CreoIconSize::S)
-                        .color(to_hsla(theme.text_primary)),
-                )
-                // R-Peek Plugin の `PaneBadge.presence`（接続中のみ）をアイコン右上に重ねる
-                .children(
-                    (tab == RrailTab::Plugins)
-                        .then(|| shell.rpeek_host.rail_badge())
-                        .flatten()
-                        .map(|(_, presence)| {
-                            div()
-                                .absolute()
-                                .top(logical_px(4.))
-                                .right(logical_px(4.))
-                                .child(
-                                    creo_ui_gpui::PresenceDot::new("rrail-plugins-badge", presence)
-                                        .diameter(6.0),
-                                )
-                        }),
-                ),
-        );
+        // Plugins の見出しはマニフェスト由来。⇧⌘D を引き受ける plugin があればその鍵も併記する。
+        let aria_label = if tab == RrailTab::Plugins {
+            let title = shell.rrail_tab_label(tab);
+            let hint = tab.shortcut_hint(is_macos);
+            match shell.rpeek_host.shortcut_hint() {
+                Some(devices) => format!("{title} ({hint} / {devices}) · {state}"),
+                None => format!("{title} ({hint}) · {state}"),
+            }
+        } else {
+            format!("{} · {state}", tab.aria_label(is_macos))
+        };
+        let button = div()
+            .id(SharedString::from(format!("rrail-tab-{}", tab.slug())))
+            .role(Role::Button)
+            .aria_label(SharedString::from(aria_label))
+            .cursor_pointer()
+            .w(logical_px(28.))
+            .h(logical_px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(level)
+            .hover(move |s| s.opacity((level + 0.1).min(1.)))
+            .on_click(cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx)))
+            .relative()
+            .child(
+                CreoIcon::new(shell.rrail_tab_icon(tab))
+                    .size(CreoIconSize::S)
+                    .color(to_hsla(theme.text_primary)),
+            )
+            // R-Peek Plugin の `PaneBadge.presence`（接続中のみ）をアイコン右上に重ねる
+            .children(
+                (tab == RrailTab::Plugins)
+                    .then(|| shell.rpeek_host.rail_badge())
+                    .flatten()
+                    .map(|(_, presence)| {
+                        div()
+                            .absolute()
+                            .top(logical_px(4.))
+                            .right(logical_px(4.))
+                            .child(
+                                creo_ui_gpui::PresenceDot::new("rrail-plugins-badge", presence)
+                                    .diameter(6.0),
+                            )
+                    }),
+            );
+        rail = if show_hints {
+            rail.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(logical_px(1.5))
+                    .child(button)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("rrail-tab-{}-hint", tab.slug())))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(logical_px(9.0))
+                            .line_height(logical_px(10.0))
+                            .whitespace_nowrap()
+                            .text_color(to_rgba(theme.text_tertiary))
+                            .on_click(
+                                cx.listener(move |shell, _, _, cx| shell.select_rrail_tab(tab, cx)),
+                            )
+                            .children(tab.rail_hint_lines(is_macos).iter().copied()),
+                    ),
+            )
+        } else {
+            rail.child(button)
+        };
     }
     rail.into_any_element()
 }
@@ -2862,6 +2984,21 @@ impl VpShell {
         }
     }
 
+    /// タブのショートカット。レールのクリックと同じ経路で、レールに出ていないタブは何もしない。
+    pub(crate) fn press_rrail_tab_shortcut(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
+        if shortcut_press(
+            self.rpeek_host.has_plugins(),
+            self.rrail_ui.open,
+            &self.rrail_ui.stack,
+            self.rrail_ui.active_tab,
+            tab,
+        )
+        .is_some()
+        {
+            self.select_rrail_tab(tab, cx);
+        }
+    }
+
     /// スタックから外す（見出しの × とフォーカス中アイコンの再押下）。空になれば R-Peek を閉じる。
     pub(crate) fn remove_rrail_tool(&mut self, tab: RrailTab, cx: &mut Context<Self>) {
         let was_open = self.rrail_ui.open;
@@ -3702,6 +3839,74 @@ mod tests {
         ui.hide_while_closed(RrailTab::Plugins);
         assert_eq!(ui.active_tab, RrailTab::Code);
         assert!(ui.in_stack(RrailTab::Code));
+    }
+
+    #[test]
+    fn tab_shortcuts_are_unique_and_match_hints_per_platform() {
+        let mac: Vec<(&str, &str)> = RrailTab::ALL
+            .iter()
+            .map(|t| (t.shortcut_keystroke(true), t.shortcut_hint(true)))
+            .collect();
+        assert_eq!(
+            mac,
+            [
+                ("alt-cmd-p", "⌥⌘P"),
+                ("alt-cmd-e", "⌥⌘E"),
+                ("alt-cmd-s", "⌥⌘S"),
+                ("alt-cmd-a", "⌥⌘A"),
+                ("alt-cmd-c", "⌥⌘C"),
+                ("alt-cmd-l", "⌥⌘L"),
+                ("alt-cmd-i", "⌥⌘I"),
+                ("alt-cmd-u", "⌥⌘U"),
+            ]
+        );
+        for (tab, letter) in RrailTab::ALL.iter().zip("PESACLIU".chars()) {
+            let lower = letter.to_ascii_lowercase();
+            assert_eq!(
+                tab.shortcut_keystroke(false),
+                format!("ctrl-alt-shift-{lower}")
+            );
+            assert_eq!(tab.shortcut_hint(false), format!("Ctrl+Alt+Shift+{letter}"));
+            // レールは細いので非 macOS は 2 行に分ける（合わせると同じ打鍵になる）
+            assert_eq!(
+                tab.rail_hint_lines(false).join(""),
+                format!("Ctrl⇧Alt+{letter}")
+            );
+            assert_eq!(tab.rail_hint_lines(true), [tab.shortcut_hint(true)]);
+        }
+        assert_eq!(RrailTab::Prs.aria_label(true), "PRs (⌥⌘P)");
+        assert_eq!(RrailTab::Prs.aria_label(false), "PRs (Ctrl+Alt+Shift+P)");
+    }
+
+    #[test]
+    fn shortcut_press_opens_switches_and_skips_missing_plugins() {
+        use focus::RailClick;
+        let mut ui = RrailUiState::new_with_width(false, RRAIL_DRAWER_WIDTH_PX);
+        ui.stack.show(RrailTab::Prs);
+        let press = |ui: &RrailUiState, open, has_plugins, tab| {
+            shortcut_press(has_plugins, open, &ui.stack, RrailTab::Prs, tab)
+        };
+        // 閉じている → 開いて選択
+        assert_eq!(
+            press(&ui, false, false, RrailTab::Prs),
+            Some(RailClick::Focus)
+        );
+        // 別タブ → 切替
+        assert_eq!(
+            press(&ui, true, false, RrailTab::Code),
+            Some(RailClick::Focus)
+        );
+        // 表示中の同じタブ → スリムバーのクリックと同じく外す
+        assert_eq!(
+            press(&ui, true, false, RrailTab::Prs),
+            Some(RailClick::Remove)
+        );
+        // plugin が 0 件なら何もしない
+        assert_eq!(press(&ui, false, false, RrailTab::Plugins), None);
+        assert_eq!(
+            press(&ui, true, true, RrailTab::Plugins),
+            Some(RailClick::Focus)
+        );
     }
 
     #[test]
