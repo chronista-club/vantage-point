@@ -1817,7 +1817,7 @@ impl ChatState {
         }
         self.prompt_suggestion = None;
         self.claude_queue.clear_error();
-        self.claude_rewind.close();
+        self.claude_rewind.withdraw();
         // UUID の id は Claude への発話だけ（`VpShell::next_submission_id`）。
         if !images.is_empty()
             && (self.is_streaming || self.has_unanswered_prompt())
@@ -1864,6 +1864,16 @@ impl ChatState {
             && !self.replaying
             && self.submission.is_none()
             && !self.has_unanswered_prompt()
+            && !self.prompted_in_open_turn()
+    }
+
+    /// 今の turn で質問や許可の確認が出た。答えた後も、次の出力が届くまで `is_streaming` は立たない。
+    fn prompted_in_open_turn(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .take_while(|item| item.item_id() > self.last_closed_item)
+            .any(|item| matches!(item, ChatItem::Prompt { .. }))
     }
 
     /// 今出してよい候補。入力を始めたら隠し、消して空に戻せばまた出す。
@@ -2923,9 +2933,7 @@ impl ChatState {
             }
             _ => {}
         }
-        if !self.between_turns() {
-            self.claude_rewind.close();
-        }
+        self.review_rewind();
     }
 
     fn matches_optimistic_user(&self, text: &str, client_id: Option<&str>) -> bool {

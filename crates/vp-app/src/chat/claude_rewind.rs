@@ -55,8 +55,10 @@ enum Step {
     Executing {
         files: usize,
     },
-    /// 結果や理由。閉じるだけ。
+    /// 下見で終わった理由。閉じるだけ。
     Note(String),
+    /// 実行の結果。利用者が閉じるか、次の下見を始めるまで残す。
+    Result(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +68,8 @@ struct Request {
     message_id: String,
     /// 対象の発話の先頭行。
     head: String,
+    /// 下見を始めた時に、会話で一番新しかった戻せる発話。
+    latest: Option<String>,
     step: Step,
 }
 
@@ -76,10 +80,16 @@ pub struct ClaudeRewind {
 }
 
 impl ClaudeRewind {
-    /// 出している確認や結果を閉じる。実行中のものは、結果を見せるまで残す。
-    pub(crate) fn close(&mut self) {
+    /// 利用者が閉じる。実行中のものは、結果を見せるまで残す。
+    fn close(&mut self) {
         self.request
             .take_if(|r| !matches!(r.step, Step::Executing { .. }));
+    }
+
+    /// 古くなった下見を取り下げる。実行したものは、見られないまま消えないよう残す。
+    pub(super) fn withdraw(&mut self) {
+        self.request
+            .take_if(|r| !matches!(r.step, Step::Executing { .. } | Step::Result(_)));
     }
 
     /// 応答を待っている。
@@ -95,6 +105,29 @@ impl ClaudeRewind {
 }
 
 impl ChatState {
+    /// 会話の event を受けた後に、下見がまだ使えるかを見直す。
+    pub(super) fn review_rewind(&mut self) {
+        // 読み直しの途中は、終わってから見る。
+        if self.replaying {
+            return;
+        }
+        let moved_on = self
+            .claude_rewind
+            .request
+            .as_ref()
+            .is_some_and(|r| r.latest.as_deref() != self.latest_checkpoint());
+        if moved_on || !self.between_turns() {
+            self.claude_rewind.withdraw();
+        }
+    }
+
+    fn latest_checkpoint(&self) -> Option<&str> {
+        self.items.iter().rev().find_map(|item| match item {
+            ChatItem::User { checkpoint, .. } => checkpoint.as_deref(),
+            _ => None,
+        })
+    }
+
     /// 下見を始める。返すのは、応答に添える番号。
     fn begin_rewind_preview(&mut self, message_id: &str) -> Option<u64> {
         if !self.between_turns() || self.claude_rewind.is_busy() {
@@ -108,12 +141,14 @@ impl ChatState {
             } if id == message_id => Some(head_line(text, 60)),
             _ => None,
         })?;
+        let latest = self.latest_checkpoint().map(str::to_string);
         let rewind = &mut self.claude_rewind;
         rewind.last_seq += 1;
         rewind.request = Some(Request {
             seq: rewind.last_seq,
             message_id: message_id.to_string(),
             head,
+            latest,
             step: Step::Previewing,
         });
         Some(rewind.last_seq)
@@ -158,7 +193,7 @@ impl ChatState {
         let Step::Executing { files } = request.step else {
             return;
         };
-        request.step = Step::Note(match result {
+        request.step = Step::Result(match result {
             Err(e) => {
                 format!("戻せたか確認できませんでした。ファイルの状態を確かめてください: {e}")
             }
@@ -190,12 +225,12 @@ impl VpShell {
         self.ui.chat_models.get_mut(lane)?.get_mut(&session)
     }
 
-    /// `keep` 以外の session で出している確認を閉じる。戻って来た時に、古い下見のまま実行させない。
-    pub(crate) fn close_rewinds_except(&mut self, keep: impl Fn(&str, u32) -> bool) {
+    /// `keep` 以外の session の下見を取り下げる。戻って来た時に、古い下見のまま実行させない。
+    pub(crate) fn withdraw_rewinds_except(&mut self, keep: impl Fn(&str, u32) -> bool) {
         for (lane, sessions) in &mut self.ui.chat_models {
             for (session, chat) in sessions {
                 if !keep(lane, *session) {
-                    chat.claude_rewind.close();
+                    chat.claude_rewind.withdraw();
                 }
             }
         }
@@ -356,7 +391,7 @@ pub(crate) fn render_claude_rewind(
         Step::Executing { .. } => {
             card = card.child(line("ファイルを戻しています…".into(), theme.text_secondary));
         }
-        Step::Note(text) => {
+        Step::Note(text) | Step::Result(text) => {
             card = card.child(line(text.clone(), theme.text_secondary));
             buttons =
                 buttons
@@ -448,7 +483,7 @@ mod tests {
 
     fn note(st: &ChatState) -> &str {
         match step(st) {
-            Some(Step::Note(text)) => text,
+            Some(Step::Note(text) | Step::Result(text)) => text,
             other => panic!("結果が出ていない: {other:?}"),
         }
     }
@@ -582,12 +617,11 @@ mod tests {
         };
         let chunk =
             |st: &mut ChatState| st.fold_event(&json!({"kind": "message_chunk", "text": "…"}));
-        let replay = |st: &mut ChatState| st.fold_event(&json!({"kind": "replay_start"}));
         let ask = |st: &mut ChatState| {
             st.fold_event(&json!({"kind": "permission_request", "request_id": "p",
                 "tool_name": "Bash", "input": {}}));
         };
-        let starts: [&dyn Fn(&mut ChatState); 4] = [&send, &chunk, &replay, &ask];
+        let starts: [&dyn Fn(&mut ChatState); 3] = [&send, &chunk, &ask];
         for start in starts {
             let (mut st, _) = confirming();
             start(&mut st);
@@ -600,7 +634,60 @@ mod tests {
             st.begin_rewind().unwrap();
             start(&mut st);
             st.finish_rewind(seq, outcome(json!({"can_rewind": true})));
+            // 自動では閉じない。見る前に消えると、戻ったかどうかが分からなくなる。
+            chunk(&mut st);
+            reread(&mut st, &[A, B], false);
+            st.claude_rewind.withdraw();
             assert_eq!(note(&st), "2 個のファイルを戻しました");
+            st.claude_rewind.close();
+            assert_eq!(step(&st), None);
+        }
+    }
+
+    fn reread(st: &mut ChatState, ids: &[&str], in_flight: bool) {
+        st.fold_event(&json!({"kind": "replay_start"}));
+        for id in ids {
+            st.fold_event(&json!({"kind": "user_message", "text": "t", "checkpoint": id}));
+            st.fold_event(&json!({"kind": "message_chunk", "text": "はい"}));
+        }
+        st.fold_event(&json!({"kind": "replay_end", "in_flight": in_flight}));
+    }
+
+    /// 分割表示では、押した pane に focus が移るだけで会話が読み直される。
+    #[test]
+    fn rereading_the_same_conversation_keeps_the_confirmation() {
+        let mut st = replayed();
+        let seq = st.begin_rewind_preview(A).unwrap();
+        reread(&mut st, &[A], false);
+        st.finish_rewind_preview(seq, two_files());
+        reread(&mut st, &[A], false);
+        assert!(matches!(step(&st), Some(Step::Confirm(_))));
+        assert!(st.begin_rewind().is_some());
+
+        // 切れていた間に turn が進んでいたら、下見はもう古い。
+        for (ids, in_flight) in [(&[A, B][..], false), (&[A][..], true)] {
+            let (mut st, _) = confirming();
+            reread(&mut st, ids, in_flight);
+            assert_eq!(step(&st), None);
+        }
+    }
+
+    /// 答えた直後は、次の出力が届くまで応答中に見えない。
+    #[test]
+    fn an_answered_prompt_does_not_end_the_turn() {
+        for expired_elsewhere in [false, true] {
+            let mut st = replayed();
+            st.fold_event(&json!({"kind": "permission_request", "request_id": "p",
+                "tool_name": "Bash", "input": {}}));
+            if expired_elsewhere {
+                st.fold_event(&json!({"kind": "permission_cancelled", "request_id": "p"}));
+            } else {
+                st.mark_prompt_answered("p", None, None);
+            }
+            assert!(!st.is_streaming && !st.has_unanswered_prompt());
+            assert_eq!(st.begin_rewind_preview(A), None);
+            st.fold_event(&json!({"kind": "turn_completed"}));
+            assert!(st.begin_rewind_preview(A).is_some());
         }
     }
 

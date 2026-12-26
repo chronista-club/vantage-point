@@ -2017,6 +2017,7 @@ impl VpShell {
 
     /// daemon に focus を片方向で伝える（Client → Daemon）。描画中からも呼べるよう notify しない。
     fn send_session_focus(&mut self, lane: &str, session: u32) {
+        self.withdraw_rewinds_except(|l, s| l == lane && s == session);
         crate::app::dispatch_window_event(
             crate::events::AppEvent::ConversationSessionFocus {
                 lane: lane.to_string(),

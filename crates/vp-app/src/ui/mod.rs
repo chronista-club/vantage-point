@@ -1334,7 +1334,7 @@ impl VpShell {
         }
         self.ui.viewing_lanes_section = true;
         self.lanes_panel.clear_confirmations();
-        self.close_rewinds_except(|lane, _| lane == address);
+        self.withdraw_rewinds_except(|lane, _| lane == address);
         self.actions_panel.scoped_repo_notice = None;
         self.board_ui.confirm_clear = false;
         self.devices_panel.pending_takeover = None;
@@ -1374,7 +1374,7 @@ impl VpShell {
         cx: &mut Context<Self>,
     ) {
         let prev = self.active_section;
-        self.close_rewinds_except(|_, _| false);
+        self.withdraw_rewinds_except(|_, _| false);
         if selection != world_center::WorldSelection::BokkaBase {
             self.bokka_models.core.cancel_rm();
         }
@@ -1409,7 +1409,7 @@ impl VpShell {
     }
 
     pub(crate) fn select_session(&mut self, lane: String, session: u32, cx: &mut Context<Self>) {
-        self.close_rewinds_except(|l, s| l == lane && s == session);
+        self.withdraw_rewinds_except(|l, s| l == lane && s == session);
         dispatch_window_event(
             AppEvent::ConversationSessionFocus { lane, session },
             &mut self.ui,
