@@ -22,6 +22,7 @@ pub mod lane_switcher;
 pub mod lanes_atlases;
 pub mod lanes_layers;
 pub mod lanes_panel;
+pub mod lanes_search;
 pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
@@ -213,23 +214,36 @@ fn rebind_shifted_pin_keys(cx: &mut App, is_jis: bool) {
     ));
 }
 
-/// Build keybindings scoped to the open Lane Switcher overlay (`"LaneSwitcher"` key context).
-/// Registered after `cx.init_creo_ui()`: binding `"enter"` for both `"LaneSwitcher"` and
-/// `"LaneSwitcher > CreoInput"` ensures `SwitcherConfirm` wins at `CreoInput`'s descendant depth
+/// Build keybindings scoped to the open Lane Switcher overlay (`"LaneSwitcher"` key context) and the
+/// Lanes sidebar's inline search field (`"LanesSearch"`).
+/// Registered after `cx.init_creo_ui()`: binding `"enter"` for both the context itself and
+/// `"<context> > CreoInput"` ensures `SwitcherConfirm` wins at `CreoInput`'s descendant depth
 /// ahead of `creo_input::Submit` (single confirmation path, zero double-fire, full editing & IME
 /// guard intact).
 fn switcher_context_keybindings() -> Vec<KeyBinding> {
-    const SWITCHER_CTX: &str = lane_switcher::LANE_SWITCHER_KEY_CONTEXT;
-    const SWITCHER_INPUT_CTX: &str = "LaneSwitcher > CreoInput";
-    vec![
-        KeyBinding::new("up", SwitcherUp, Some(SWITCHER_CTX)),
-        KeyBinding::new("ctrl-p", SwitcherUp, Some(SWITCHER_CTX)),
-        KeyBinding::new("down", SwitcherDown, Some(SWITCHER_CTX)),
-        KeyBinding::new("ctrl-n", SwitcherDown, Some(SWITCHER_CTX)),
-        KeyBinding::new("enter", SwitcherConfirm, Some(SWITCHER_CTX)),
-        KeyBinding::new("enter", SwitcherConfirm, Some(SWITCHER_INPUT_CTX)),
-        KeyBinding::new("escape", SwitcherCancel, Some(SWITCHER_CTX)),
+    [
+        (
+            lane_switcher::LANE_SWITCHER_KEY_CONTEXT,
+            "LaneSwitcher > CreoInput",
+        ),
+        (
+            lanes_search::LANES_SEARCH_KEY_CONTEXT,
+            "LanesSearch > CreoInput",
+        ),
     ]
+    .into_iter()
+    .flat_map(|(ctx, input_ctx)| {
+        [
+            KeyBinding::new("up", SwitcherUp, Some(ctx)),
+            KeyBinding::new("ctrl-p", SwitcherUp, Some(ctx)),
+            KeyBinding::new("down", SwitcherDown, Some(ctx)),
+            KeyBinding::new("ctrl-n", SwitcherDown, Some(ctx)),
+            KeyBinding::new("enter", SwitcherConfirm, Some(ctx)),
+            KeyBinding::new("enter", SwitcherConfirm, Some(input_ctx)),
+            KeyBinding::new("escape", SwitcherCancel, Some(ctx)),
+        ]
+    })
+    .collect()
 }
 
 fn section_keybindings(is_macos: bool) -> Vec<KeyBinding> {
@@ -2949,10 +2963,7 @@ mod tests {
         keymap.add_bindings(switcher_context_keybindings());
 
         let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
-        let switcher_ctx =
-            gpui::KeyContext::parse(lane_switcher::LANE_SWITCHER_KEY_CONTEXT).expect("switcher");
         let input_ctx = gpui::KeyContext::parse(CREO_INPUT_KEY_CONTEXT).expect("CreoInput");
-        let stack = [shell_ctx.clone(), switcher_ctx, input_ctx.clone()];
 
         let first_action = |key: &'static str, ctx: &[gpui::KeyContext]| -> Option<&'static str> {
             let ks = gpui::Keystroke::parse(key).expect("valid keystroke");
@@ -2960,36 +2971,44 @@ mod tests {
             matched.first().map(|b| b.action().name())
         };
 
-        assert_eq!(
-            first_action("up", &stack),
-            Some(gpui::Action::name(&SwitcherUp))
-        );
-        assert_eq!(
-            first_action("ctrl-p", &stack),
-            Some(gpui::Action::name(&SwitcherUp))
-        );
-        assert_eq!(
-            first_action("down", &stack),
-            Some(gpui::Action::name(&SwitcherDown))
-        );
-        assert_eq!(
-            first_action("ctrl-n", &stack),
-            Some(gpui::Action::name(&SwitcherDown))
-        );
-        assert_eq!(
-            first_action("enter", &stack),
-            Some(gpui::Action::name(&SwitcherConfirm))
-        );
-        assert_eq!(
-            first_action("escape", &stack),
-            Some(gpui::Action::name(&SwitcherCancel))
-        );
-        assert_eq!(
-            first_action("backspace", &stack),
-            Some(gpui::Action::name(&CreoInputBackspace))
-        );
+        // `⌘K` と、Lanes サイドバーのインライン検索は同じキーで動く
+        for ctx in [
+            lane_switcher::LANE_SWITCHER_KEY_CONTEXT,
+            lanes_search::LANES_SEARCH_KEY_CONTEXT,
+        ] {
+            let search_ctx = gpui::KeyContext::parse(ctx).expect("search ctx");
+            let stack = [shell_ctx.clone(), search_ctx, input_ctx.clone()];
+            assert_eq!(
+                first_action("up", &stack),
+                Some(gpui::Action::name(&SwitcherUp))
+            );
+            assert_eq!(
+                first_action("ctrl-p", &stack),
+                Some(gpui::Action::name(&SwitcherUp))
+            );
+            assert_eq!(
+                first_action("down", &stack),
+                Some(gpui::Action::name(&SwitcherDown))
+            );
+            assert_eq!(
+                first_action("ctrl-n", &stack),
+                Some(gpui::Action::name(&SwitcherDown))
+            );
+            assert_eq!(
+                first_action("enter", &stack),
+                Some(gpui::Action::name(&SwitcherConfirm))
+            );
+            assert_eq!(
+                first_action("escape", &stack),
+                Some(gpui::Action::name(&SwitcherCancel))
+            );
+            assert_eq!(
+                first_action("backspace", &stack),
+                Some(gpui::Action::name(&CreoInputBackspace))
+            );
+        }
 
-        // Outside `LaneSwitcher`, `CreoInput` keeps its normal `Submit` binding on Enter.
+        // Outside those contexts, `CreoInput` keeps its normal `Submit` binding on Enter.
         let outside_stack = [shell_ctx, input_ctx];
         assert_eq!(
             first_action("enter", &outside_stack),

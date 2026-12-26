@@ -331,6 +331,34 @@ pub fn reveal_scroll_offset(
     ((target - offset_y).abs() >= 0.5).then_some(target)
 }
 
+/// 行を viewport の縦中央へ置くスクロール量（calculation）。検索からの選択で使う。
+///
+/// - 座標系と `offset_y` / `max_offset_y` は [`reveal_scroll_offset`] と同じ
+/// - 既に見えていても中央へ寄せる。viewport 以上に高い行は上端を合わせる（見出しを消さない）
+/// - 結果は `[-max_offset_y, 0]` に収め、動きが 0.5px 未満なら `None`
+#[must_use]
+pub fn center_scroll_offset(
+    viewport: VSpan,
+    item: VSpan,
+    offset_y: f32,
+    max_offset_y: f32,
+) -> Option<f32> {
+    let vp_h = viewport.bottom - viewport.top;
+    if !vp_h.is_finite()
+        || vp_h <= 0.0
+        || !item.top.is_finite()
+        || !item.bottom.is_finite()
+        || !offset_y.is_finite()
+        || !max_offset_y.is_finite()
+    {
+        return None;
+    }
+    let item_h = (item.bottom - item.top).max(0.0);
+    let lead_in = ((vp_h - item_h) * 0.5).max(0.0);
+    let target = (viewport.top + lead_in - item.top).clamp(-max_offset_y.max(0.0), 0.0);
+    ((target - offset_y).abs() >= 0.5).then_some(target)
+}
+
 // ── 通電ネオン ON / スイッチ OFF ────────────────────────────────────────────────────────────
 
 /// lane の発光状態（calculation の結果）。
@@ -984,6 +1012,90 @@ mod tests {
             bottom: 120.0,
         };
         assert_eq!(reveal_scroll_offset(VP, above, -100.0, 1000.0), Some(0.0));
+    }
+
+    // ── 検索からの選択を中央へ ──
+
+    fn span(top: f32, bottom: f32) -> VSpan {
+        VSpan { top, bottom }
+    }
+
+    #[test]
+    fn center_puts_the_item_in_the_middle_even_when_it_is_already_visible() {
+        // viewport の中心は 250。下に外れた行
+        assert_eq!(
+            center_scroll_offset(VP, span(500.0, 600.0), 0.0, 1000.0),
+            Some(-300.0)
+        );
+        // 端寄せなら動かさない「見えている行」も中央へ寄せる
+        let visible = span(320.0, 360.0);
+        assert_eq!(reveal_scroll_offset(VP, visible, 0.0, 1000.0), None);
+        assert_eq!(center_scroll_offset(VP, visible, 0.0, 1000.0), Some(-90.0));
+        // 上に外れた行（offset -800 で見えている位置は -300）
+        assert_eq!(
+            center_scroll_offset(VP, span(500.0, 600.0), -800.0, 1000.0),
+            Some(-300.0)
+        );
+    }
+
+    #[test]
+    fn center_keeps_offset_when_already_centered() {
+        let item = span(500.0, 600.0);
+        assert_eq!(center_scroll_offset(VP, item, -300.0, 1000.0), None);
+        assert_eq!(center_scroll_offset(VP, item, -300.4, 1000.0), None);
+        assert_eq!(center_scroll_offset(VP, item, -300.5, 1000.0), Some(-300.0));
+    }
+
+    #[test]
+    fn center_clamps_to_both_ends_of_the_scrollable_range() {
+        // 先頭の行は中央まで下げられない
+        let first = span(100.0, 130.0);
+        assert_eq!(center_scroll_offset(VP, first, -200.0, 1000.0), Some(0.0));
+        assert_eq!(center_scroll_offset(VP, first, 0.0, 1000.0), None);
+        // 末尾の行は中央まで上げられない
+        let last = span(870.0, 900.0);
+        assert_eq!(center_scroll_offset(VP, last, 0.0, 500.0), Some(-500.0));
+        assert_eq!(center_scroll_offset(VP, last, -500.0, 500.0), None);
+        // スクロールできない（負の上限も 0 とみなす）
+        assert_eq!(center_scroll_offset(VP, last, 0.0, 0.0), None);
+        assert_eq!(center_scroll_offset(VP, last, 0.0, -10.0), None);
+    }
+
+    #[test]
+    fn center_aligns_top_when_item_is_as_tall_as_or_taller_than_viewport() {
+        assert_eq!(
+            center_scroll_offset(VP, span(500.0, 800.0), 0.0, 1000.0),
+            Some(-400.0)
+        );
+        assert_eq!(
+            center_scroll_offset(VP, span(500.0, 1000.0), 0.0, 1000.0),
+            Some(-400.0)
+        );
+    }
+
+    #[test]
+    fn center_ignores_non_finite_or_empty_viewport() {
+        let item = span(500.0, 600.0);
+        for viewport in [
+            span(100.0, 100.0),
+            span(400.0, 100.0),
+            span(f32::NAN, 400.0),
+            span(100.0, f32::INFINITY),
+        ] {
+            assert_eq!(center_scroll_offset(viewport, item, 0.0, 1000.0), None);
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                center_scroll_offset(VP, span(bad, 600.0), 0.0, 1000.0),
+                None
+            );
+            assert_eq!(
+                center_scroll_offset(VP, span(500.0, bad), 0.0, 1000.0),
+                None
+            );
+            assert_eq!(center_scroll_offset(VP, item, bad, 1000.0), None);
+            assert_eq!(center_scroll_offset(VP, item, 0.0, bad), None);
+        }
     }
 
     #[test]
