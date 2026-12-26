@@ -26,7 +26,7 @@ use vp_bokka::BokkaError;
 use vp_bokka::companions::{
     BrainSpec, Companion, CompanionChat, CompanionDoc, CompanionDocKind, CompanionEntry,
     CompanionMessage, CompanionMeta, CompanionRole, FrontierEngine, ProposalMode, ProposalRecord,
-    ProposalStatus, apply_proposal, build_companion_system_prompt, create_companion,
+    ProposalStatus, apply_proposal, build_companion_system_prompt, create_companion_avoiding,
     delete_companion, fits_in_prompt, list_companions, load_chat, load_companion, load_doc,
     parse_proposals, save_chat, save_doc, set_brain, visible_streaming_text,
 };
@@ -323,7 +323,8 @@ impl CompanionCore {
             return false;
         };
         let text = active.reply();
-        let (mut content, mut proposals) = (visible_streaming_text(&text), Vec::new());
+        // 途中で終わった返事は、書きかけや閉じた提案ブロックも含めて届いたまま残す。
+        let (mut content, mut proposals) = (text.clone(), Vec::new());
         let mut error = error;
         if error.is_none() {
             let (clean, found) = parse_proposals(&text);
@@ -1032,12 +1033,13 @@ impl VpShell {
         }
         let name = name_input.read(cx).text().to_string();
         let words = words_input.read(cx).text().to_string();
-        match create_companion(&state.data_dir, &name, state.form.brain.clone()) {
+        let views = &state.views;
+        let created =
+            create_companion_avoiding(&state.data_dir, &name, state.form.brain.clone(), |id| {
+                views.contains_key(id)
+            });
+        match created {
             Ok(meta) => {
-                // 開いている間に外で消された同名の Bokka の画面を、新しい方に引き継がない。
-                if let Some(old) = state.views.remove(&meta.id) {
-                    *old.persisted.lock().unwrap_or_else(PoisonError::into_inner) = u64::MAX;
-                }
                 state.form.open = false;
                 state.form.error = None;
                 state.form.brain = BrainSpec::default();

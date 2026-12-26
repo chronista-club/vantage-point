@@ -582,6 +582,17 @@ fn read_doc(dir: &Path, kind: CompanionDocKind) -> Result<CompanionDoc> {
 
 /// 名前（と任意の頭脳）だけで新しい companion を作る。
 pub fn create_companion(data_dir: &Path, name: &str, brain: BrainSpec) -> Result<CompanionMeta> {
+    create_companion_avoiding(data_dir, name, brain, |_| false)
+}
+
+/// `in_use` が `true` を返す ID を避けて作る。ディスクから消えていても画面が開いたままの ID を
+/// 使い回すと、その下書きや会話が新しい companion と混ざる。
+pub fn create_companion_avoiding(
+    data_dir: &Path,
+    name: &str,
+    brain: BrainSpec,
+    in_use: impl Fn(&str) -> bool,
+) -> Result<CompanionMeta> {
     let base = slug_from_name(name);
     // 書き込み先に触る前に値を確かめる。
     let mut meta = CompanionMeta {
@@ -602,6 +613,9 @@ pub fn create_companion(data_dir: &Path, name: &str, brain: BrainSpec) -> Result
         } else {
             format!("{base}-{n}")
         };
+        if in_use(&id) {
+            continue;
+        }
         let dir = root.join(&id);
         match fs::create_dir(&dir) {
             Ok(()) => {}

@@ -1,5 +1,5 @@
 use super::*;
-use vp_bokka::companions::{ContextProposal, save_context_md, save_memory_md};
+use vp_bokka::companions::{ContextProposal, create_companion, save_context_md, save_memory_md};
 
 const PROPOSAL: &str = "覚えておきますね。\n```bokka-proposal\n{\"target\":\"memory\",\"content\":\"- 締切は金曜\"}\n```\n";
 
@@ -365,6 +365,7 @@ fn late_events_from_a_stopped_turn_are_ignored() {
         last.proposals.is_empty(),
         "途中で止めた返事の提案は拾わない"
     );
+    assert_eq!(last.content, PROPOSAL, "届いた分は本文に残す");
 
     assert!(!f.core.push_delta(t.generation, "遅刻"));
     assert!(!f.core.finish_turn(t.generation, None, 1_300));

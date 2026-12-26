@@ -110,6 +110,15 @@ fn a_name_is_enough_to_create_and_ids_never_collide() {
 }
 
 #[test]
+fn an_id_still_open_elsewhere_is_not_reused() {
+    let d = tmp();
+    let brain = BrainSpec::default;
+    let m = create_companion_avoiding(d.path(), "Mina", brain(), |id| id == "mina").unwrap();
+    assert_eq!(m.id, "mina-2");
+    assert!(!companions_root(d.path()).join("mina").exists());
+}
+
+#[test]
 fn a_very_long_name_still_leaves_room_for_the_suffix() {
     let d = tmp();
     let name = "a".repeat(MAX_NAME_CHARS);
