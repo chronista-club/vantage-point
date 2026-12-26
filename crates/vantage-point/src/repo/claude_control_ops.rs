@@ -1,4 +1,5 @@
-//! 稼働中の `ClaudeHost` へ turn を起こさずに問い合わせる RPC（`@` / `/` の候補、MCP の状態と操作、背景の shell）。
+//! 稼働中の `ClaudeHost` へ turn を起こさずに問い合わせる RPC（`@` / `/` の候補、MCP の状態と操作、背景の shell、
+//! 順番を待つ発話の取り消し）。
 use serde_json::{Value, json};
 
 use super::lane::LaneAddress;
@@ -101,4 +102,15 @@ pub(crate) async fn handle_task_stop(state: &RepoState, payload: Value) -> Resul
     let host = live_host(state, method, &payload).await?;
     host.stop_task(task_id).await?;
     Ok(json!({ "status": "ok" }))
+}
+
+/// `cancelled: false` は失敗ではなく、もう Claude に渡っていたことを表す。
+pub(crate) async fn handle_cancel_queued(
+    state: &RepoState,
+    payload: Value,
+) -> Result<Value, String> {
+    let method = "conversation_cancel_queued";
+    let message_id = required(method, &payload, "message_id")?;
+    let host = live_host(state, method, &payload).await?;
+    Ok(json!({ "cancelled": host.cancel_queued(message_id).await? }))
 }

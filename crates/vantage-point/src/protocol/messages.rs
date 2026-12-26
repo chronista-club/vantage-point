@@ -113,6 +113,16 @@ pub enum RepoMessage {
         session: u32,
         suggestion: Option<String>,
     },
+    /// Claude の中で順番を待っている発話の今の一覧。`PromptSuggestion` と同じ理由で単独の message にする。
+    /// `queued` から消えた発話は、`withdrawn` にあれば取り消し、無ければ Claude に渡っている。
+    ClaudeSendQueue {
+        lane: String,
+        #[serde(default = "default_session_key")]
+        session: u32,
+        queued: Vec<crate::conversation::QueuedMessage>,
+        #[serde(default)]
+        withdrawn: Vec<String>,
+    },
     SwitchLane {
         lane: String,
     },

@@ -1423,6 +1423,8 @@ pub struct ChatState {
     pub now_line: Option<String>,
     /// Claude の今だけの状態（状態行・背景の shell）。
     pub claude_live: super::claude_tasks::ClaudeLive,
+    /// Claude の中で順番を待っている発話。
+    pub(super) claude_queue: super::claude_queue::ClaudeQueue,
     /// Claude が出した次の発話の候補。出してよいかは [`Self::offered_suggestion`] が決める。
     prompt_suggestion: Option<String>,
     pub replaying: bool,
@@ -1717,6 +1719,40 @@ impl ChatState {
         }
     }
 
+    /// `client_id` の発話を会話から外す。受付待ちの印と添付の中身は落とす。
+    pub(super) fn take_user_item(&mut self, client: &str) -> Option<ChatItem> {
+        let at = self.items.iter().position(
+            |item| matches!(item, ChatItem::User { client_id: Some(id), .. } if id == client),
+        )?;
+        let mut item = self.items.remove(at);
+        if let ChatItem::User {
+            submission_id,
+            images,
+            ..
+        } = &mut item
+        {
+            *submission_id = None;
+            images.clear();
+        }
+        Some(item)
+    }
+
+    /// 発話を会話の末尾へ足す。
+    pub(super) fn push_user_item(&mut self, mut item: ChatItem) {
+        if let ChatItem::User { id, .. } = &mut item {
+            *id = self.alloc_id();
+        }
+        self.push_item(item);
+    }
+
+    pub(super) fn forget_thumbnails(&self, client_id: &str) {
+        if let Some(bound) = self.thumb_cache.as_ref() {
+            bound
+                .store
+                .remove_by_client_id(&bound.lane, bound.session_key, client_id);
+        }
+    }
+
     fn seal_last_assistant(&mut self) {
         if let Some(ChatItem::Assistant { sealed, .. }) = self.items.last_mut() {
             *sealed = true;
@@ -1776,6 +1812,14 @@ impl ChatState {
             return false;
         }
         self.prompt_suggestion = None;
+        self.claude_queue.clear_error();
+        // UUID の id は Claude への発話だけ（`VpShell::next_submission_id`）。
+        if !images.is_empty()
+            && (self.is_streaming || self.has_unanswered_prompt())
+            && uuid::Uuid::parse_str(&request_id).is_ok()
+        {
+            self.claude_queue.remember_images(&request_id, &images);
+        }
         self.followup_flush_armed = false;
         self.codex_input_error = None;
         self.failed_codex_input = None;
@@ -2253,6 +2297,11 @@ impl ChatState {
                     .map(str::to_string);
                 return;
             }
+            "claude_send_queue" => {
+                self.fold_claude_queue(ev);
+                self.bump_content_rev();
+                return;
+            }
             "mcp_status" => {
                 if let (Some(server), Some(status)) = (
                     ev.get("server").and_then(Value::as_str),
@@ -2292,6 +2341,7 @@ impl ChatState {
             }
             "replay_start" => {
                 self.items.clear();
+                self.claude_queue.reset();
                 self.pending_anchor = None;
                 self.history_truncated = false;
                 self.replay_notices.clear();
@@ -2694,6 +2744,7 @@ impl ChatState {
             }
             "turn_completed" => {
                 self.is_streaming = false;
+                self.claude_queue.turn_ended();
                 if !self.replaying
                     && let Some(queue) = self.codex_queue.as_mut()
                 {
@@ -2906,11 +2957,8 @@ impl ChatState {
             });
             self.unconfirmed_codex_inputs
                 .retain(|input| input.id != request_id);
-            if let Some(bound) = self.thumb_cache.as_ref() {
-                bound
-                    .store
-                    .remove_by_client_id(&bound.lane, bound.session_key, request_id);
-            }
+            self.claude_queue.forget_images(request_id);
+            self.forget_thumbnails(request_id);
         } else {
             for item in &mut self.items {
                 if let ChatItem::User {

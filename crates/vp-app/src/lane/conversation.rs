@@ -38,12 +38,19 @@ pub(crate) fn interrupt_undelivered_event(reason: &str) -> serde_json::Value {
 }
 
 /// `pane` envelope の event。外側に添えられた Context の内訳を event の中へ移す。
-/// 次の発話の候補は会話の event ではなく単独の message で届くので、同じ形に直す。
+/// 次の発話の候補と、Claude の中で待っている発話は、会話の event ではなく単独の message で届くので、同じ形に直す。
 fn pane_event(payload: &serde_json::Value) -> Option<serde_json::Value> {
     if payload["type"] == "prompt_suggestion" {
         return Some(serde_json::json!({
             "kind": "prompt_suggestion",
             "suggestion": payload["suggestion"],
+        }));
+    }
+    if payload["type"] == "claude_send_queue" {
+        return Some(serde_json::json!({
+            "kind": "claude_send_queue",
+            "queued": payload["queued"],
+            "withdrawn": payload["withdrawn"],
         }));
     }
     let mut event = payload.get("event")?.clone();
@@ -298,6 +305,20 @@ mod tests {
                 Some(serde_json::json!({"kind": "prompt_suggestion", "suggestion": suggestion}))
             );
         }
+    }
+
+    #[test]
+    fn pane_event_reads_the_claude_send_queue() {
+        let queued = serde_json::json!([{"id": "a", "text": "t", "image_count": 0}]);
+        assert_eq!(
+            pane_event(&serde_json::json!({
+                "type": "claude_send_queue", "lane": "vp/lane/lead", "session": 2,
+                "queued": queued.clone(), "withdrawn": ["b"],
+            })),
+            Some(serde_json::json!({
+                "kind": "claude_send_queue", "queued": queued, "withdrawn": ["b"],
+            }))
+        );
     }
 
     #[test]

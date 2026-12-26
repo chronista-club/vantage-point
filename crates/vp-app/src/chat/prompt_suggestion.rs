@@ -46,7 +46,7 @@ impl gpui::Render for FullText {
 impl VpShell {
     /// 入力欄に何も無い（文字・変換中の文字・添付のいずれも）。空白だけなら空とみなす:
     /// 入力欄の再描画も同じ判定で起きるので、揃えないと表示が一打ぶん遅れる。
-    fn chat_draft_is_empty(&self, lane: &str, session: u32, cx: &gpui::App) -> bool {
+    pub(super) fn chat_draft_is_empty(&self, lane: &str, session: u32, cx: &gpui::App) -> bool {
         self.chat_input_text(lane, session, cx).trim().is_empty()
             && self.chat_ui.attached_images_for(lane, session).is_empty()
     }

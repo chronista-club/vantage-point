@@ -11,6 +11,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::claude_context::ClaudeContext;
 use super::claude_queries::{McpServerStatus, mcp_servers, suggested_paths};
+use super::claude_queue::{QueuedMessage, SendQueue};
 use super::claude_settings::{
     ClaudeCatalog, ClaudeSettings, commands_changed, normalized_effort,
     normalized_non_default_model, normalized_output_style,
@@ -19,7 +20,9 @@ use super::claude_shells::{RunningShells, ShellOutput};
 use super::claude_suggestion::{PromptSuggestions, prompt_suggestion};
 use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
+use super::engine::SubmitOrigin;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
+use super::transcript::strip_injected_blocks;
 
 const INIT_REQUEST_ID: &str = "vp-init-1";
 // Claude CLI 2.1.307+ の set_model は API 側の確認と過負荷リトライで最大 15〜18 秒待つため余裕を持たせる。
@@ -186,6 +189,8 @@ pub struct ClaudeHost {
     // transcript に無いので、GUI 再接続用に保持する。
     shells: RunningShells,
     suggestions: PromptSuggestions,
+    /// `None` は、発話の行方を伝えない古い CLI。
+    queue: Option<SendQueue>,
 }
 
 /// Context の最新値と、取り直しの合図。
@@ -447,6 +452,18 @@ impl ClaudeConfigHandle {
             .map(|_| ())
     }
 
+    /// 順番を待っている発話を取り消す。`false` は、もう Claude に渡っていて取り消せない。
+    pub async fn cancel_queued(&self, message_id: &str) -> Result<bool, String> {
+        let response = self
+            .query(serde_json::json!({
+                "subtype": "cancel_async_message", "message_uuid": message_id,
+            }))
+            .await?;
+        response["cancelled"]
+            .as_bool()
+            .ok_or_else(|| "cancel_async_message の応答に結果がありません".to_string())
+    }
+
     async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
         self.query_within(request, QUERY_TIMEOUT).await
     }
@@ -616,6 +633,7 @@ fn permission_mode_args(mode: Option<&str>) -> Vec<&str> {
 struct CliFlags {
     forward_subagent_text: bool,
     prompt_suggestions: bool,
+    replay_user_messages: bool,
 }
 
 impl CliFlags {
@@ -627,6 +645,9 @@ impl CliFlags {
         if self.prompt_suggestions {
             // 値は省略できる。後ろは必ず `--` で始まる option にする（位置引数だと値に食われる）。
             args.push("--prompt-suggestions");
+        }
+        if self.replay_user_messages {
+            args.push("--replay-user-messages");
         }
         args
     }
@@ -640,9 +661,11 @@ fn supported_cli_flags(claude_path: &str) -> CliFlags {
         // 呼び手は pool の write lock を持つので、並べて調べて待ちを 1 回分にする。
         let flags = std::thread::scope(|scope| {
             let suggestions = scope.spawn(|| probe_flag(claude_path, "--prompt-suggestions"));
+            let replay = scope.spawn(|| probe_flag(claude_path, "--replay-user-messages"));
             CliFlags {
                 forward_subagent_text: probe_flag(claude_path, "--forward-subagent-text"),
                 prompt_suggestions: suggestions.join().unwrap_or(false),
+                replay_user_messages: replay.join().unwrap_or(false),
             }
         });
         if !flags.forward_subagent_text {
@@ -655,6 +678,12 @@ fn supported_cli_flags(claude_path: &str) -> CliFlags {
             tracing::warn!(
                 "claude CLI が --prompt-suggestions 未対応 — フラグ無しで起動します\
                  （次の発話の候補は出ません。claude update で解消）"
+            );
+        }
+        if !flags.replay_user_messages {
+            tracing::warn!(
+                "claude CLI が --replay-user-messages 未対応 — フラグ無しで起動します\
+                 （応答中に送った発話は取り消せません。claude update で解消）"
             );
         }
         flags
@@ -770,7 +799,8 @@ impl ClaudeHost {
             .arg("--include-partial-messages")
             .arg("--verbose");
 
-        cmd.args(supported_cli_flags(&claude_path).args());
+        let flags = supported_cli_flags(&claude_path);
+        cmd.args(flags.args());
 
         cmd.args(permission_mode_args(config.permission_mode.as_deref()));
 
@@ -888,6 +918,8 @@ impl ClaudeHost {
         let pump_shells = shells.clone();
         let suggestions = PromptSuggestions::default();
         let pump_suggestions = suggestions.clone();
+        let queue = flags.replay_user_messages.then(SendQueue::default);
+        let pump_queue = queue.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -932,6 +964,13 @@ impl ClaudeHost {
                 }
                 if let Some(text) = prompt_suggestion(&line) {
                     pump_suggestions.offer(text);
+                    continue;
+                }
+                // エコーを translator に渡すと、親の user 行として transcript の commit 境界に数えられ、
+                // 生成中の本文が replay から落ちる。
+                if let Some(queue) = &pump_queue
+                    && queue.observe_line(&line)
+                {
                     continue;
                 }
                 crate::usage::passive::observe_claude_line(&line);
@@ -1000,6 +1039,9 @@ impl ClaudeHost {
             pump_pending.lock().clear();
             pump_shells.clear();
             pump_suggestions.close();
+            if let Some(queue) = &pump_queue {
+                queue.clear();
+            }
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
             // 通知を止めないよう 100ms で打ち切る（drain task は終了までログを読み続ける）。
             let _ =
@@ -1038,6 +1080,7 @@ impl ClaudeHost {
             query_gate: Arc::default(),
             shells,
             suggestions,
+            queue,
         };
         // 休眠中に VP で変えた名前を渡す。
         host.config_handle().spawn_title_sync();
@@ -1117,22 +1160,36 @@ impl ClaudeHost {
 
     #[cfg(test)]
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
-        self.submit_with_images(prompt, &[], false).await
+        self.submit_with_images(prompt, &[], SubmitOrigin::HUMAN)
+            .await
     }
 
     pub async fn submit_with_images(
         &self,
         prompt: &str,
         images: &[ImageInput],
-        is_synthetic: bool,
+        origin: SubmitOrigin<'_>,
     ) -> anyhow::Result<()> {
         self.suggestions.close();
-        let json = user_message_json_with_images(prompt, images, is_synthetic);
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(json.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        Ok(())
+        let mut frame = user_message_json_with_images(prompt, images, origin.is_synthetic());
+        let Some(queue) = &self.queue else {
+            return write_json_line(&self.stdin, &frame).await;
+        };
+        let id = message_uuid(origin.client_id());
+        frame["uuid"] = id.as_str().into();
+        // VP の自動注入は人の発話ではないので、待っていても見せない。
+        if !origin.is_synthetic() {
+            queue.sending(QueuedMessage {
+                id: id.clone(),
+                text: strip_injected_blocks(prompt).trim().to_string(),
+                image_count: images.len(),
+            });
+        }
+        let sent = write_json_line(&self.stdin, &frame).await;
+        if sent.is_err() {
+            queue.unsent(&id);
+        }
+        sent
     }
 
     /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。
@@ -1142,6 +1199,10 @@ impl ClaudeHost {
 
     pub(crate) fn prompt_suggestions(&self) -> PromptSuggestions {
         self.suggestions.clone()
+    }
+
+    pub(crate) fn send_queue(&self) -> Option<SendQueue> {
+        self.queue.clone()
     }
 
     pub(crate) fn shells(&self) -> &RunningShells {
@@ -1180,7 +1241,19 @@ impl ClaudeHost {
     }
 }
 
-fn user_message_json_with_images(text: &str, images: &[ImageInput], is_synthetic: bool) -> String {
+/// 発話の id。client が UUID を付けていればそのまま使い、client の手元の発話と CLI の発話を同じ id で指す。
+fn message_uuid(client_id: Option<&str>) -> String {
+    client_id
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .unwrap_or_else(uuid::Uuid::new_v4)
+        .to_string()
+}
+
+fn user_message_json_with_images(
+    text: &str,
+    images: &[ImageInput],
+    is_synthetic: bool,
+) -> serde_json::Value {
     let mut content: Vec<serde_json::Value> = images
         .iter()
         .map(|img| {
@@ -1203,7 +1276,7 @@ fn user_message_json_with_images(text: &str, images: &[ImageInput], is_synthetic
         // CLI が読むのは frame のトップレベルだけ（`message` の中に置くと無視される）。
         frame["isSynthetic"] = true.into();
     }
-    frame.to_string()
+    frame
 }
 
 fn record_session(repo: &str, lane: &str, session_id: &str) {
@@ -1613,7 +1686,8 @@ mod tests {
             media_type: "image/png".to_string(),
             data_base64: "aGk=".to_string(),
         };
-        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img), false);
+        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img), false)
+            .to_string();
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         let content = v["message"]["content"].as_array().expect("content 配列");
         assert_eq!(content.len(), 2);
@@ -1627,7 +1701,7 @@ mod tests {
 
     #[test]
     fn user_message_json_is_valid_stream_json() {
-        let json = user_message_json_with_images("こんにちは", &[], false);
+        let json = user_message_json_with_images("こんにちは", &[], false).to_string();
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(v["type"], "user");
         assert_eq!(v["message"]["role"], "user");
@@ -1638,13 +1712,22 @@ mod tests {
     #[test]
     fn user_message_json_escapes_quotes_and_newlines() {
         let tricky = "say \"hi\"\nnext\tline \\ end";
-        let json = user_message_json_with_images(tricky, &[], false);
+        let json = user_message_json_with_images(tricky, &[], false).to_string();
         assert!(
             !json.contains('\n'),
             "serialized JSON は 1 行（生改行なし）"
         );
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(v["message"]["content"][0]["text"], tricky);
+    }
+
+    #[test]
+    fn a_message_keeps_the_uuid_of_the_client() {
+        const ID: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d11";
+        assert_eq!(message_uuid(Some(ID)), ID);
+        for other in [None, Some("gpui-req-1")] {
+            assert!(uuid::Uuid::parse_str(&message_uuid(other)).is_ok());
+        }
     }
 
     #[test]
@@ -1657,18 +1740,24 @@ mod tests {
 
     #[test]
     fn only_supported_flags_are_passed() {
-        let args = |forward_subagent_text, prompt_suggestions| {
+        let args = |forward_subagent_text, prompt_suggestions, replay_user_messages| {
             CliFlags {
                 forward_subagent_text,
                 prompt_suggestions,
+                replay_user_messages,
             }
             .args()
         };
-        assert!(args(false, false).is_empty());
-        assert_eq!(args(false, true), ["--prompt-suggestions"]);
+        assert!(args(false, false, false).is_empty());
+        assert_eq!(args(false, true, false), ["--prompt-suggestions"]);
+        assert_eq!(args(false, false, true), ["--replay-user-messages"]);
         assert_eq!(
-            args(true, true),
-            ["--forward-subagent-text", "--prompt-suggestions"]
+            args(true, true, true),
+            [
+                "--forward-subagent-text",
+                "--prompt-suggestions",
+                "--replay-user-messages"
+            ]
         );
     }
 
@@ -2199,6 +2288,89 @@ mod tests {
             .await
             .expect("submit");
         assert_eq!(suggestions.current(), None, "送信で取り下げる");
+        host.stop().await.ok();
+    }
+
+    /// 実 CLI が待っている発話を取り消せて、渡った後は取り消せない。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、1 turn）"]
+    async fn real_cli_cancels_a_queued_message() {
+        use std::time::Duration;
+
+        const RUN: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d11";
+        const DROP: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d12";
+        const KEEP: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d13";
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let queue = host.send_queue().expect("--replay-user-messages 対応");
+        let mut changes = queue.subscribe();
+        let mut events = host.subscribe();
+        let send = |id, text| {
+            host.submit_with_images(
+                text,
+                &[],
+                SubmitOrigin::Human {
+                    client_id: Some(id),
+                },
+            )
+        };
+        send(
+            RUN,
+            "Run bash `sleep 6` in the foreground, then reply with one word: ALPHA",
+        )
+        .await
+        .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(90), async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                ConversationEvent::ToolCall { .. }
+            ) {}
+            send(DROP, "Also say the word BRAVO.").await.unwrap();
+            send(KEEP, "Also say the word CHARLIE.").await.unwrap();
+            while queue.snapshot().queued.len() < 2 {
+                changes.changed().await.unwrap();
+            }
+            let handle = host.config_handle();
+            assert_eq!(handle.cancel_queued(DROP).await, Ok(true));
+            assert_eq!(handle.cancel_queued(DROP).await, Ok(false));
+            assert_eq!(handle.cancel_queued(RUN).await, Ok(false));
+            let snapshot = queue.snapshot();
+            assert_eq!(snapshot.withdrawn, [DROP]);
+            assert_eq!(snapshot.queued.len(), 1);
+            assert_eq!(snapshot.queued[0].id, KEEP);
+            let mut text = String::new();
+            loop {
+                match events.recv().await.unwrap() {
+                    ConversationEvent::MessageChunk { text: t } => text.push_str(&t),
+                    ConversationEvent::UserMessage { text } => panic!("二重表示になる: {text}"),
+                    ConversationEvent::TurnCompleted { .. } => break text,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("turn が終わらない");
+        println!("reply: {text}");
+        assert!(queue.snapshot().queued.is_empty());
+        assert!(
+            text.contains("CHARLIE") && !text.contains("BRAVO"),
+            "{text}"
+        );
         host.stop().await.ok();
     }
 

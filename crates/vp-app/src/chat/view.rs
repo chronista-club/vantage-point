@@ -1244,6 +1244,12 @@ pub(crate) fn render_chat_view(
     if let Some(cd) = codex_dock {
         root = root.child(cd);
     }
+    // 先に Claude へ渡るものを上に置く。
+    if let Some(queue) =
+        super::claude_queue::render_claude_queue(shell, lane, session_key, &chat, cx)
+    {
+        root = root.child(queue);
+    }
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
     }
@@ -5413,7 +5419,7 @@ impl VpShell {
     }
 
     /// session が受け付ける添付（表示側の `AttachCaps::of(session_entry)` と同じ元から引く）。
-    fn session_attach_caps(&self, lane: &str, session: u32) -> AttachCaps {
+    pub(super) fn session_attach_caps(&self, lane: &str, session: u32) -> AttachCaps {
         AttachCaps::of(self.session_entry(lane, session))
     }
 
@@ -5867,7 +5873,7 @@ impl VpShell {
                         st.submission = None;
                     }
                 }
-                let request_id = self.next_chat_request_id("gpui-req");
+                let request_id = self.next_submission_id(&lane, session, "gpui-req");
                 let thumbnails = self.record_attached_images_to_cache(
                     &lane,
                     session,
@@ -5897,6 +5903,15 @@ impl VpShell {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    /// 送る発話の id。Claude には UUID を渡し、手元の発話と CLI の発話（transcript も）を同じ id で指す。
+    fn next_submission_id(&self, lane: &str, session: u32, prefix: &str) -> String {
+        if self.session_display_agent(lane, session) == "claude" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            self.next_chat_request_id(prefix)
         }
     }
 
@@ -5955,7 +5970,7 @@ impl VpShell {
                 .iter()
                 .map(AttachedImage::to_wire_json)
                 .collect();
-            let request_id = self.next_chat_request_id("gpui-followup");
+            let request_id = self.next_submission_id(&lane, session, "gpui-followup");
             let thumbnails = self.record_attached_images_to_cache(
                 &lane,
                 session,

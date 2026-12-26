@@ -54,19 +54,38 @@ fn byte_to_utf16(text: &str, byte: usize) -> usize {
 impl VpShell {
     pub(super) fn claude_request(
         &self,
-        (lane, session): &ChatPaneKey,
+        key: &ChatPaneKey,
         method: &'static str,
-        mut payload: Value,
+        payload: Value,
         timeout: Duration,
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
+        let request = self.claude_rpc(key, method, payload, timeout);
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |shell, cx| {
+                done(shell, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 稼働中の Claude への問い合わせ 1 回。失敗は利用者に見せる理由にして返す。
+    pub(super) fn claude_rpc(
+        &self,
+        (lane, session): &ChatPaneKey,
+        method: &'static str,
+        mut payload: Value,
+        timeout: Duration,
+    ) -> impl Future<Output = Result<Value, String>> + use<> {
         payload["lane"] = json!(lane);
         payload["session"] = json!(session);
         let path = crate::app::lane_view::resolve_repo_path_for_lane(&self.ui.sidebar_state, lane);
         let conn = self.runtime.daemon_conn.clone();
         let rt = self.runtime.rt_handle.clone();
-        cx.spawn(async move |this, cx| {
+        async move {
             let result = match path {
                 None => Err("対象の作業場所が見つかりません".to_string()),
                 Some(path) => rt
@@ -79,13 +98,8 @@ impl VpShell {
                     .await
                     .unwrap_or_else(|e| Err(e.to_string())),
             };
-            let result = result.map_err(|e| crate::ui::board_pane::dispatch_reason(&e).to_string());
-            let _ = this.update(cx, |shell, cx| {
-                done(shell, result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+            result.map_err(|e| crate::ui::board_pane::dispatch_reason(&e).to_string())
+        }
     }
 
     // --- `@` ファイル補完 ---
