@@ -1014,26 +1014,38 @@ async fn load_files(
         .map_err(|e| format!("conversation_submit: 添付の読み込みに失敗: {e}"))?
 }
 
-/// 動いている engine がファイルつきの発話の添付を受け付けるかを、送る前に確かめる（画像だけの発話は見ない）。
+/// 頼んだ権限 mode が効いているかと、ファイルつきの発話の添付を受け付けるかを、送る前に確かめる
+/// （画像だけの発話の添付は見ない）。
 ///
 /// 送ってからの失敗は engine の作り直しにつながり（[`ensure_and_submit_chat`]）、走っている turn を
 /// 巻き込む。起動の途中なら確定を待つので、pool の lock は持たない。
-async fn check_media(
+async fn check_before_submit(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
     session: Option<crate::lane::session_registry::SessionKey>,
     media: crate::conversation::SubmitMedia<'_>,
 ) -> Result<(), String> {
-    if media.files.is_empty() {
-        return Ok(());
-    }
+    use crate::conversation::EngineKind;
     let handle = {
         let pool = state.lane_pool.read().await;
         let resolved = pool
             .resolve_chat_session(addr, session)
             .map_err(|e| e.to_string())?;
-        pool.intent_config_handle(crate::conversation::EngineKind::Agy, addr, resolved.key)?
+        match EngineKind::from_agent(&resolved.agent) {
+            Some(kind @ (EngineKind::Agy | EngineKind::Muse)) => {
+                Some(pool.intent_config_handle(kind, addr, resolved.key)?)
+            }
+            _ if media.files.is_empty() => None,
+            _ => Some(pool.intent_config_handle(EngineKind::Agy, addr, resolved.key)?),
+        }
     };
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    handle.check_mode().await?;
+    if media.files.is_empty() {
+        return Ok(());
+    }
     handle.check_media(media).await
 }
 
@@ -1056,7 +1068,7 @@ pub(crate) async fn ensure_and_submit_chat(
         .ensure_chat_engine_reported(&addr, session, &state.topic_router)
         .await
         .map_err(|e| format!("{ctx}: {e}"))?;
-    check_media(state, &addr, session, media).await?;
+    check_before_submit(state, &addr, session, media).await?;
 
     let submit_result = state
         .lane_pool
@@ -1078,7 +1090,7 @@ pub(crate) async fn ensure_and_submit_chat(
                 .await
                 .map_err(|e| format!("{ctx}: engine 再起動失敗: {e}"))?;
         }
-        check_media(state, &addr, session, media).await?;
+        check_before_submit(state, &addr, session, media).await?;
         state
             .lane_pool
             .read()
@@ -1267,6 +1279,26 @@ pub(crate) async fn handle_conversation_set_settings(
             .await
             .grok_config_handle(&addr, session)?;
         let result = handle.apply_grok(desired).await;
+        if result.is_ok() {
+            // Grok の選択は Grok が覚えるので、普段は台帳に残さない。既定プロファイルで始めた session だけは
+            // 台帳に最初の値があるので、休眠中に古い model を表示しないよう揃える。
+            let saved = crate::lane::session_registry::update_settings(
+                &addr.repo,
+                crate::repo::agent_spawner::lane_label(&addr),
+                "grok",
+                session,
+                |current| {
+                    let mut next = current.and_then(EngineSettings::grok).cloned()?;
+                    next.model = desired.model.clone().or(next.model);
+                    next.reasoning_effort =
+                        desired.reasoning_effort.clone().or(next.reasoning_effort);
+                    Some(EngineSettings::Grok(next))
+                },
+            );
+            if let Err(e) = saved {
+                tracing::warn!("grok の設定の永続失敗（lane={lane}, session={session}）: {e}");
+            }
+        }
         super::lane::lifecycle::emit_lane_update(state, &addr).await;
         return result.map(|()| serde_json::json!({"status":"ok", "lane":lane, "session":session}));
     }
@@ -1461,6 +1493,24 @@ fn bokka_explicit_model_resync(
     }
 }
 
+/// GUI は 1 軸だけ変えても全軸の現在値を送る。頼んだ mode が効いていない間は、ほかの軸の変更に
+/// 付いてきた現在値を「利用者が mode を選び直した」と取り違えない。
+fn without_echoed_mode(
+    pairs: Vec<(String, String)>,
+    options: &[crate::conversation::acp_config::AcpConfigOption],
+) -> Vec<(String, String)> {
+    let is_current = |(id, value): &(String, String)| {
+        options
+            .iter()
+            .any(|o| o.id == *id && o.current_value == *value)
+    };
+    let changes_another = pairs.iter().any(|p| p.0 != "mode" && !is_current(p));
+    pairs
+        .into_iter()
+        .filter(|p| !(changes_another && p.0 == "mode" && is_current(p)))
+        .collect()
+}
+
 async fn apply_acp_intent_settings(
     state: &RepoState,
     addr: &crate::repo::lane::LaneAddress,
@@ -1485,6 +1535,10 @@ async fn apply_acp_intent_settings(
         EngineSettings::Muse(s) => s.config_pairs(),
         EngineSettings::Bokka(s) => s.config_pairs(),
         _ => return Err("ACP intent settings required".into()),
+    };
+    let pairs = match handle.unverified_mode() {
+        Some(_) => without_echoed_mode(pairs, &handle.options().unwrap_or_default()),
+        None => pairs,
     };
     for (config_id, value) in pairs {
         let mut options = handle.set(&config_id, &value).await?;
@@ -1529,7 +1583,13 @@ async fn apply_acp_intent_settings(
                         .unwrap_or_default();
                     return intent
                         .with_value(&config_id, &value)
-                        .map(|next| EngineSettings::Muse(next.follow_engine(&options)))
+                        .map(|next| {
+                            let mut followed = next.follow_engine(&options);
+                            if handle.unverified_mode().is_some() {
+                                followed.mode = next.mode;
+                            }
+                            EngineSettings::Muse(followed)
+                        })
                         .or_else(|| current.cloned());
                 }
                 let intent = current
@@ -1537,7 +1597,15 @@ async fn apply_acp_intent_settings(
                     .cloned()
                     .unwrap_or_default();
                 match intent.with_value(&config_id, &value) {
-                    Some(next) => Some(EngineSettings::Agy(next.follow_engine(&options))),
+                    Some(next) => {
+                        // 効いていない mode を engine の現在値で上書きすると、次の起動で
+                        // 緩い方が「頼んだ mode」になり、送信が通ってしまう。
+                        let mut followed = next.follow_engine(&options);
+                        if handle.unverified_mode().is_some() {
+                            followed.mode = next.mode;
+                        }
+                        Some(EngineSettings::Agy(followed))
+                    }
                     None => current.cloned(),
                 }
             },
@@ -1550,6 +1618,98 @@ async fn apply_acp_intent_settings(
 #[cfg(test)]
 mod tests {
     use crate::repo::state::insert_test_lane;
+
+    #[tokio::test]
+    async fn changing_the_model_does_not_forget_an_unapplied_mode() {
+        use crate::conversation::acp_host::testing::{FakeAgent, Script};
+        use crate::conversation::{AcpAgentHost, AcpEngine, AcpHostConfig, ChatHost};
+        use crate::lane::session_registry::{self, SessionMode};
+        use crate::repo::unison_server::dispatch_repo_method;
+        use serde_json::json;
+
+        let _state = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr = insert_test_lane(&state, "vptest-echo", SessionMode::Gui).await;
+        let settings: crate::conversation::EngineSettings =
+            serde_json::from_value(json!({"agy": {"model": "a", "mode": "plan"}})).unwrap();
+        let session = session_registry::create_seeded(
+            &addr.repo,
+            "lead",
+            "claude",
+            "agy",
+            SessionMode::Gui,
+            true,
+            crate::conversation::SessionSeed {
+                settings: Some(settings.clone()),
+                permission_mode: None,
+                start_model: None,
+            },
+        )
+        .unwrap();
+        let select = |id: &str, current: &str, values: [&str; 2]| {
+            json!({"id": id, "name": id, "type": "select", "currentValue": current,
+                "options": values.map(|v| json!({"value": v, "name": v}))})
+        };
+        let (_agent, connector) = FakeAgent::new(Script {
+            config: vec![
+                select("model", "a", ["a", "b"]),
+                select("mode", "default", ["default", "plan"]),
+            ],
+            reject_config: Some("mode".into()),
+            ..Script::default()
+        });
+        let host = AcpAgentHost::spawn_with(
+            AcpHostConfig {
+                engine: AcpEngine::Agy,
+                cwd: "/tmp".into(),
+                repo: addr.repo.clone(),
+                lane: format!("lead#{session}"),
+                lane_label: "lead".into(),
+                session_key: session,
+                session_id: None,
+                config_intent: settings.agy().unwrap().config_pairs(),
+                additional_directories: Vec::new(),
+            },
+            connector,
+        )
+        .unwrap();
+        state.lane_pool.write().await.insert_chat_engine_for_test(
+            &addr,
+            session,
+            crate::conversation::ChatEngineSlot {
+                host: ChatHost::Agy(host),
+                pump: tokio::spawn(async {}),
+                last_event_at: Default::default(),
+                turn_active: Default::default(),
+            },
+        );
+        let submit = || {
+            dispatch_repo_method(
+                &state,
+                "conversation_submit",
+                json!({"lane": addr.to_string(), "session": session, "prompt": "go"}),
+            )
+        };
+        assert!(submit().await.unwrap_err().contains("plan"));
+        dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            json!({"lane": addr.to_string(), "session": session,
+                "settings": {"agy": {"model": "b", "mode": "default"}}}),
+        )
+        .await
+        .unwrap();
+        let saved = session_registry::load(&addr.repo, "lead", "claude")
+            .sessions
+            .into_iter()
+            .find(|s| s.key == session)
+            .and_then(|s| s.settings);
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            json!({"agy": {"model": "b", "mode": "plan"}})
+        );
+        assert!(submit().await.is_err(), "まだ止まる");
+    }
 
     #[tokio::test]
     async fn session_set_title_targets_focused_persists_and_pushes_lane() {
@@ -1957,6 +2117,7 @@ mod tests {
                 session_key: 1,
                 resume_session_id: None,
                 settings: Default::default(),
+                permission_mode: None,
                 claude_cli_path: Some("/usr/bin/true".into()),
             })
             .unwrap();
@@ -4133,6 +4294,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().into_owned()),
         })
         .expect("spawn fake claude");
@@ -4418,6 +4580,7 @@ done
                 session_key: 1,
                 resume_session_id: None,
                 settings: Default::default(),
+                permission_mode: None,
                 claude_cli_path: Some(script.to_string_lossy().into_owned()),
             },
             None,
@@ -4537,6 +4700,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(exited_script.to_string_lossy().into_owned()),
         })
         .expect("spawn exited host");
@@ -4864,6 +5028,9 @@ done
             assert_eq!(pool.slot_sessions(&mixed_addr), vec![1]);
         }
 
+        crate::settings_file::set_for_test(
+            "engine-profiles {\n    profile engine=claude model=opus effort=high mode=plan\n}\n",
+        );
         // 3. `vp lane new --model` 相当で未起動の単一 #1 (claude, Tui, conversation=None, model 設定あり) が
         //    先に書かれていた軽量 worktree で `+` Chat を押した時、model 設定を保ったまま #1 も Gui に揃い TUI PTY を起こさない。
         session_registry::set_model(
@@ -4907,6 +5074,11 @@ done
                 .and_then(|c| c.model.as_deref()),
             Some("claude-sonnet-4-6"),
             "`vp lane new --model` の設定値が保持される"
+        );
+        assert_eq!(
+            model_reg.sessions[0].permission_mode.as_deref(),
+            Some("plan"),
+            "名指しされていない軸は既定プロファイルで補う"
         );
 
         // 4. 不正な agent・不正な session・自動 wire 配送（DeliveryActor 専用 nudge）は軽量 worktree を採用しない。

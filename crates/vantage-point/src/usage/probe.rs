@@ -676,6 +676,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().into_owned()),
         })
         .expect("spawn")

@@ -4,7 +4,9 @@ use anyhow::Result;
 use tokio::sync::broadcast;
 
 use super::lane::LaneAddress;
+use crate::conversation::{EngineKind, claude_settings, engine_profile};
 use crate::daemon::pty_slot::PtySlot;
+use crate::lane::engine_model::is_valid_model;
 
 const WIRE_HOOKS: &str = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"vp wire hook-check"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"vp wire hook-check"}]}]}}"#;
 
@@ -199,11 +201,16 @@ fn wire_hooks_settings_arg_in(base: &std::path::Path) -> String {
 fn claude_command(
     resume_id: Option<&str>,
     settings: &crate::conversation::claude_settings::ClaudeSettings,
+    permission_mode: Option<&str>,
     settings_arg: &str,
 ) -> String {
+    let mode = permission_mode
+        .filter(|m| engine_profile::is_valid_mode(EngineKind::Claude, m))
+        .map(|m| ("--permission-mode", m));
     let flags: String = settings
         .flag_pairs()
         .into_iter()
+        .chain(mode)
         .map(|(flag, value)| format!("{flag} {value} "))
         .collect();
     let settings_word = if cfg!(windows) {
@@ -228,13 +235,35 @@ fn claude_command(
     }
 }
 
-fn codex_command(resume_id: Option<&str>, shell: &str) -> String {
+/// 新しい会話だけに渡す引数。再開した会話は、自分の model を覚えている。
+/// 権限は Codex 自身の設定に任せる（VP の Mode は Chat だけに効く）。
+fn codex_fresh_args(
+    selection: Option<&crate::conversation::codex_settings::CodexSelection>,
+    start_model: Option<&str>,
+) -> String {
+    let mut args = String::new();
+    if let Some(model) = start_model.filter(|m| selection.is_none() && is_valid_model(m)) {
+        args.push_str(&format!(" -m '{model}'"));
+    }
+    if let Some(s) = selection
+        .filter(|s| is_valid_model(&s.model) && claude_settings::is_valid_effort(&s.effort))
+    {
+        args.push_str(&format!(
+            // TOML として読めない値は文字列として扱われるので、引用符を重ねない。
+            " -m '{}' -c 'model_reasoning_effort={}'",
+            s.model, s.effort
+        ));
+    }
+    args
+}
+
+fn codex_command(resume_id: Option<&str>, shell: &str, fresh_args: &str) -> String {
     let resume_id = resume_id.filter(|id| crate::lane::codex_session::is_valid_thread_id(id));
     #[cfg(windows)]
     if Path::new(shell).ends_with("powershell.exe") {
         let invocation = match resume_id {
             Some(id) => format!("codex resume --no-daemon '{id}'"),
-            None => "codex --no-daemon".into(),
+            None => format!("codex --no-daemon{fresh_args}"),
         };
         // TOML の literal string（単引用符）なら Windows PowerShell 5.1 の native 引数渡しでも崩れない。
         return format!(
@@ -243,7 +272,7 @@ fn codex_command(resume_id: Option<&str>, shell: &str) -> String {
     }
     let command = match resume_id {
         Some(id) => format!("VP_HOOK_ENGINE=codex codex resume --no-daemon '{}'", id),
-        None => "VP_HOOK_ENGINE=codex codex --no-daemon".to_string(),
+        None => format!("VP_HOOK_ENGINE=codex codex --no-daemon{fresh_args}"),
     };
     let command = format!(
         "{command} -c 'tui.notifications=[\"agent-turn-complete\"]' -c 'tui.notification_method=\"osc9\"' -c 'tui.notification_condition=\"always\"'"
@@ -261,10 +290,29 @@ fn codex_command(resume_id: Option<&str>, shell: &str) -> String {
     }
 }
 
-fn grok_command(resume_id: Option<&str>) -> String {
+fn quoted_flags<'a>(pairs: impl IntoIterator<Item = (&'static str, Option<&'a String>)>) -> String {
+    pairs
+        .into_iter()
+        .filter_map(|(flag, value)| Some((flag, value.filter(|v| is_valid_model(v))?)))
+        .map(|(flag, value)| format!(" {flag} '{value}'"))
+        .collect()
+}
+
+fn grok_command(
+    resume_id: Option<&str>,
+    settings: Option<&crate::conversation::grok_settings::GrokSettings>,
+) -> String {
     match resume_id.filter(|id| is_safe_session_id(id)) {
         Some(id) => format!("grok -r '{}' || grok", id),
-        None => "grok".to_string(),
+        None => {
+            let flags = settings.map_or(String::new(), |s| {
+                quoted_flags([
+                    ("--model", s.model.as_ref()),
+                    ("--reasoning-effort", s.reasoning_effort.as_ref()),
+                ])
+            });
+            format!("grok{flags}")
+        }
     }
 }
 
@@ -296,11 +344,28 @@ fn muse_command(resume_id: Option<&str>, model: Option<&str>) -> String {
     }
 }
 
-fn agy_command(resume_id: Option<&str>) -> String {
+fn agy_command(
+    resume_id: Option<&str>,
+    settings: Option<&crate::conversation::agy_settings::AgySettings>,
+) -> String {
+    // CLI の `--mode` は、ACP の `default` にあたる値を持たない。
+    let mode = settings.map_or(String::new(), |s| {
+        quoted_flags([("--mode", s.mode.as_ref().filter(|m| *m != "default"))])
+    });
+    let fresh = settings.map_or("agy".to_string(), |s| {
+        let flags = quoted_flags([
+            ("--model", s.model.as_ref()),
+            ("--effort", s.thought_level.as_ref()),
+        ]);
+        format!("agy{flags}{mode}")
+    });
+    // agy は再開した会話の mode を覚えていないので、mode だけは再開の時も渡す。
     match resume_id.filter(|id| is_safe_session_id(id)) {
-        Some(id) if cfg!(windows) => format!("agy --conversation '{id}'; if (-not $?) {{ agy }}"),
-        Some(id) => format!("agy --conversation '{id}' || agy"),
-        None => "agy".to_string(),
+        Some(id) if cfg!(windows) => {
+            format!("agy --conversation '{id}'{mode}; if (-not $?) {{ {fresh} }}")
+        }
+        Some(id) => format!("agy --conversation '{id}'{mode} || {fresh}"),
+        None => fresh,
     }
 }
 
@@ -355,7 +420,21 @@ pub fn build_agent_command_for_session(
     #[cfg(windows)]
     let (program, args) = windows_shell(effective_agent, &mut env);
 
+    // agy の TUI は、知らない `--mode` に警告だけ出して既定の権限で動く。
+    let unknown_agy_mode = entry
+        .and_then(|s| s.settings.as_ref())
+        .and_then(crate::conversation::EngineSettings::agy)
+        .and_then(|s| s.mode.as_deref())
+        .filter(|m| !["default", "accept-edits", "auto", "plan"].contains(m));
+    let refusal = EngineKind::from_agent(effective_agent)
+        .filter(|kind| engine_profile::mode_reaches_console(*kind))
+        .and_then(|_| {
+            let mode = entry.and_then(|s| s.permission_mode.as_deref());
+            engine_profile::mode_refusal(effective_agent, mode.or(unknown_agy_mode))
+        });
+
     let initial_input = match crate::conversation::EngineKind::from_agent(effective_agent) {
+        Some(_) if refusal.is_some() => refusal.map(|reason| format!("echo '{reason}'\r")),
         Some(crate::conversation::EngineKind::Claude) => {
             // 発話ゼロでも meta-only transcript が書かれるので、実在でなく会話成立で判定する。
             let resume_id = conversation
@@ -373,31 +452,56 @@ pub fn build_agent_command_for_session(
                 "VP_CLAUDE_SETTINGS".into(),
                 windows_claude_settings_arg(&settings_arg),
             ));
-            let cmd = claude_command(resume_id.as_deref(), &settings, &settings_arg);
+            let cmd = claude_command(
+                resume_id.as_deref(),
+                &settings,
+                entry.and_then(|s| s.permission_mode.as_deref()),
+                &settings_arg,
+            );
             Some(format!("{}\r", cmd))
         }
-        Some(crate::conversation::EngineKind::Codex) => Some(format!(
-            "{}\r",
-            codex_command(conversation.as_deref(), &program)
-        )),
+        Some(crate::conversation::EngineKind::Codex) => {
+            let fresh_args = codex_fresh_args(
+                entry
+                    .and_then(|s| s.settings.as_ref())
+                    .and_then(crate::conversation::EngineSettings::codex),
+                entry.and_then(|s| s.start_model.as_deref()),
+            );
+            Some(format!(
+                "{}\r",
+                codex_command(conversation.as_deref(), &program, &fresh_args)
+            ))
+        }
         Some(crate::conversation::EngineKind::Grok) => {
-            Some(format!("{}\r", grok_command(conversation.as_deref())))
+            let settings = entry
+                .and_then(|s| s.settings.as_ref())
+                .and_then(crate::conversation::EngineSettings::grok);
+            Some(format!(
+                "{}\r",
+                grok_command(conversation.as_deref(), settings)
+            ))
         }
         Some(crate::conversation::EngineKind::OpenCode) => {
             Some(format!("{}\r", opencode_command(conversation.as_deref())))
         }
         Some(crate::conversation::EngineKind::Muse) => {
-            let model = entry
+            let settings = entry
                 .and_then(|s| s.settings.as_ref())
-                .and_then(crate::conversation::EngineSettings::muse)
-                .and_then(|s| s.model.as_deref());
+                .and_then(crate::conversation::EngineSettings::muse);
+            let model = settings.and_then(|s| s.model.as_deref());
             Some(format!(
                 "{}\r",
                 muse_command(conversation.as_deref(), model)
             ))
         }
         Some(crate::conversation::EngineKind::Agy) => {
-            Some(format!("{}\r", agy_command(conversation.as_deref())))
+            let settings = entry
+                .and_then(|s| s.settings.as_ref())
+                .and_then(crate::conversation::EngineSettings::agy);
+            Some(format!(
+                "{}\r",
+                agy_command(conversation.as_deref(), settings)
+            ))
         }
         Some(crate::conversation::EngineKind::Bokka | crate::conversation::EngineKind::Vpcode) => {
             None
@@ -492,7 +596,7 @@ mod tests {
         for resume in [None, Some("01a08ffe-b1f3-7e52-98f0-830c87a5d4b1")] {
             let script = format!(
                 "codex() {{ for arg in \"$@\"; do if [ \"$arg\" = --no-daemon ]; then return 0; fi; done; return 73; }}; {}",
-                codex_command(resume, "/bin/sh")
+                codex_command(resume, "/bin/sh", "")
             );
             let status = std::process::Command::new("/bin/sh")
                 .args(["-c", &script])
@@ -581,7 +685,7 @@ mod tests {
     fn codex_console_resume_failure_does_not_start_fresh() {
         let script = format!(
             "codex() {{ if [ \"$1\" = resume ]; then return 42; fi; return 0; }}; {}",
-            codex_command(Some("01a08ffe-b1f3-7e52-98f0-830c87a5d4b1"), "/bin/sh")
+            codex_command(Some("01a08ffe-b1f3-7e52-98f0-830c87a5d4b1"), "/bin/sh", "")
         );
         let status = std::process::Command::new("/bin/sh")
             .args(["-c", &script])
@@ -599,7 +703,7 @@ mod tests {
     fn codex_console_engine_marker_is_scoped_to_codex() {
         let script = format!(
             "codex() {{ test \"$VP_HOOK_ENGINE\" = codex; }}; {} && test -z \"${{VP_HOOK_ENGINE+x}}\"",
-            codex_command(None, "/bin/sh")
+            codex_command(None, "/bin/sh", "")
         );
         assert!(
             std::process::Command::new("/bin/sh")
@@ -928,8 +1032,127 @@ mod tests {
     }
 
     #[test]
+    fn a_console_with_an_unusable_mode_explains_instead_of_starting() {
+        let _state = crate::test_env::state_dir();
+        let addr = LaneAddress::root("vptest-refuse");
+        for (agent, mode) in [("claude", "Plan"), ("agy", "bad value"), ("agy", "Plan")] {
+            let kind = EngineKind::from_agent(agent).unwrap();
+            let profile = crate::settings_file::EngineProfile {
+                mode: Some(mode.into()),
+                ..Default::default()
+            };
+            crate::lane::session_registry::reset_to_single(
+                "vptest-refuse",
+                "lead",
+                agent,
+                crate::lane::session_registry::SessionMode::Tui,
+                engine_profile::resolve_seed(kind, &profile, None, &Default::default()),
+            )
+            .unwrap();
+            let input = build_agent_command(agent, &addr, Path::new("/tmp"))
+                .initial_input
+                .unwrap();
+            assert!(input.starts_with("echo '"), "{agent}: {input}");
+            assert!(!input.contains("--mode"), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_chat_only_mode_leaves_the_console_as_it_was() {
+        let _state = crate::test_env::state_dir();
+        let addr = LaneAddress::root("vptest-chat-only");
+        for (agent, mode) in [
+            ("codex", "read-only"),
+            ("codex", "nope"),
+            ("muse", "denyUnmatched"),
+        ] {
+            let input = |mode: Option<&str>| {
+                let profile = crate::settings_file::EngineProfile {
+                    mode: mode.map(Into::into),
+                    ..Default::default()
+                };
+                crate::lane::session_registry::reset_to_single(
+                    "vptest-chat-only",
+                    "lead",
+                    agent,
+                    crate::lane::session_registry::SessionMode::Tui,
+                    engine_profile::resolve_seed(
+                        EngineKind::from_agent(agent).unwrap(),
+                        &profile,
+                        None,
+                        &Default::default(),
+                    ),
+                )
+                .unwrap();
+                build_agent_command(agent, &addr, Path::new("/tmp")).initial_input
+            };
+            assert_eq!(input(Some(mode)), input(None), "{agent} {mode}");
+        }
+    }
+
+    #[test]
+    fn a_new_console_starts_with_the_session_profile() {
+        use crate::conversation::agy_settings::AgySettings;
+        use crate::conversation::codex_settings::CodexSelection;
+        use crate::conversation::grok_settings::GrokSettings;
+
+        let claude = |mode| claude_command(None, &Default::default(), mode, WIRE_HOOKS);
+        assert!(claude(Some("plan")).starts_with("claude --permission-mode plan --settings"));
+        assert!(!claude(Some("x; rm")).contains("--permission-mode"));
+
+        let selection = CodexSelection {
+            model: "gpt-a".into(),
+            effort: "high".into(),
+        };
+        let args = codex_fresh_args(Some(&selection), None);
+        assert_eq!(args, " -m 'gpt-a' -c 'model_reasoning_effort=high'");
+        assert_eq!(codex_fresh_args(None, Some("gpt-z")), " -m 'gpt-z'");
+        let injected = CodexSelection {
+            model: "gpt-a".into(),
+            effort: "x' ; rm".into(),
+        };
+        assert_eq!(codex_fresh_args(Some(&injected), None), "");
+        assert!(codex_command(None, "/bin/sh", &args).contains(&args));
+        assert!(
+            !codex_command(
+                Some("01a08ffe-b1f3-7e52-98f0-830c87a5d4b1"),
+                "/bin/sh",
+                &args
+            )
+            .contains("gpt-a"),
+            "再開した会話の設定は変えない"
+        );
+
+        let agy = AgySettings {
+            model: Some("gemini".into()),
+            thought_level: Some("low".into()),
+            mode: Some("plan".into()),
+        };
+        assert_eq!(
+            agy_command(None, Some(&agy)),
+            "agy --model 'gemini' --effort 'low' --mode 'plan'"
+        );
+        assert!(
+            agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"), Some(&agy)).starts_with(
+                "agy --conversation '29fa9ed4-cd23-429f-9a63-a5d490b0d9b3' --mode 'plan'"
+            ),
+            "再開しても権限を緩めない"
+        );
+        let default_mode = AgySettings {
+            mode: Some("default".into()),
+            ..Default::default()
+        };
+        assert_eq!(agy_command(None, Some(&default_mode)), "agy");
+        let grok = GrokSettings {
+            model: Some("grok-x".into()),
+            reasoning_effort: Some("a'; rm".into()),
+        };
+        assert_eq!(grok_command(None, Some(&grok)), "grok --model 'grok-x'");
+    }
+
+    #[test]
     fn claude_command_branches_on_conversation_id_only() {
-        let resume = claude_command(Some("abc-123"), &Default::default(), WIRE_HOOKS);
+        let resume = claude_command(Some("abc-123"), &Default::default(), None, WIRE_HOOKS);
         assert!(resume.contains("--resume 'abc-123'"), "{resume}");
         assert!(
             resume.contains(if cfg!(windows) { "if (-not $?)" } else { "||" }),
@@ -940,7 +1163,7 @@ mod tests {
             "resume 失敗の観測中継が chain に入る: {resume}"
         );
 
-        let fresh = claude_command(None, &Default::default(), WIRE_HOOKS);
+        let fresh = claude_command(None, &Default::default(), None, WIRE_HOOKS);
         assert!(
             !fresh.contains("--continue"),
             "cwd の最新会話を推測で拾わない（doc 53 §12.1）: {fresh}"
@@ -952,7 +1175,7 @@ mod tests {
     #[test]
     fn unsafe_session_ids_are_rejected() {
         for bad in ["", "a'b", "x;rm -rf /", "id with space"] {
-            let cmd = claude_command(Some(bad), &Default::default(), WIRE_HOOKS);
+            let cmd = claude_command(Some(bad), &Default::default(), None, WIRE_HOOKS);
             assert!(
                 !cmd.contains("--resume"),
                 "不正 id '{bad}' は resume に使わない: {cmd}"
@@ -975,7 +1198,7 @@ mod tests {
             effort: Some("high".into()),
             ..Default::default()
         };
-        let resume = claude_command(Some("abc-123"), &s, WIRE_HOOKS);
+        let resume = claude_command(Some("abc-123"), &s, None, WIRE_HOOKS);
         assert_eq!(
             resume.matches("--model sonnet --effort high ").count(),
             2,
@@ -988,6 +1211,7 @@ mod tests {
                 effort: Some("max".into()),
                 ..Default::default()
             },
+            None,
             WIRE_HOOKS,
         );
         assert_eq!(
@@ -1005,6 +1229,7 @@ mod tests {
                 effort: Some("ultra; rm -rf /".into()),
                 ..Default::default()
             },
+            None,
             WIRE_HOOKS,
         );
         assert!(
@@ -1015,7 +1240,7 @@ mod tests {
 
     #[test]
     fn model_flag_injected_into_all_claude_invocations() {
-        let fresh = claude_command(None, &model("sonnet"), WIRE_HOOKS);
+        let fresh = claude_command(None, &model("sonnet"), None, WIRE_HOOKS);
         assert_eq!(
             fresh,
             if cfg!(windows) {
@@ -1026,7 +1251,7 @@ mod tests {
             "fresh は --model 付き単一 claude: {fresh}"
         );
 
-        let resume = claude_command(Some("abc-123"), &model("opus"), WIRE_HOOKS);
+        let resume = claude_command(Some("abc-123"), &model("opus"), None, WIRE_HOOKS);
         assert_eq!(
             resume.matches("--model opus").count(),
             2,
@@ -1037,7 +1262,7 @@ mod tests {
             "{resume}"
         );
 
-        let bare = claude_command(None, &model("claude-fable-5-1"), WIRE_HOOKS);
+        let bare = claude_command(None, &model("claude-fable-5-1"), None, WIRE_HOOKS);
         assert_eq!(
             bare.matches("--model claude-fable-5-1").count(),
             1,
@@ -1048,7 +1273,7 @@ mod tests {
     #[test]
     fn unsafe_models_are_rejected() {
         for bad in ["", "opus --dangerously", "a;rm -rf /", "-x", "mo del"] {
-            let cmd = claude_command(None, &model(bad), WIRE_HOOKS);
+            let cmd = claude_command(None, &model(bad), None, WIRE_HOOKS);
             assert!(
                 !cmd.contains("--model"),
                 "不正 model '{bad}' は --model に使わない: {cmd}"
@@ -1124,7 +1349,7 @@ mod tests {
 
     #[test]
     fn agy_command_variants() {
-        let resume = agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"));
+        let resume = agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"), None);
         assert_eq!(
             resume,
             if cfg!(windows) {
@@ -1134,9 +1359,9 @@ mod tests {
             },
             "id 有りは指名 resume + 素の agy fallback: {resume}"
         );
-        assert_eq!(agy_command(None), "agy");
+        assert_eq!(agy_command(None, None), "agy");
         for bad in ["bad'; rm", "ses_089ead04", ""] {
-            let cmd = agy_command(Some(bad));
+            let cmd = agy_command(Some(bad), None);
             assert_eq!(cmd, "agy", "不正 id '{bad}' は素の agy: {cmd}");
         }
     }
@@ -1162,7 +1387,7 @@ mod tests {
             Some(
                 format!(
                     "{}\r",
-                    agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"))
+                    agy_command(Some("29fa9ed4-cd23-429f-9a63-a5d490b0d9b3"), None)
                 )
                 .as_str()
             )
@@ -1247,8 +1472,8 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         assert_eq!(wire_hooks_settings_arg_in(base), arg);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), WIRE_HOOKS);
-        let line = claude_command(Some("abc-123"), &Default::default(), &arg);
-        let inline = claude_command(Some("abc-123"), &Default::default(), WIRE_HOOKS);
+        let line = claude_command(Some("abc-123"), &Default::default(), None, &arg);
+        let inline = claude_command(Some("abc-123"), &Default::default(), None, WIRE_HOOKS);
         #[cfg(windows)]
         assert_eq!(
             line, inline,

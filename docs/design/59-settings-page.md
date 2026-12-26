@@ -110,7 +110,7 @@ mako 裁定済みで、本 doc はその予約席に入るだけである。
 
 | | 項目 | 層 | 裁定 |
 |---|---|---|---|
-| A1+A2 | 既定 agent | 好み | **2026-12-03 更新**: 対象は `claude` / `codex` / `agy` / `grok` の 4 エンジン。全ハーネスともモデル選択は Chat 部のピッカーへ一本化し、設定画面の model 欄は撤去（`settings.kdl` の `default-lane` 組構造と `model` フィールドは互換維持） |
+| A1+A2 | 既定 agent と engine 別の既定 | 好み | **2026-12-26 更新**: engine ごとに既定の Model / Effort / Mode を持ち、その中から新規 Lane の既定 Agent（`claude` / `codex` / `agy` / `grok`）を選ぶ（§5.1）。2026-12-03 の「model 欄は撤去、選択は Chat へ一本化」を置き換える |
 | A4 | Add Repo 初期フォルダ | 好み | そのまま |
 | A6 | `+` メニューとショートカット | 好み | **2026-12-10 新設**: Rrail `+` の候補（7 engine × Chat / Console = 13 枠）の表示、⌘D（非 Mac は Ctrl+Shift+D）の起動先 1 枠、engine の並び。daemon 再起動なしで反映（§5.4） |
 | B2 | theme | 好み | **terminal は触らない。sidebar は追随させる** |
@@ -120,27 +120,61 @@ mako 裁定済みで、本 doc はその予約席に入るだけである。
 | E1 | ログ詳細度 | 好み | **daemon 再起動で反映**（即時反映は作らない） |
 | — | daemon 再起動ボタン | 操作 | 確認ダイアログ必須 |
 
-### 5.1 既定 agent × model を「組」にする理由
+### 5.1 engine 別の既定プロファイルと、新規 Lane の既定 Agent（A1+A2）
 
-現状の `default-agent` と `default-lane-model` は**独立した 2 キー**で、既定を解決する
-[`lane/lifecycle.rs`](../../crates/vantage-point/src/repo/lane/lifecycle.rs) は
-**agent を見ずに** model を返してから agent と組にして registry へ書く:
+2026-12-26 mako 裁定: 既定の **Model / Effort / Mode を engine ごとに**持ち、その中から新規 Lane の
+既定 Agent を選ぶ。Mode は実行・権限 mode（Chat の Mode / Permission チップと同じ値）だけを指す。
 
-```rust
-if let Some(model) = engine_model::resolve_default(req.model, config.default_lane_model()) {
-    session_registry::set_model(&addr.repo, lane_label, &agent, 1, Some(&model));
-    //                                                  ^^^^^^ agent はここで初めて登場
+```kdl
+default-lane agent=agy
+engine-profiles {
+    profile engine=claude model=opus effort=high mode=plan
+    profile engine=agy mode=accept-edits
 }
 ```
 
-つまり `default-agent "codex"` + `default-lane-model "claude-opus-5"` という**意味のない
-組み合わせが表現できてしまう**。設定を組にすれば、この穴が設定の形そのもので塞がる。
+- 書かなかった軸は engine の既定に従う。全軸が空になった行は消す。model は必ず engine の行に属するので、
+  既定 Agent を替えても他の engine の既定は消えず、別の engine に漏れない。
+- **旧形式の `default-lane agent=… model=…` はそのまま読める。** その agent の profile に model が無い時だけ
+  使い、設定を書き換える時に profile の行へ移す。wire / CLI の `default_model` は、既定 Agent の profile の
+  model を読み書きする別名として残る。
+- 効くのは**新しい会話を始める時だけ**: 新規 Lane（`add_sub` / `flow_handoff` / 軽量 worktree の採用）、
+  `+` / ⌘D の Session、repo の最初の root、Lane の Reset。動いている Session と、分岐した Session（分岐元を
+  継ぐ）は変えない。名指しの model はその軸だけ優先し、残りの軸は profile で補う。
 
-> ⚠️ **codex は現在 model を受け取れない** — `EngineKind::model_choices` が空で、
-> `codex_command` も `--model` を注入していない。ただし codex CLI 自体には `-m, --model` が
-> 実在する（2026-08-31 実測）ので技術的な壁ではない。第一弾では codex 行の model 欄を
-> 「codex 側で選択」と表示して**選択肢を出さない**（「押しても効かない選択肢を並べない」
-> 原則）。catalog 新設は別タスク。
+| engine | Model | Effort | Mode | Console（TUI）への反映 |
+|---|---|---|---|---|
+| Claude | ✓ | ✓ | ✓ | 3 軸 |
+| Codex | ✓ | ✓（model と組） | ✓（Chat のみ） | Model と Effort |
+| agy | ✓ | ✓（`thought_level`） | ✓ | 3 軸 |
+| Grok | ✓ | ✓ | — | 2 軸 |
+| Muse | ✓ | — | ✓（Chat のみ） | Model だけ（`--yolo` は従来どおり） |
+| Bokka | ✓ | — | — | Chat 専用 |
+| VPCode | ✓ | — | ✓ | Chat 専用。一覧には出さない |
+| OpenCode | — | — | — | OpenCode 自身の設定で選ぶ |
+
+**候補は固定の表を持たない。** engine が名乗ったもの（Claude の initialize、Codex の `model/list` と権限候補、
+ACP の config options）を daemon が控え、engine の休眠後も出す。控えは daemon の再起動で消え、設定画面は
+「未取得」と保存済みの値だけを出す。候補を取るために engine を起こすことはしない。
+
+権限 mode の保存先は engine で違う。agy / Muse は `EngineSettings`、Claude / Codex / VPCode は session 台帳の
+`permission_mode`。
+
+- **指定した権限を守れない時は、緩い既定に倒さず止まる。** 解釈できない Mode（手書きの綴り違いなど）は台帳に
+  残して engine の起動を断る。初期設定を保存できない Lane は作らず、台帳の無い
+  root は保存できていなくても既定プロファイルで動かす。agy / Muse は、頼んだ Mode が効いたことを
+  最初の発話の前に確かめ、効いていなければ送信を断る（Chat で Mode を選び直せば送れる）。Codex に無い権限名を
+  渡した時は Codex が起動を断る。Mode の軸を持たない engine（Grok など）の行に書いた `mode` は読まない。
+- **Codex と Muse の Mode は Chat だけに効く**（2026-12-26 lead 裁定）。CLI の引数は Chat の Mode と語彙も再開時の
+  残り方も違い、似た引数へ読み替えると指定より緩くなる場合があった（例: Codex を `-s workspace-write` で始めた
+  会話は、再開すると Codex の config の sandbox に戻る）。Console は engine 自身の設定で始める。設定画面にも
+  「Chat のみ」と出す。Console にも渡すのは、語彙が同じ Claude と agy だけ。
+- **既知の制約: ACP の engine（agy / Muse など）の承認要求は、VP が利用者に尋ねずに許可する**（`acp_host.rs` の
+  `auto_allow`、以前からの挙動）。承認を求める Mode を選んでも Chat に確認は出ない。設定画面にも書く。承認の画面は
+  別 task で扱う。
+- Claude と VPCode は engine を起こすたびに台帳の値を使い、Chat で切り替えた mode も台帳に残す（休眠から戻った時に、
+  選んだものと違う mode で動かないため）。plan の承認で Claude 自身が mode を変えた分は台帳に戻らない。
+- Codex の会話は自分の権限を覚えるので、新しい thread を始める時だけ渡す。フルアクセスを既定にする時は、Chat と同じく確認を挟む。
 
 ### 5.2 アイドル時間を 1 つにする理由
 
@@ -235,3 +269,4 @@ fallback が無いが、**terminal は触らない**ので現状のセレクタ�
 - 2026-11-07: 設定 overlay をミニマムに（mako「UIがとてもごちゃついてる。ミニマムにしよう」→ 案 1「減らす」で GO）。節見出し（repo / アカウント / 動作 / 開発者 / メンテナンス）と hint を全部外し、行 = ラベル + 入力の 2 列 grid の 1 枚のリストに。項目は §5 の 9 つのまま（hub と Creo ID は別行）。説明は本 doc §5 が持つ。状態（daemon 未接続 / 更新の結果 / Developer Mode の固定）だけ入力の隣に短く出す。
 - 2026-12-03: 既定 agent の対象を `claude` / `codex` / `agy` / `grok` の 4 エンジンに拡張し、全ハーネスともモデル選択は Chat 部のピッカーへ一本化（mako 裁定「ここは全部のハーネスでchat部のピッカーに任せたいかも。モデルが頻繁に変更があるし、いろいろモデル数が増えると、結構制御大変かなと。基本defaultで、変更する時はchat欄で設定する感じ」）。設定画面の「新しい lane の既定」行はエンジン選択 `<select>` 1 本のみとし、変更時は `default_model: ""` を併送して engine 既定モデルへ戻す。サーバ（`settings/set`）でも `default_model` 未指定で実効 agent が変化した場合・空文字で未設定に戻した場合に旧 `model` をクリアしてクロスハーネス汚染を防ぐ（`settings.kdl` / wire プロトコル / CLI の `default_model`・`default_agent_takes_model` フィールドは互換維持）。
 - 2026-12-10: 項目 A6「`+` メニューとショートカット」を新設（mako「Rrailにある"+"を押すと出てくる、chat/console一覧を設定で、有効無効+ショートカット(cmd+d)を実装したい」「あとshellをcmd+dで、すぐ追加したい」、並び替えは「上下矢印での入れ替えでもいい。むしろそっちか。」）。粒度 = 13 枠のマトリクス、⌘D = 固定キーの起動先を 1 枠選ぶ、旧 ⌘D（Sub 削除）は撤去。§5.4。
+- 2026-12-26: 既定の Model / Effort / Mode を engine ごとに持つ形にした（mako「設定＞動作のAgent&Modelを改善したい」「model effort modeが、指定したい」）。2026-12-03 の「モデル選択は Chat へ一本化」と「agent を替えたら旧 `model` をクリア」を置き換える。旧 `model` は、それが効いていた engine の行へ移る。Codex / Muse の Mode は Chat のみ、ACP の承認の自動許可は既知の制約（どちらも lead 裁定）。§5.1。

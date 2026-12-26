@@ -271,14 +271,8 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
     if let Some(minutes) = s.idle_timeout_minutes {
         out.insert("idle_timeout_minutes".into(), serde_json::json!(minutes));
     }
-    // 既定 agent × model は組で返す。片方だけだと受け手が「codex なのに claude の model」を再構成できる。
-    if let Some(lane) = &s.default_lane {
-        if let Some(agent) = &lane.agent {
-            out.insert("default_agent".into(), serde_json::json!(agent));
-        }
-        if let Some(model) = &lane.model {
-            out.insert("default_model".into(), serde_json::json!(model));
-        }
+    if let Some(agent) = s.default_lane.as_ref().and_then(|l| l.agent.as_ref()) {
+        out.insert("default_agent".into(), serde_json::json!(agent));
     }
     // 能力判定は daemon 側でやる。vp-app は vantage-point crate に依存せず
     // `EngineKind::takes_model_intent` を知らないので、client 側に複製すると片方だけ古くなる。
@@ -291,6 +285,15 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
     out.insert(
         "default_agent_takes_model".into(),
         serde_json::json!(crate::settings_file::agent_accepts_model(&effective_agent)),
+    );
+    if crate::settings_file::agent_accepts_model(&effective_agent)
+        && let Some(model) = s.engine_profile(&effective_agent).model
+    {
+        out.insert("default_model".into(), serde_json::json!(model));
+    }
+    out.insert(
+        "engine_profiles".into(),
+        engine_profiles_json(s, &crate::conversation::engine_profile::observed()),
     );
     // 実効値で返す。既定（全枠 ON・shell · Console）や能力表を client に複製させない。
     let np = s.new_pane_effective();
@@ -305,6 +308,111 @@ fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Val
         }),
     );
     serde_json::Value::Object(out)
+}
+
+/// engine ごとの既定プロファイルと、軸ごとの候補。`choices: null` = まだ観測していない。
+fn engine_profiles_json(
+    s: &crate::settings_file::SettingsFile,
+    catalog: &crate::conversation::engine_profile::EngineCatalog,
+) -> serde_json::Value {
+    use crate::conversation::EngineKind;
+    use crate::conversation::engine_profile::{ProfileAxis, auto_approves, mode_reaches_console};
+    let lane_agent = s.default_lane.clone().unwrap_or_default();
+    let lane_agent = lane_agent.agent_effective();
+    s.new_pane_effective()
+        .order
+        .iter()
+        .filter_map(|engine| {
+            let kind = EngineKind::from_agent(engine)?;
+            let profile = s.engine_profile(engine);
+            let axes: Vec<_> = kind
+                .profile_axes()
+                .iter()
+                .map(|axis| {
+                    let value = match axis {
+                        ProfileAxis::Model => &profile.model,
+                        ProfileAxis::Effort => &profile.effort,
+                        ProfileAxis::Mode => &profile.mode,
+                    };
+                    let value = value.as_deref().unwrap_or("");
+                    let value = match axis {
+                        ProfileAxis::Mode => {
+                            crate::conversation::engine_profile::canonical_mode(kind, value)
+                        }
+                        _ => value,
+                    };
+                    serde_json::json!({
+                        "axis": axis.name(),
+                        "value": value,
+                        "choices": catalog.choices(kind, *axis, profile.model.as_deref()),
+                    })
+                })
+                .collect();
+            Some(serde_json::json!({
+                "engine": engine,
+                "default_lane": crate::settings_file::SELECTABLE_AGENTS.contains(&engine.as_str()),
+                "is_default_lane": engine == lane_agent,
+                "mode_chat_only": !mode_reaches_console(kind),
+                "auto_approves": auto_approves(kind),
+                "axes": axes,
+            }))
+        })
+        .collect()
+}
+
+/// `{ engine, model?, effort?, mode? }` で 1 engine のプロファイルを部分更新する。空文字 = その軸を既定に戻す。
+fn apply_engine_profile_set(
+    next: &mut crate::settings_file::SettingsFile,
+    raw: &serde_json::Value,
+    catalog: &crate::conversation::engine_profile::EngineCatalog,
+) -> Result<(), String> {
+    use crate::conversation::EngineKind;
+    use crate::conversation::engine_profile::{ProfileAxis, reconcile_effort, validate_axis};
+    let fields = raw
+        .as_object()
+        .ok_or_else(|| format!("engine_profile が不正です: {raw}"))?;
+    let engine = fields
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let kind = EngineKind::from_agent(engine)
+        .ok_or_else(|| format!("engine_profile の engine が不正です: {engine:?}"))?;
+    if let Some(key) = fields
+        .keys()
+        .find(|k| *k != "engine" && !ProfileAxis::ALL.iter().any(|a| a.name() == *k))
+    {
+        return Err(format!("engine_profile に未知の項目があります: {key:?}"));
+    }
+    let mut profile = next.engine_profile(engine);
+    for axis in ProfileAxis::ALL {
+        let Some(raw) = fields.get(axis.name()) else {
+            continue;
+        };
+        let value = raw
+            .as_str()
+            .ok_or_else(|| {
+                format!(
+                    "engine_profile の {} が不正です: {raw}（文字列で指定してください）",
+                    axis.name()
+                )
+            })?
+            .trim();
+        if !value.is_empty() {
+            validate_axis(kind, axis, value)?;
+        }
+        let slot = match axis {
+            ProfileAxis::Model => &mut profile.model,
+            ProfileAxis::Effort => &mut profile.effort,
+            ProfileAxis::Mode => &mut profile.mode,
+        };
+        *slot = (!value.is_empty()).then(|| value.to_string());
+    }
+    if fields.contains_key("model") || fields.contains_key("effort") {
+        reconcile_effort(kind, &mut profile, catalog);
+    }
+    next.set_engine_profile(profile);
+    Ok(())
 }
 
 fn pane_slot_from_json(
@@ -437,19 +545,18 @@ fn apply_settings_set(
         }
     }
     // agent を先に確定してから model を検証する。逆順だと「codex / grok に claude の model」を弾けない。
+    let touches = |key: &str| payload.get(key).is_some_and(|v| !v.is_null());
+    if touches("default_agent") || touches("default_model") || touches("engine_profile") {
+        next.absorb_legacy_model();
+    }
     let mut lane = next.default_lane.clone().unwrap_or_default();
-    let prev_effective_agent = lane.agent_effective().to_string();
-    let mut agent_updated = false;
-    let mut cleared_agent = false;
     if let Some(raw) = payload.get("default_agent").filter(|v| !v.is_null()) {
         let v = raw
             .as_str()
             .ok_or_else(|| format!("default_agent が不正です: {raw}（文字列で指定してください）"))?
             .trim();
-        agent_updated = true;
         if v.is_empty() {
             lane.agent = None;
-            cleared_agent = true;
         } else if crate::settings_file::SELECTABLE_AGENTS.contains(&v) {
             lane.agent = Some(v.to_string());
         } else {
@@ -464,11 +571,10 @@ fn apply_settings_set(
             .as_str()
             .ok_or_else(|| format!("default_model が不正です: {raw}（文字列で指定してください）"))?
             .trim();
-        if v.is_empty() {
-            lane.model = None;
-        } else {
+        // 既定 agent の model は、その engine のプロファイルに置く。
+        let agent = lane.agent_effective().to_string();
+        if !v.is_empty() {
             // model を受け付けない agent への指定は、保存しても無視されるだけなのでエラーで返す。
-            let agent = lane.agent_effective().to_string();
             if !crate::settings_file::agent_accepts_model(&agent) {
                 return Err(format!(
                     "{agent} は VP から model を指定できません（model は {agent} 側で選択します）"
@@ -477,11 +583,21 @@ fn apply_settings_set(
             if !crate::lane::engine_model::is_valid_model(v) {
                 return Err(format!("default_model の形式が不正です: {v:?}"));
             }
-            lane.model = Some(v.to_string());
         }
-    } else if agent_updated && (cleared_agent || lane.agent_effective() != prev_effective_agent) {
-        // model を明示せずに実効 agent を変えたら旧 model をクリアする（claude の `opus` が agy に漏れる）。
-        lane.model = None;
+        if crate::settings_file::agent_accepts_model(&agent) {
+            apply_engine_profile_set(
+                &mut next,
+                &serde_json::json!({ "engine": agent, "model": v }),
+                &crate::conversation::engine_profile::observed(),
+            )?;
+        }
+    }
+    if let Some(raw) = payload.get("engine_profile").filter(|v| !v.is_null()) {
+        apply_engine_profile_set(
+            &mut next,
+            raw,
+            &crate::conversation::engine_profile::observed(),
+        )?;
     }
     next.default_lane = (lane != crate::settings_file::DefaultLane::default()).then_some(lane);
     apply_new_pane_set(&mut next, payload)?;
@@ -3169,7 +3285,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_set_accepts_agy_and_grok_and_clears_stale_model_on_agent_change() {
+    fn settings_set_accepts_agy_and_grok_and_never_leaks_a_model_across_agents() {
         let mut settings = crate::settings_file::SettingsFile {
             default_lane: Some(crate::settings_file::DefaultLane {
                 agent: Some("claude".into()),
@@ -3186,12 +3302,17 @@ mod tests {
         assert_eq!(lane.agent.as_deref(), Some("agy"));
         assert_eq!(
             lane.model, None,
-            "実効 agent が変わったら旧 agent の model はクリアする"
+            "旧 agent の model を新しい agent に残さない"
         );
         let json = user_settings_json(&settings);
         assert_eq!(json["default_agent"], "agy");
         assert!(json.get("default_model").is_none());
         assert_eq!(json["default_agent_takes_model"], true);
+        assert_eq!(
+            settings.engine_profile("claude").model.as_deref(),
+            Some("opus"),
+            "既定 agent を替えても Claude の既定は残る"
+        );
 
         apply_settings_set(
             &mut settings,
@@ -3212,7 +3333,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_set_clears_model_when_agent_reset_to_empty() {
+    fn settings_set_keeps_the_profile_when_agent_reset_to_empty() {
         let mut settings = crate::settings_file::SettingsFile {
             default_lane: Some(crate::settings_file::DefaultLane {
                 agent: Some("claude".into()),
@@ -3221,9 +3342,10 @@ mod tests {
             ..Default::default()
         };
         apply_settings_set(&mut settings, &serde_json::json!({ "default_agent": "" })).unwrap();
+        assert_eq!(settings.default_lane, None);
         assert_eq!(
-            settings.default_lane, None,
-            "agent と model の両方が消えて default_lane 自体が None になる"
+            settings.engine_profile("claude").model.as_deref(),
+            Some("opus")
         );
     }
 
@@ -3238,10 +3360,7 @@ mod tests {
         };
         apply_settings_set(&mut settings, &serde_json::json!({ "log_level": "debug" })).unwrap();
         assert_eq!(
-            settings
-                .default_lane
-                .as_ref()
-                .and_then(|l| l.model.as_deref()),
+            settings.engine_profile("claude").model.as_deref(),
             Some("opus")
         );
 
@@ -3251,10 +3370,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            settings
-                .default_lane
-                .as_ref()
-                .and_then(|l| l.model.as_deref()),
+            settings.engine_profile("claude").model.as_deref(),
             Some("opus")
         );
 
@@ -3268,7 +3384,10 @@ mod tests {
         .unwrap();
         let lane = settings.default_lane.as_ref().unwrap();
         assert_eq!(lane.agent.as_deref(), Some("agy"));
-        assert_eq!(lane.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(
+            settings.engine_profile("agy").model.as_deref(),
+            Some("gemini-3-pro")
+        );
 
         let err = apply_settings_set(
             &mut settings,
@@ -3279,7 +3398,10 @@ mod tests {
         assert!(err.contains("grok"), "エラー文に候補一覧が出る: {err}");
         let lane = settings.default_lane.as_ref().unwrap();
         assert_eq!(lane.agent.as_deref(), Some("agy"));
-        assert_eq!(lane.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(
+            settings.engine_profile("agy").model.as_deref(),
+            Some("gemini-3-pro")
+        );
     }
 
     #[test]
@@ -3326,12 +3448,10 @@ mod tests {
             &serde_json::json!({ "default_agent": "", "default_model": "opus" }),
         )
         .unwrap();
+        assert_eq!(settings.default_lane, None);
         assert_eq!(
-            settings.default_lane,
-            Some(crate::settings_file::DefaultLane {
-                agent: None,
-                model: Some("opus".into()),
-            })
+            settings.engine_profile("claude").model.as_deref(),
+            Some("opus")
         );
 
         let mut settings = initial.clone();
@@ -3355,6 +3475,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.default_lane, None);
+    }
+
+    #[test]
+    fn engine_profile_updates_one_axis_of_one_engine() {
+        let mut settings =
+            crate::settings_file::SettingsFile::from_kdl("default-lane agent=claude model=opus\n")
+                .unwrap();
+        for profile in [
+            serde_json::json!({ "engine": "claude", "mode": "plan" }),
+            serde_json::json!({ "engine": "agy", "model": "gemini", "effort": "low" }),
+            serde_json::json!({ "engine": "agy", "mode": "auto" }),
+            serde_json::json!({ "engine": "agy", "effort": "" }),
+        ] {
+            apply_settings_set(
+                &mut settings,
+                &serde_json::json!({ "engine_profile": profile }),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            settings.to_kdl().unwrap(),
+            concat!(
+                "default-lane agent=claude\n",
+                "engine-profiles {\n",
+                "    profile engine=claude model=opus mode=plan\n",
+                "    profile engine=agy model=gemini mode=auto\n",
+                "}\n",
+            )
+        );
+        let before = settings.clone();
+        for bad in [
+            serde_json::json!({ "engine": "shell", "model": "x" }),
+            serde_json::json!({ "engine": "opencode", "model": "x" }),
+            serde_json::json!({ "engine": "grok", "mode": "plan" }),
+            serde_json::json!({ "engine": "claude", "model": "a; b" }),
+            serde_json::json!({ "engine": "claude", "model": 1 }),
+            serde_json::json!({ "engine": "claude", "thinking": "x" }),
+            serde_json::json!("claude"),
+        ] {
+            assert!(
+                apply_settings_set(&mut settings, &serde_json::json!({ "engine_profile": bad }))
+                    .is_err(),
+                "{bad}"
+            );
+            assert_eq!(settings, before);
+        }
+    }
+
+    #[test]
+    fn engine_profiles_report_values_and_unobserved_choices() {
+        let settings = crate::settings_file::SettingsFile::from_kdl(
+            "engine-profiles {\n    profile engine=agy model=gemini\n}\n",
+        )
+        .unwrap();
+        let json = engine_profiles_json(&settings, &Default::default());
+        let row = |engine: &str| {
+            json.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["engine"] == engine)
+                .unwrap_or_else(|| panic!("{engine} がない: {json}"))
+        };
+        assert_eq!(
+            row("agy")["axes"][0],
+            serde_json::json!({ "axis": "model", "value": "gemini", "choices": null })
+        );
+        assert_eq!(row("agy")["default_lane"], true);
+        assert_eq!(row("agy")["is_default_lane"], false);
+        assert_eq!(row("agy")["mode_chat_only"], false);
+        assert_eq!(row("agy")["auto_approves"], true);
+        assert_eq!(row("codex")["mode_chat_only"], true);
+        assert_eq!(row("codex")["auto_approves"], false);
+        assert_eq!(row("claude")["is_default_lane"], true, "未設定なら claude");
+        assert_eq!(row("muse")["default_lane"], false);
+        assert_eq!(row("opencode")["axes"], serde_json::json!([]));
+        assert!(row("claude")["axes"][2]["choices"].is_array());
+        assert!(!json.to_string().contains("\"shell\""));
     }
 
     #[test]

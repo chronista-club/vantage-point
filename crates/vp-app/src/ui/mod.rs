@@ -14,6 +14,7 @@ pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
 pub mod editor_host;
+mod engine_profiles_card;
 pub mod lane_hud;
 pub mod lane_rack;
 pub mod lane_switcher;

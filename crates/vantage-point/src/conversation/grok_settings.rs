@@ -18,6 +18,17 @@ pub struct GrokSettings {
 }
 
 impl GrokSettings {
+    /// 当てる順の `(config id, 値)` 列。effort の候補は model で変わるので、model を先に当てる。
+    pub fn config_pairs(&self) -> Vec<(String, String)> {
+        [
+            ("model", &self.model),
+            ("reasoning_effort", &self.reasoning_effort),
+        ]
+        .into_iter()
+        .filter_map(|(id, value)| value.as_ref().map(|v| (id.to_string(), v.clone())))
+        .collect()
+    }
+
     pub fn validate_shape(&self) -> Result<(), String> {
         for (axis, value) in [
             ("model", &self.model),

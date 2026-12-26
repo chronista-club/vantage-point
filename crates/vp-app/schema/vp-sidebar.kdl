@@ -170,7 +170,8 @@ protocol "sidebar" version="1.0.0" {
             field "log_level" type="string" optional=#true
             field "idle_timeout_minutes" type="int" optional=#true
             field "default_agent" type="string" optional=#true
-            field "default_model" type="string" optional=#true
+            // engine 別の既定プロファイルの部分更新（{ engine, model?, effort?, mode? }、"" = 既定に戻す）。
+            field "engine_profile" type="json" optional=#true
             // 右 rail `+` メニューの engine の並び（[engine]、丸ごと置き換え）・非表示枠（[{ engine, mode }]、
             // 丸ごと置き換え）と ⌘D の起動先（{ engine, mode } | "none" | ""）。形と検証は daemon の
             // settings/set が正本。
@@ -303,13 +304,9 @@ protocol "sidebar" version="1.0.0" {
             //    （空欄に見せて編集させると、押しても保存できない行き止まりになる）。
             field "log_level" type="string" optional=#true
             field "idle_timeout_minutes" type="int" optional=#true
-            // 既定 agent × model（doc 59 P4）。**組で**運ぶ — 片方だけ送ると
-            // 受け手が「codex なのに claude の model」を再構成できてしまう。
-            field "default_agent" type="string" optional=#true
-            field "default_model" type="string" optional=#true
-            // その agent が model を受け付けるか。false なら model 欄を出さない
-            // （codex は VP から model を渡さない = 押しても効かない欄を並べない）。
-            field "default_agent_takes_model" type="bool"
+            // engine 別の既定プロファイルと既定 agent（daemon settings/get の `engine_profiles` をそのまま運ぶ）。
+            // daemon 不在 / 旧 daemon なら省略。
+            field "engine_profiles" type="json" optional=#true
             // `+` メニューと ⌘D の実効値（daemon settings/get の `new_pane` をそのまま運ぶ）:
             // { order, hidden, quick, quick_default, slots }。daemon 不在 / 旧 daemon なら省略。
             field "new_pane" type="json" optional=#true

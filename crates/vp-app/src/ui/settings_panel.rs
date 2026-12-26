@@ -6,7 +6,7 @@
 //!   4. Typography (UI & Monospace system font pickers with OS default fallback)
 //! - `動作` (`SettingsTab::Workspace`):
 //!   5. Default Repo Folder (`settings:pick_repo_root`)
-//!   6. Default Lane Agent & Model (`settings:save`)
+//!   6. Agent & Model: 既定 Lane Agent と engine 別の既定プロファイル（`engine_profiles_card`）
 //!   7. `+` Menu & `⌘D` Shortcut Matrix (`new_pane_order`, `new_pane_hidden`, `quick_pane`)
 //! - `システム` (`SettingsTab::System`):
 //!   8. サービス連携 (`auth:login`, `auth:logout`, `auth:cancel`)
@@ -33,14 +33,6 @@ use super::world_panel::auth_action_ipc;
 use crate::app::on_sidebar::{confirmed_daemon_seq, settings_snapshot};
 use crate::chat::user_icon::{UserChatIcon, user_chat_icon};
 use crate::pane::PaneSlot;
-
-const SELECTABLE_AGENTS: &[(&str, &str)] = &[
-    ("", "(既定: claude)"),
-    ("claude", "claude"),
-    ("codex", "codex"),
-    ("agy", "agy"),
-    ("grok", "grok"),
-];
 
 const LOG_LEVELS: &[(&str, &str)] = &[
     ("", "(既定)"),
@@ -526,7 +518,6 @@ pub(crate) struct SettingsPanelState {
     pub(crate) active_tab: SettingsTab,
     pub(crate) scroll: ScrollHandle,
     pub(crate) idle_input: Entity<CreoInput>,
-    pub(crate) model_input: Entity<CreoInput>,
     pub(crate) ui_font_filter: Entity<CreoInput>,
     pub(crate) mono_font_filter: Entity<CreoInput>,
     pub(crate) ui_font_scroll: ScrollHandle,
@@ -541,7 +532,7 @@ pub(crate) struct SettingsPanelState {
     pub(crate) confirm_daemon_restart: bool,
     pub(crate) idle_input_error: Option<String>,
     synced_idle_value: Option<i64>,
-    synced_model_value: Option<String>,
+    pub(crate) engine_profiles: super::engine_profiles_card::EngineProfilesUi,
 }
 
 impl SettingsPanelState {
@@ -553,17 +544,6 @@ impl SettingsPanelState {
                 window.defer(cx, move |_window, cx| {
                     let _ = weak.update(cx, |shell, cx| {
                         save_idle_timeout(shell, cx);
-                    });
-                });
-            })
-        });
-        let weak_model = cx.weak_entity();
-        let model_input = cx.new(|cx| {
-            CreoInput::new("model 名（空で既定）", cx).on_submit(move |_text, window, cx| {
-                let weak = weak_model.clone();
-                window.defer(cx, move |_window, cx| {
-                    let _ = weak.update(cx, |shell, cx| {
-                        save_default_model(shell, cx);
                     });
                 });
             })
@@ -581,7 +561,6 @@ impl SettingsPanelState {
             active_tab: SettingsTab::default(),
             scroll: ScrollHandle::new(),
             idle_input,
-            model_input,
             ui_font_filter,
             mono_font_filter,
             ui_font_scroll: ScrollHandle::new(),
@@ -596,7 +575,7 @@ impl SettingsPanelState {
             confirm_daemon_restart: false,
             idle_input_error: None,
             synced_idle_value: None,
-            synced_model_value: None,
+            engine_profiles: Default::default(),
         }
     }
 
@@ -606,6 +585,7 @@ impl SettingsPanelState {
         }
         self.confirm_daemon_restart = false;
         self.quick_pane_picker_open = false;
+        self.engine_profiles.close();
         self.scroll.scroll_to_item(0);
         true
     }
@@ -623,7 +603,6 @@ impl SettingsPanelState {
     pub(crate) fn sync_inputs_if_needed(
         &mut self,
         idle_minutes: Option<i64>,
-        default_model: Option<&str>,
         window: &mut Window,
         cx: &mut Context<VpShell>,
     ) {
@@ -635,17 +614,6 @@ impl SettingsPanelState {
             self.synced_idle_value = idle_minutes;
             let text = idle_minutes.map_or_else(String::new, |m| m.to_string());
             self.idle_input
-                .update(cx, |input, cx| input.set_text(text, window, cx));
-        }
-        let model_busy = {
-            let inp = self.model_input.read(cx);
-            inp.is_composing() || inp.focus_handle(cx).is_focused(window)
-        };
-        let model_owned = default_model.map(str::to_string);
-        if !model_busy && self.synced_model_value != model_owned {
-            self.synced_model_value = model_owned.clone();
-            let text = model_owned.unwrap_or_default();
-            self.model_input
                 .update(cx, |input, cx| input.set_text(text, window, cx));
         }
     }
@@ -672,23 +640,6 @@ fn save_idle_timeout(shell: &mut VpShell, cx: &mut Context<VpShell>) {
             shell.settings_panel.idle_input_error = Some("1 以上の整数を入力してください".into());
         }
     }
-    cx.notify();
-}
-
-fn save_default_model(shell: &mut VpShell, cx: &mut Context<VpShell>) {
-    let model = shell
-        .settings_panel
-        .model_input
-        .read(cx)
-        .text()
-        .trim()
-        .to_string();
-    let msg = serde_json::json!({
-        "t": "settings:save",
-        "default_model": model,
-    })
-    .to_string();
-    shell.send_sidebar_ipc(&msg);
     cx.notify();
 }
 
@@ -839,10 +790,12 @@ pub(crate) fn render_settings_overlay(
                 if panel.ui_font_picker_open
                     || panel.mono_font_picker_open
                     || panel.quick_pane_picker_open
+                    || panel.engine_profiles.is_open()
                 {
                     panel.ui_font_picker_open = false;
                     panel.mono_font_picker_open = false;
                     panel.quick_pane_picker_open = false;
+                    panel.engine_profiles.close();
                     cx.notify();
                 } else {
                     shell.close_settings(win, cx);
@@ -870,12 +823,9 @@ fn render_settings_panel(
         shell.ui.last_daemon_settings.as_ref(),
         Some(confirmed_daemon_seq(shell.ui.last_daemon_settings.as_ref())),
     );
-    shell.settings_panel.sync_inputs_if_needed(
-        snap.idle_timeout_minutes,
-        snap.default_model.as_deref(),
-        window,
-        cx,
-    );
+    shell
+        .settings_panel
+        .sync_inputs_if_needed(snap.idle_timeout_minutes, window, cx);
 
     let active_tab = shell.settings_panel.active_tab;
     let cards: Vec<AnyElement> = active_tab
@@ -890,7 +840,7 @@ fn render_settings_panel(
                 render_default_repo_folder_card(&theme, &snap, cx)
             }
             SettingsSection::DefaultLaneAgent => {
-                render_default_lane_agent_card(shell, &theme, &snap, cx)
+                super::engine_profiles_card::render(shell, &theme, &snap, cx)
             }
             SettingsSection::NewPaneMatrix => render_new_pane_matrix_card(shell, &theme, &snap, cx),
             SettingsSection::CreoAuth => render_auth_card(shell, &theme, cx),
@@ -1353,87 +1303,6 @@ fn render_auth_card(
         .into_any_element()
 }
 
-fn render_default_lane_agent_card(
-    shell: &VpShell,
-    theme: &creo_ui_gpui::CreoTheme,
-    snap: &crate::generated::sidebar_ipc::SettingsResult,
-    cx: &mut Context<VpShell>,
-) -> AnyElement {
-    let mut agent_card = section_card(theme, "Default Lane Agent & Model");
-    if !snap.daemon_reachable {
-        agent_card = agent_card.child(
-            div()
-                .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                .text_color(to_rgba(theme.text_tertiary))
-                .child("daemon 未接続（Sync で再取得）"),
-        );
-    } else {
-        let cur_agent = snap.default_agent.as_deref().unwrap_or("");
-        let agent_idx = SELECTABLE_AGENTS
-            .iter()
-            .position(|(val, _)| *val == cur_agent)
-            .unwrap_or(0);
-        agent_card = agent_card.child(
-            CreoSelect::new(
-                "settings-default-agent",
-                SELECTABLE_AGENTS.iter().map(|(_, label)| *label),
-                agent_idx,
-            )
-            .label("既定 Agent")
-            .on_select(cx.listener(|shell, idx, _win, cx| {
-                if let Some((val, _)) = SELECTABLE_AGENTS.get(*idx) {
-                    let msg = serde_json::json!({
-                        "t": "settings:save",
-                        "default_agent": val,
-                        "default_model": "",
-                    })
-                    .to_string();
-                    shell.send_sidebar_ipc(&msg);
-                    cx.notify();
-                }
-            })),
-        );
-
-        if snap.default_agent_takes_model {
-            agent_card = agent_card.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(logical_px(tokens::SPACING_XS))
-                    .child(
-                        div()
-                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
-                            .text_color(to_rgba(theme.text_secondary))
-                            .child("既定 Model"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(logical_px(tokens::SPACING_XS))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(shell.settings_panel.model_input.clone()),
-                            )
-                            .child(
-                                CreoButton::new("settings-save-model", "保存")
-                                    .variant(CreoButtonVariant::Secondary)
-                                    .size(CreoButtonSize::S)
-                                    .on_click(cx.listener(|shell, _ev, _win, cx| {
-                                        save_default_model(shell, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-    }
-    agent_card.into_any_element()
-}
-
 fn render_new_pane_matrix_card(
     shell: &VpShell,
     theme: &creo_ui_gpui::CreoTheme,
@@ -1781,7 +1650,7 @@ fn render_runtime_card(
     runtime_card.into_any_element()
 }
 
-fn section_card(theme: &creo_ui_gpui::CreoTheme, title: &str) -> CreoSurface {
+pub(super) fn section_card(theme: &creo_ui_gpui::CreoTheme, title: &str) -> CreoSurface {
     CreoSurface::new()
         .elevation(SurfaceElevation::Card)
         .padding(SurfacePadding::S)

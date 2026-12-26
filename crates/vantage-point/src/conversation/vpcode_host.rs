@@ -25,6 +25,7 @@ pub struct VpcodeHostConfig {
     pub session_key: crate::lane::session_registry::SessionKey,
     pub session_id: Option<String>,
     pub model: Option<String>,
+    pub permission_mode: Option<String>,
 }
 
 struct VcpState {
@@ -159,7 +160,11 @@ impl VpcodeHost {
                 last_envelope_id,
                 stopping: false,
                 dead: false,
-                auto_approve: false,
+                auto_approve: config
+                    .permission_mode
+                    .as_deref()
+                    .and_then(parse_permission_mode)
+                    .unwrap_or(false),
                 stderr_tail: VecDeque::new(),
             }),
             child: Mutex::new(Some(child)),
@@ -468,7 +473,14 @@ async fn run_reader(inner: Arc<VcpInner>, stdout: tokio::process::ChildStdout, h
             continue;
         };
         match translate_line(&v) {
-            Translated::Ready(event) => {
+            Translated::Ready(mut event) => {
+                if let ConversationEvent::SessionInit {
+                    permission_mode, ..
+                } = &mut event
+                {
+                    let auto = inner.state.lock().expect("vcp state lock").auto_approve;
+                    *permission_mode = Some(if auto { "auto" } else { "manual" }.into());
+                }
                 observe_vpcode("model_ready", "succeeded", &inner.repo, &inner.lane);
                 inner.emit(event);
                 let drained: Vec<String> = {
