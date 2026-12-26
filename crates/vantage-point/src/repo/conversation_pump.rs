@@ -112,12 +112,13 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     suggestions: Option<PromptSuggestions>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
+    // 購読前の値は「変わった」と数えられない。task が動き出す前の候補を落とさないよう、先に購読する。
+    let mut suggestions = suggestions.map(|s| (s.subscribe(), s));
     tokio::spawn(async move {
         let mut tap = replay_log.map(ReplayTap::new);
         let mut replaying = false;
         let mut attaching: Option<AttachFuture> = None;
         let mut answered = replay.as_mut().and_then(|port| port.answered.take());
-        let mut suggestions = suggestions.map(|s| (s.subscribe(), s));
         // 控えを配り直す engine（ACP）の未回答カード。Claude は host が持つ。
         let mut cards = replay.is_some().then(OpenCards::default);
         loop {
@@ -1883,6 +1884,48 @@ mod tests {
                 truncated: false,
             }
         );
+    }
+
+    /// pump の task が動き出す前に届いた候補も配る。
+    #[tokio::test]
+    async fn a_suggestion_offered_before_the_pump_first_runs_is_delivered() {
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router
+            .subscribe("repo/conversation/data/vp~lane~lead/event")
+            .await;
+        let (_tx, rx) = broadcast::channel::<ConversationEvent>(4);
+        let suggestions = PromptSuggestions::default();
+        let pump = spawn_recovering_conversation_pump_with_title_watcher(
+            "vp/lane/lead".into(),
+            1,
+            rx,
+            router,
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+            None,
+            None,
+            None,
+            Some(suggestions.clone()),
+        );
+        // 単一 thread の runtime なので、次の await まで pump は一度も動かない。
+        suggestions.observe(&ConversationEvent::TurnCompleted {
+            session_id: "s".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        });
+        suggestions.offer("next".into());
+        let (_, message) = tokio::time::timeout(std::time::Duration::from_secs(5), topic.recv())
+            .await
+            .expect("候補が届かない")
+            .expect("router");
+        assert!(matches!(
+            message,
+            RepoMessage::PromptSuggestion { session: 1, suggestion: Some(text), .. } if text == "next"
+        ));
+        pump.abort();
     }
 
     #[tokio::test]
