@@ -16,6 +16,7 @@ use super::claude_settings::{
     normalized_non_default_model, normalized_output_style,
 };
 use super::claude_shells::{RunningShells, ShellOutput};
+use super::claude_suggestion::{PromptSuggestions, prompt_suggestion};
 use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
@@ -184,6 +185,7 @@ pub struct ClaudeHost {
     query_gate: Arc<tokio::sync::Mutex<()>>,
     // transcript に無いので、GUI 再接続用に保持する。
     shells: RunningShells,
+    suggestions: PromptSuggestions,
 }
 
 /// Context の最新値と、取り直しの合図。
@@ -609,27 +611,61 @@ fn permission_mode_args(mode: Option<&str>) -> Vec<&str> {
     args
 }
 
+/// 起動する CLI が受け付ける option（古い CLI は知らない option で起動に失敗する）。
+#[derive(Clone, Copy)]
+struct CliFlags {
+    forward_subagent_text: bool,
+    prompt_suggestions: bool,
+}
+
+impl CliFlags {
+    fn args(self) -> Vec<&'static str> {
+        let mut args = Vec::new();
+        if self.forward_subagent_text {
+            args.push("--forward-subagent-text");
+        }
+        if self.prompt_suggestions {
+            // 値は省略できる。後ろは必ず `--` で始まる option にする（位置引数だと値に食われる）。
+            args.push("--prompt-suggestions");
+        }
+        args
+    }
+}
+
 // --help / --version は未知 option を黙殺するため probe に使わない。
 // 既知・未知とも非ゼロ終了するので stderr の unknown option で判定する。
-fn supports_forward_subagent_text(claude_path: &str) -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn supported_cli_flags(claude_path: &str) -> CliFlags {
+    static SUPPORTED: std::sync::OnceLock<CliFlags> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        let supported = probe_forward_subagent_text(claude_path);
-        if !supported {
+        // 呼び手は pool の write lock を持つので、並べて調べて待ちを 1 回分にする。
+        let flags = std::thread::scope(|scope| {
+            let suggestions = scope.spawn(|| probe_flag(claude_path, "--prompt-suggestions"));
+            CliFlags {
+                forward_subagent_text: probe_flag(claude_path, "--forward-subagent-text"),
+                prompt_suggestions: suggestions.join().unwrap_or(false),
+            }
+        });
+        if !flags.forward_subagent_text {
             tracing::warn!(
                 "claude CLI が --forward-subagent-text 未対応（2.1.211 未満）— \
                  フラグ無しで起動します（gui に subagent 発話は出ません。claude update で解消）"
             );
         }
-        supported
+        if !flags.prompt_suggestions {
+            tracing::warn!(
+                "claude CLI が --prompt-suggestions 未対応 — フラグ無しで起動します\
+                 （次の発話の候補は出ません。claude update で解消）"
+            );
+        }
+        flags
     })
 }
 
 // probe は pool の write lock 内で走るため、無期限に待つと repo 全体の操作が止まる。
-fn probe_forward_subagent_text(claude_path: &str) -> bool {
+pub(crate) fn probe_flag(claude_path: &str, flag: &str) -> bool {
     const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
     let Ok(mut child) = std::process::Command::new(claude_path)
-        .args(["-p", "--forward-subagent-text"])
+        .args(["-p", flag])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -734,9 +770,7 @@ impl ClaudeHost {
             .arg("--include-partial-messages")
             .arg("--verbose");
 
-        if supports_forward_subagent_text(&claude_path) {
-            cmd.arg("--forward-subagent-text");
-        }
+        cmd.args(supported_cli_flags(&claude_path).args());
 
         cmd.args(permission_mode_args(config.permission_mode.as_deref()));
 
@@ -852,6 +886,8 @@ impl ClaudeHost {
         let pump_context = context.clone();
         let shells = RunningShells::default();
         let pump_shells = shells.clone();
+        let suggestions = PromptSuggestions::default();
+        let pump_suggestions = suggestions.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -894,12 +930,17 @@ impl ClaudeHost {
                     }
                     continue;
                 }
+                if let Some(text) = prompt_suggestion(&line) {
+                    pump_suggestions.offer(text);
+                    continue;
+                }
                 crate::usage::passive::observe_claude_line(&line);
                 let out = translator.ingest(&line);
                 // 配信済みだが tail に無い増分を replay が取りこぼさないよう、tail を broadcast より先に更新する。
                 fold_in_flight(&mut pump_in_flight.lock().expect("in_flight lock"), &out);
                 for mut event in out.events {
                     pump_shells.observe(&event);
+                    pump_suggestions.observe(&event);
                     if let ConversationEvent::SessionInit {
                         session_id,
                         command_docs,
@@ -958,6 +999,7 @@ impl ClaudeHost {
             pump_in_flight.lock().expect("in_flight lock").reset();
             pump_pending.lock().clear();
             pump_shells.clear();
+            pump_suggestions.close();
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
             // 通知を止めないよう 100ms で打ち切る（drain task は終了までログを読み続ける）。
             let _ =
@@ -995,6 +1037,7 @@ impl ClaudeHost {
             context,
             query_gate: Arc::default(),
             shells,
+            suggestions,
         };
         // 休眠中に VP で変えた名前を渡す。
         host.config_handle().spawn_title_sync();
@@ -1083,6 +1126,7 @@ impl ClaudeHost {
         images: &[ImageInput],
         is_synthetic: bool,
     ) -> anyhow::Result<()> {
+        self.suggestions.close();
         let json = user_message_json_with_images(prompt, images, is_synthetic);
         let mut stdin = self.stdin.lock().await;
         stdin.write_all(json.as_bytes()).await?;
@@ -1094,6 +1138,10 @@ impl ClaudeHost {
     /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。
     pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
         self.pending_permissions.events()
+    }
+
+    pub(crate) fn prompt_suggestions(&self) -> PromptSuggestions {
+        self.suggestions.clone()
     }
 
     pub(crate) fn shells(&self) -> &RunningShells {
@@ -1608,6 +1656,23 @@ mod tests {
     }
 
     #[test]
+    fn only_supported_flags_are_passed() {
+        let args = |forward_subagent_text, prompt_suggestions| {
+            CliFlags {
+                forward_subagent_text,
+                prompt_suggestions,
+            }
+            .args()
+        };
+        assert!(args(false, false).is_empty());
+        assert_eq!(args(false, true), ["--prompt-suggestions"]);
+        assert_eq!(
+            args(true, true),
+            ["--forward-subagent-text", "--prompt-suggestions"]
+        );
+    }
+
+    #[test]
     fn a_non_bypass_start_still_allows_switching_to_bypass() {
         assert_eq!(
             permission_mode_args(None),
@@ -2075,6 +2140,66 @@ mod tests {
             text.to_uppercase().contains("PONG"),
             "本文に PONG を含む: {text:?}"
         );
+    }
+
+    /// 実 CLI が出した候補が、送信で取り下げられるまで出ている。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、数 turn）"]
+    async fn real_cli_offers_a_prompt_suggestion() {
+        use std::time::Duration;
+
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let suggestions = host.prompt_suggestions();
+        let mut offers = suggestions.subscribe();
+        let mut offered = None;
+        // 会話の始めの turn には届かないので、届くまで数 turn 回す。
+        for prompt in [
+            "Create a.txt containing hello, then tell me in one sentence.",
+            "Now change it to world.",
+            "Now add a second line foo.",
+            "Read a.txt.",
+            "Delete the second line.",
+        ] {
+            let mut rx = host.subscribe();
+            host.submit(prompt).await.expect("submit");
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await.expect("event"),
+                    ConversationEvent::TurnCompleted { .. }
+                ) {}
+            })
+            .await
+            .expect("TurnCompleted");
+            let _ = tokio::time::timeout(Duration::from_secs(5), offers.changed()).await;
+            offers.mark_unchanged();
+            offered = suggestions.current();
+            if offered.is_some() {
+                break;
+            }
+        }
+        println!("offered: {offered:?}");
+        assert!(offered.is_some(), "候補が届かない");
+        host.submit("Reply with exactly: PONG")
+            .await
+            .expect("submit");
+        assert_eq!(suggestions.current(), None, "送信で取り下げる");
+        host.stop().await.ok();
     }
 
     #[tokio::test]

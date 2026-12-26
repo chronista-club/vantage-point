@@ -1252,6 +1252,11 @@ pub(crate) fn render_chat_view(
     {
         root = root.child(advice);
     }
+    if let Some(suggestion) =
+        super::prompt_suggestion::render_prompt_suggestion(shell, lane, session_key, &chat, cx)
+    {
+        root = root.child(suggestion);
+    }
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
     let sweep_band = super::engine_strip::render_composer_sweep_band(shell, lane, &chat, cx);

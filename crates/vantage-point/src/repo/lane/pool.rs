@@ -1196,6 +1196,31 @@ impl LanePool {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn prompt_suggestions_for_test(
+        &self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> crate::conversation::PromptSuggestions {
+        self.chat_engines[addr][&key]
+            .host
+            .prompt_suggestions()
+            .expect("Claude host")
+    }
+
+    /// 次の発話の候補を出し得る session（今出しているとは限らない）。
+    pub(crate) fn lane_prompt_suggestions(
+        &self,
+        addr: &LaneAddress,
+    ) -> Vec<(SessionKey, crate::conversation::PromptSuggestions)> {
+        self.chat_engines
+            .get(addr)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, slot)| Some((*key, slot.host.prompt_suggestions()?)))
+            .collect()
+    }
+
     /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
     pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
         if let Some(link) = self
@@ -1602,6 +1627,7 @@ impl LanePool {
                 host.take_replay_port(),
                 Some(std::sync::Arc::clone(&title_watcher)),
                 host.context_link(),
+                host.prompt_suggestions(),
             );
         // lane の代表 pid は focused session に紐づける（非 focused の spawn は sidebar を動かさない）。
         let pid = host.pid();

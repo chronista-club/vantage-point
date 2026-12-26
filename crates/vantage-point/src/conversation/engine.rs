@@ -270,6 +270,14 @@ impl ChatHost {
         }
     }
 
+    /// 次の発話の候補を出すのは Claude だけ。
+    pub(crate) fn prompt_suggestions(&self) -> Option<super::PromptSuggestions> {
+        match self {
+            ChatHost::Claude(h) => Some(h.prompt_suggestions()),
+            _ => None,
+        }
+    }
+
     pub fn session_init(&self) -> Option<ConversationEvent> {
         match self {
             ChatHost::Claude(h) => h.session_init(),

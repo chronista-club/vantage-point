@@ -1423,6 +1423,8 @@ pub struct ChatState {
     pub now_line: Option<String>,
     /// Claude の今だけの状態（状態行・背景の shell）。
     pub claude_live: super::claude_tasks::ClaudeLive,
+    /// Claude が出した次の発話の候補。出してよいかは [`Self::offered_suggestion`] が決める。
+    prompt_suggestion: Option<String>,
     pub replaying: bool,
     /// Monotonic counter incremented each time a bulk history load completes
     /// (`replay_end` or `codex_history`), used by the UI to snap to bottom
@@ -1773,6 +1775,7 @@ impl ChatState {
         if self.submission.is_some() {
             return false;
         }
+        self.prompt_suggestion = None;
         self.followup_flush_armed = false;
         self.codex_input_error = None;
         self.failed_codex_input = None;
@@ -1803,6 +1806,23 @@ impl ChatState {
         });
         self.bump_content_rev();
         true
+    }
+
+    /// 今出してよい候補。入力を始めたら隠し、消して空に戻せばまた出す。
+    #[must_use]
+    pub fn offered_suggestion(&self, draft_empty: bool) -> Option<&str> {
+        let between_turns = !self.is_streaming
+            && !self.replaying
+            && self.submission.is_none()
+            && !self.has_unanswered_prompt();
+        self.prompt_suggestion
+            .as_deref()
+            .filter(|_| draft_empty && between_turns)
+    }
+
+    /// 候補を取り出して閉じる（入力欄へ入れる時・✕ で閉じる時）。
+    pub fn take_prompt_suggestion(&mut self) -> Option<String> {
+        self.prompt_suggestion.take()
     }
 
     /// Append a follow-up message (with optional image attachments) to the post-turn queue.
@@ -2222,6 +2242,17 @@ impl ChatState {
                 }
                 return;
             }
+            // 会話の中身ではないので、content_rev も応答中の表示も動かさない。
+            "prompt_suggestion" => {
+                self.prompt_suggestion = ev
+                    .get("suggestion")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .filter(|_| !self.is_streaming && !self.replaying && self.submission.is_none())
+                    .map(str::to_string);
+                return;
+            }
             "mcp_status" => {
                 if let (Some(server), Some(status)) = (
                     ev.get("server").and_then(Value::as_str),
@@ -2237,6 +2268,9 @@ impl ChatState {
 
         self.last_event = Some(kind.to_string());
         self.bump_content_rev();
+        if withdraws_prompt_suggestion(kind) {
+            self.prompt_suggestion = None;
+        }
 
         match kind {
             "codex_history" => self.fold_codex_history(ev),
@@ -3182,6 +3216,23 @@ impl ChatState {
     }
 }
 
+/// 会話が先へ進んだので、前の turn の後に出た候補はもう合わない。
+fn withdraws_prompt_suggestion(kind: &str) -> bool {
+    matches!(
+        kind,
+        "user_message"
+            | "message_chunk"
+            | "thought_chunk"
+            | "tool_call"
+            | "question"
+            | "permission_request"
+            | "turn_completed"
+            | "error"
+            | "engine_exited"
+            | "replay_start"
+    )
+}
+
 fn pick_text(ev: &Value, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(s) = ev.get(*key).and_then(Value::as_str) {
@@ -4122,6 +4173,85 @@ mod tests {
         assert!(!state.replaying);
         assert!(!state.is_streaming);
         assert_eq!(state.items.len(), 2);
+    }
+
+    fn suggested() -> ChatState {
+        let mut st = ChatState::new();
+        for ev in [
+            json!({"kind":"message_chunk","text":"done"}),
+            json!({"kind":"turn_completed"}),
+            json!({"kind":"prompt_suggestion","suggestion":" run the tests "}),
+        ] {
+            st.fold_event(&ev);
+        }
+        st
+    }
+
+    #[test]
+    fn suggestion_is_offered_after_the_turn_only_while_the_draft_is_empty() {
+        let mut st = suggested();
+        assert_eq!(st.offered_suggestion(true), Some("run the tests"));
+        assert_eq!(st.offered_suggestion(false), None, "打ち始めたら隠す");
+        let (rev, items) = (st.content_rev, st.items.len());
+        st.fold_event(&json!({"kind":"prompt_suggestion","suggestion":"again"}));
+        assert_eq!((st.content_rev, st.items.len()), (rev, items));
+        assert!(!st.is_streaming);
+        assert_eq!(st.last_event.as_deref(), Some("turn_completed"));
+        assert_eq!(st.take_prompt_suggestion().as_deref(), Some("again"));
+        assert_eq!(st.offered_suggestion(true), None, "使うか閉じたら出さない");
+    }
+
+    #[test]
+    fn suggestion_is_ignored_when_blank_or_not_between_turns() {
+        for before in [
+            json!({"kind":"replay_start"}),
+            json!({"kind":"message_chunk","text":"応答中"}),
+        ] {
+            let mut st = ChatState::new();
+            st.fold_event(&before);
+            st.fold_event(&json!({"kind":"prompt_suggestion","suggestion":"old"}));
+            st.fold_event(&json!({"kind":"replay_end","in_flight":false}));
+            assert_eq!(st.offered_suggestion(true), None, "{before}");
+        }
+        let mut st = suggested();
+        st.fold_event(&json!({"kind":"prompt_suggestion","suggestion":"  "}));
+        assert_eq!(st.offered_suggestion(true), None);
+
+        let mut sending = suggested();
+        sending.begin_submission("r".into(), "hi".into(), Vec::new(), false);
+        sending.fold_event(&json!({"kind":"prompt_suggestion","suggestion":"late"}));
+        sending.fold_event(&json!({"kind":"submit_result","request_id":"r"}));
+        assert_eq!(sending.offered_suggestion(true), None);
+    }
+
+    #[test]
+    fn suggestion_is_withdrawn_when_the_conversation_moves_on() {
+        for next in [
+            json!({"kind":"prompt_suggestion","suggestion":null}),
+            json!({"kind":"user_message","text":"別の client から"}),
+            json!({"kind":"message_chunk","text":"a"}),
+            json!({"kind":"thought_chunk","text":"a"}),
+            json!({"kind":"tool_call","id":"t","name":"Bash","input":{}}),
+            json!({"kind":"question","request_id":"q","questions":[]}),
+            json!({"kind":"permission_request","request_id":"p","tool_name":"Bash"}),
+            json!({"kind":"turn_completed"}),
+            json!({"kind":"error","message":"x"}),
+            json!({"kind":"engine_exited","message":"x"}),
+            json!({"kind":"replay_start"}),
+        ] {
+            let mut st = suggested();
+            st.fold_event(&next);
+            // 後ろに別の event を足さない（それ自体が候補を消すと、`next` の故障が隠れる）。
+            assert_eq!(st.take_prompt_suggestion(), None, "{next}");
+        }
+        let mut st = suggested();
+        st.fold_event(&json!({"kind":"notice","message":"n"}));
+        // model の変更は turn の外でも `session_init` を配り直す。
+        st.fold_event(&json!({"kind":"session_init","session_id":"s","model":"m"}));
+        st.fold_event(&json!({"kind":"context_usage","context_tokens":1,"context_window":2}));
+        assert!(st.offered_suggestion(true).is_some());
+        assert!(st.begin_submission("r".into(), "hi".into(), Vec::new(), false));
+        assert_eq!(st.take_prompt_suggestion(), None);
     }
 
     #[test]

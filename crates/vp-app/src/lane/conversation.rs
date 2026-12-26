@@ -38,7 +38,14 @@ pub(crate) fn interrupt_undelivered_event(reason: &str) -> serde_json::Value {
 }
 
 /// `pane` envelope の event。外側に添えられた Context の内訳を event の中へ移す。
+/// 次の発話の候補は会話の event ではなく単独の message で届くので、同じ形に直す。
 fn pane_event(payload: &serde_json::Value) -> Option<serde_json::Value> {
+    if payload["type"] == "prompt_suggestion" {
+        return Some(serde_json::json!({
+            "kind": "prompt_suggestion",
+            "suggestion": payload["suggestion"],
+        }));
+    }
     let mut event = payload.get("event")?.clone();
     if let (Some(fields), Some(breakdown)) =
         (event.as_object_mut(), payload.get("context_breakdown"))
@@ -278,6 +285,19 @@ mod tests {
             Some(plain)
         );
         assert_eq!(pane_event(&serde_json::json!({"session": 1})), None);
+    }
+
+    #[test]
+    fn pane_event_reads_the_prompt_suggestion_and_its_withdrawal() {
+        for suggestion in [serde_json::json!("run tests"), serde_json::Value::Null] {
+            assert_eq!(
+                pane_event(&serde_json::json!({
+                    "type": "prompt_suggestion", "lane": "vp/lane/lead", "session": 2,
+                    "suggestion": suggestion.clone(),
+                })),
+                Some(serde_json::json!({"kind": "prompt_suggestion", "suggestion": suggestion}))
+            );
+        }
     }
 
     #[test]
