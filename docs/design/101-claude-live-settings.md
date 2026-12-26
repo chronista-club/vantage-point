@@ -1,8 +1,8 @@
-# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP・状態と背景 Bash
+# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP・状態と背景 Bash・次の発話の候補
 
 > **Status**: Draft
 > **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`、`mem_1Ci62rUYVfY2SnLLxUaKfJ`、`mem_1Ci62rZQwNYKNzB2GSXaXG`
-> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/conversation/claude_shells.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `claude_tasks.rs` / `mcp_panel.rs` / `slash.rs` / `engine_strip.rs`）
+> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/conversation/claude_shells.rs`、`crates/vantage-point/src/conversation/claude_suggestion.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `claude_tasks.rs` / `mcp_panel.rs` / `prompt_suggestion.rs` / `slash.rs` / `engine_strip.rs`）
 
 ## Abstract
 
@@ -197,6 +197,25 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   daemon が落ちて process だけが残った時に、subagent などを待ち続けないよう 600000（10 分）を明示する。利用者が daemon の
   環境で決めた値は変えない。
 
+### 11. 次の発話の候補
+
+`--prompt-suggestions` を付けると、turn の後に `{"type":"prompt_suggestion","suggestion":<string>,"uuid":…,"session_id":…}` が届く。
+
+| 観点 | 実測（2.1.355） |
+|---|---|
+| 届く時 | `result` の約 0.9〜1.3 秒後。**毎 turn ではない**（新しい会話の 1〜2 turn 目には届かなかった） |
+| 生成中に次の発話を送る | 前の turn の候補は届かず、次の turn の後に新しい候補が届いた |
+| 未対応の CLI | 知らない option として起動に失敗する。host の起動時に一度だけ調べ、対応する時だけ渡す |
+
+- **運び方**: 共有語彙（`vendor/agent-chat`）には足さず、`RepoMessage::PromptSuggestion` で会話と同じ topic に流す。
+  `suggestion` の `null` は取り下げ。`event` を持たないので、知らない client は読み飛ばす。会話の活動・進捗・turn の状態・
+  replay log には触れない。
+- **受ける時**: host は、turn が終わってから次が始まるまでに届いた候補だけを受ける。発話の送信（別の client や wire の注入も
+  含む）、CLI が自分から始めた turn、engine の終了、restart / reset で取り下げる。
+- **開き直し**: 配り直さない（`ReplayStart` で消えたままになる）。
+- **表示**: Composer の上に 1 行のチップを出す。押すと入力欄に入るだけで、送信はしない。応答中・入力や添付がある間・
+  未回答のカードがある間は隠す。`ChatState` が session ごとに持つので、別の session には出ない。
+
 ## やってはいけない
 
 - `EngineKind::Claude` にモデルや effort の固定候補表を復活させない。
@@ -216,3 +235,4 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - 2026-12-24: §4 Context メーターと内訳を追加（`mem_1Ci62rQRBrARyuDGPAE4Ug`、2.1.355 で応答を実測）。GUI での表示は実機確認待ち。
 - 2026-12-24: §5〜§8 入力補完・output style・MCP を追加（`mem_1Ci62rUYVfY2SnLLxUaKfJ`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
 - 2026-12-25: §9 状態と turn の結果、§10 背景 Bash を追加（`mem_1Ci62rZQwNYKNzB2GSXaXG`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
+- 2026-12-26: §11 次の発話の候補を追加（`mem_1CiPgSyeGvQLB3zLcTHupw`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。

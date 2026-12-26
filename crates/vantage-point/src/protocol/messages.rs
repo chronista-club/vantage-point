@@ -105,6 +105,14 @@ pub enum RepoMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         context_breakdown: Vec<crate::conversation::ContextCategory>,
     },
+    /// Claude が出した次の発話の候補。`None` は取り下げ。共有語彙（event）に無い Claude 固有の値で、
+    /// `event` を持たないので、知らない client は読み飛ばす。
+    PromptSuggestion {
+        lane: String,
+        #[serde(default = "default_session_key")]
+        session: u32,
+        suggestion: Option<String>,
+    },
     SwitchLane {
         lane: String,
     },

@@ -98,7 +98,8 @@ impl TopicRouter {
             RepoMessage::LaneTerminalOutput { lane, .. } => {
                 format!("repo/terminal/data/{}/out", Self::terminal_lane_key(lane))
             }
-            RepoMessage::ConversationEvent { lane, .. } => {
+            RepoMessage::ConversationEvent { lane, .. }
+            | RepoMessage::PromptSuggestion { lane, .. } => {
                 format!(
                     "repo/conversation/data/{}/event",
                     Self::terminal_lane_key(lane)

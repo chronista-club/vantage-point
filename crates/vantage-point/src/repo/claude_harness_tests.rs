@@ -511,6 +511,7 @@ async fn start_with_feed(rig: &Rig) -> ContextFeed {
             None,
             None,
             Some(host.context_link()),
+            Some(host.prompt_suggestions()),
         );
     rig.attach(host, pump).await;
     ContextFeed(rx)
@@ -925,6 +926,115 @@ async fn dropping_the_engine_closes_its_shells_on_the_client() {
         feed.0.try_recv().is_err(),
         "終わっていた shell は閉じ直さない"
     );
+}
+
+fn suggested(text: &str) -> Value {
+    json!({"type": "prompt_suggestion", "suggestion": text, "uuid": "u", "session_id": "s"})
+}
+
+fn turn_result() -> Value {
+    json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "s"})
+}
+
+/// GUI に渡る JSON で、次の候補（取り下げは null）を待つ。
+async fn next_suggestion(feed: &mut ContextFeed) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, message) = feed.0.recv().await.expect("router");
+            let message = serde_json::to_value(message).unwrap();
+            if message["type"] == "prompt_suggestion" {
+                assert_eq!(message["session"], 1);
+                assert!(message.get("event").is_none(), "会話の event に見せない");
+                return message["suggestion"].clone();
+            }
+        }
+    })
+    .await
+    .expect("prompt_suggestion が届かない")
+}
+
+fn assert_no_suggestion(feed: &mut ContextFeed) {
+    while let Ok((_, message)) = feed.0.try_recv() {
+        let message = serde_json::to_value(message).unwrap();
+        assert_ne!(message["type"], "prompt_suggestion", "{message}");
+    }
+}
+
+#[tokio::test]
+async fn prompt_suggestion_reaches_the_client_and_is_withdrawn_on_submit() {
+    let rig = Rig::new("suggest").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(
+        &rig,
+        &[turn_result(), suggested("  "), suggested("run tests")],
+    )
+    .await;
+    assert_eq!(next_suggestion(&mut feed).await, "run tests");
+
+    // 送信で取り下げ、行き違いで届いた前の turn の候補は配らない。
+    emit_frames(&rig, &[suggested("late")]).await;
+    assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+    rig.settle().await;
+    assert_no_suggestion(&mut feed);
+}
+
+/// 開き直した GUI に、前の候補を配り直さない。
+#[tokio::test]
+async fn prompt_suggestion_is_not_replayed() {
+    let rig = Rig::new("suggest-replay").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(&rig, &[turn_result(), suggested("old")]).await;
+    assert_eq!(next_suggestion(&mut feed).await, "old");
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    rig.settle().await;
+    assert_no_suggestion(&mut feed);
+}
+
+/// restart / reset は pump ごと落とすので、候補も個別に取り下げる。
+#[tokio::test]
+async fn dropping_the_engine_withdraws_the_prompt_suggestion() {
+    let rig = Rig::new("suggest-drop").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(&rig, &[turn_result(), suggested("next")]).await;
+    assert_eq!(next_suggestion(&mut feed).await, "next");
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |_| ()).await;
+    assert_no_suggestion(&mut feed);
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+}
+
+/// 知らない option を渡すと CLI は起動しないので、対応する CLI にだけ渡す。
+#[tokio::test]
+async fn unknown_option_is_told_apart_from_other_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, stderr, supported) in [
+        ("old", "error: unknown option '--prompt-suggestions'", false),
+        (
+            "new",
+            "Error: --prompt-suggestions requires --print and --output-format=stream-json",
+            true,
+        ),
+    ] {
+        let script = dir.path().join(name);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"{stderr}\" >&2\nexit 1\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            crate::conversation::host::probe_flag(
+                &script.to_string_lossy(),
+                "--prompt-suggestions"
+            ),
+            supported,
+            "{name}"
+        );
+    }
 }
 
 /// 無音の背景 Bash が走る engine を寝かせると、その Bash の結果が失われる。

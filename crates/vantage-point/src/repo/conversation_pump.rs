@@ -91,6 +91,7 @@ pub fn spawn_recovering_conversation_pump(
         replay,
         None,
         None,
+        None,
     )
 }
 
@@ -108,6 +109,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     mut replay: Option<ReplayPort>,
     title_watcher: Option<Arc<SessionTitleHandle>>,
     context: Option<crate::conversation::ContextLink>,
+    suggestions: Option<crate::conversation::PromptSuggestions>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     tokio::spawn(async move {
@@ -115,6 +117,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
         let mut replaying = false;
         let mut attaching: Option<AttachFuture> = None;
         let mut answered = replay.as_mut().and_then(|port| port.answered.take());
+        let mut suggestions = suggestions.map(|s| s.subscribe());
         // 控えを配り直す engine（ACP）の未回答カード。Claude は host が持つ。
         let mut cards = replay.is_some().then(OpenCards::default);
         loop {
@@ -128,6 +131,17 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                         cards.answered.insert(request_id.clone());
                     }
                     Ok(ConversationEvent::PermissionCancelled { request_id })
+                }
+                // 会話の活動ではないので、活動時刻・進捗・turn の状態・控えには触れない。
+                suggestion = next_suggestion(&mut suggestions) => {
+                    topic_router
+                        .route(RepoMessage::PromptSuggestion {
+                            lane: lane.clone(),
+                            session,
+                            suggestion,
+                        })
+                        .await;
+                    continue;
                 }
                 request = next_replay_request(&mut replay), if attaching.is_none() => {
                     match (request, replay.as_mut()) {
@@ -335,6 +349,20 @@ async fn next_answered(
     {
         return request_id;
     }
+    std::future::pending().await
+}
+
+/// 候補が変わるたびに今の値を返す（`None` は取り下げ）。
+async fn next_suggestion(
+    suggestions: &mut Option<tokio::sync::watch::Receiver<crate::conversation::Offer>>,
+) -> Option<String> {
+    if let Some(rx) = suggestions
+        && rx.changed().await.is_ok()
+    {
+        return rx.borrow_and_update().text();
+    }
+    // host が終わった。以後は待たない（`changed` は閉じた後すぐ返り続ける）。
+    *suggestions = None;
     std::future::pending().await
 }
 
@@ -1911,6 +1939,7 @@ mod tests {
             None,
             None,
             Some(watcher),
+            None,
             None,
         );
 

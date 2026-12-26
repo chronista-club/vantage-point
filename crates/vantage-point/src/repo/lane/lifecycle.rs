@@ -977,21 +977,33 @@ pub async fn reset_lane_orchestrated(
     converge_lane(state, addr).await
 }
 
-/// engine を落とし、一緒に終わった shell を client で閉じる。
+/// engine を落とし、一緒に終わった shell と、出していた次の発話の候補を client で閉じる。
 /// 意図して落とすと pump も止まるので、`EngineExited` は client に届かない。
 pub(crate) async fn drop_closing_shells<T>(
     state: &RepoState,
     addr: &LaneAddress,
     drop_engines: impl FnOnce(&mut super::LanePool) -> T,
 ) -> T {
-    let (result, ended) = {
+    let (result, ended, withdrawn) = {
         let mut pool = state.lane_pool.write().await;
         let mut ended = pool.lane_running_shells(addr);
+        let mut withdrawn = pool.lane_suggesting_sessions(addr);
         let result = drop_engines(&mut pool);
         let alive = pool.lane_running_shells(addr);
         ended.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
-        (result, ended)
+        withdrawn.retain(|key| !alive.iter().any(|(k, _)| k == key));
+        (result, ended, withdrawn)
     };
+    for session in withdrawn {
+        state
+            .topic_router
+            .route(crate::protocol::RepoMessage::PromptSuggestion {
+                lane: addr.canonical(),
+                session,
+                suggestion: None,
+            })
+            .await;
+    }
     for (session, shells) in ended {
         for event in shells {
             state
