@@ -11718,6 +11718,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "uuid",
  "vp-bokka",
  "vp-chains",
  "vp-local-urls",

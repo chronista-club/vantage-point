@@ -977,22 +977,24 @@ pub async fn reset_lane_orchestrated(
     converge_lane(state, addr).await
 }
 
-/// engine を落とし、一緒に終わった shell と、出していた次の発話の候補を client で閉じる。
+/// engine を落とし、一緒に終わった shell と、出していた次の発話の候補と、待っていた発話を client で閉じる。
 /// 意図して落とすと pump も止まるので、`EngineExited` は client に届かない。
 pub(crate) async fn drop_closing_shells<T>(
     state: &RepoState,
     addr: &LaneAddress,
     drop_engines: impl FnOnce(&mut super::LanePool) -> T,
 ) -> T {
-    let (result, ended, withdrawn) = {
+    let (result, ended, withdrawn, queues) = {
         let mut pool = state.lane_pool.write().await;
         let mut ended = pool.lane_running_shells(addr);
         let mut withdrawn = pool.lane_prompt_suggestions(addr);
+        let mut queues = pool.lane_send_queues(addr);
         let result = drop_engines(&mut pool);
         let alive = pool.lane_running_shells(addr);
         ended.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
         withdrawn.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
-        (result, ended, withdrawn)
+        queues.retain(|(key, _)| !alive.iter().any(|(k, _)| k == key));
+        (result, ended, withdrawn, queues)
     };
     // 落としている間に届いた候補も残さないよう、出していたかを問わず取り下げる。
     for (session, suggestions) in withdrawn {
@@ -1002,6 +1004,16 @@ pub(crate) async fn drop_closing_shells<T>(
             &addr.canonical(),
             session,
             &suggestions,
+        )
+        .await;
+    }
+    for (session, queue) in queues {
+        queue.clear();
+        crate::repo::conversation_pump::deliver_send_queue(
+            &state.topic_router,
+            &addr.canonical(),
+            session,
+            &queue,
         )
         .await;
     }

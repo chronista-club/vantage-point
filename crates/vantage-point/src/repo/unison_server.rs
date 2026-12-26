@@ -95,6 +95,9 @@ pub(crate) async fn dispatch_repo_method(
         "conversation_mcp_toggle" => claude_control_ops::handle_mcp_toggle(state, payload).await,
         "conversation_task_output" => claude_control_ops::handle_task_output(state, payload).await,
         "conversation_task_stop" => claude_control_ops::handle_task_stop(state, payload).await,
+        "conversation_cancel_queued" => {
+            claude_control_ops::handle_cancel_queued(state, payload).await
+        }
         "conversation_session_list" => {
             conversation_ops::handle_conversation_session_list(state, payload).await
         }

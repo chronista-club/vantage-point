@@ -20,6 +20,7 @@ const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$*" in *--input-format*) ;; *) exit 1 ;; esac
 printf '%s' "$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" > '@DIR@/bg-ceiling'
 frame() { printf '{"type":"system","subtype":"session_title_changed","title":"%s","session_id":"s"}\n' "$1"; }
+lifecycle() { printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s","uuid":"x","session_id":"s"}\n' "$1" "$2"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '@DIR@/stdin.log'
   rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -63,6 +64,16 @@ while IFS= read -r line; do
       printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Server not found: nope"}}\n' "$rid" ;;
     *'"subtype":"mcp_reconnect"'*|*'"subtype":"mcp_toggle"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'"subtype":"cancel_async_message"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"message_uuid":"\([^"]*\)".*/\1/p')
+      if [ -f '@DIR@/too-late' ]; then
+        lifecycle "$id" started; done=false
+      else
+        lifecycle "$id" cancelled; done=true
+      fi
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"cancelled":%s}}}\n' "$rid" "$done" ;;
+    *'wait in line'*)
+      lifecycle "$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')" queued ;;
     *'"text":"add-command"'*)
       printf '{"type":"system","subtype":"commands_changed","commands":[{"name":"clear"},{"name":"late","description":"new"}],"session_id":"s"}\n' ;;
     *'"text":"turn"'*)
@@ -150,7 +161,7 @@ impl Rig {
                 &self.addr,
                 1,
                 ChatEngineSlot {
-                    host: ChatHost::Claude(host),
+                    host: ChatHost::Claude(Box::new(host)),
                     pump,
                     // 0 は「活動未観測」で、寝かせる対象にならない。
                     last_event_at: Arc::new(1.into()),
@@ -512,6 +523,7 @@ async fn start_with_feed(rig: &Rig) -> ContextFeed {
             None,
             Some(host.context_link()),
             Some(host.prompt_suggestions()),
+            host.send_queue(),
         );
     rig.attach(host, pump).await;
     ContextFeed(rx)
@@ -1068,6 +1080,191 @@ async fn the_withdrawal_waits_for_a_delivery_in_progress() {
     drop(delivering);
     assert_eq!(next_suggestion(&mut feed).await, Value::Null);
     dropping.await.unwrap();
+}
+
+const FIRST: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d11";
+const SECOND: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d12";
+
+/// GUI に渡る JSON で、次の待ち行列（待っている id と、取り消した id）を待つ。
+async fn next_queue(feed: &mut ContextFeed) -> (Vec<Value>, Vec<Value>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, message) = feed.0.recv().await.expect("router");
+            let message = serde_json::to_value(message).unwrap();
+            if message["type"] == "claude_send_queue" {
+                assert_eq!(message["session"], 1);
+                assert!(message.get("event").is_none(), "会話の event に見せない");
+                return (
+                    message["queued"].as_array().unwrap().clone(),
+                    message["withdrawn"].as_array().unwrap().clone(),
+                );
+            }
+        }
+    })
+    .await
+    .expect("claude_send_queue が届かない")
+}
+
+async fn send_waiting(rig: &Rig, id: &str) {
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": "wait in line", "client_user_message_id": id}),
+    )
+    .await;
+}
+
+fn waiting(id: &str) -> Value {
+    json!({"id": id, "text": "wait in line", "image_count": 0})
+}
+
+#[tokio::test]
+async fn a_queued_message_can_be_cancelled_until_claude_takes_it() {
+    let rig = Rig::new("queue").await;
+    let mut feed = start_with_feed(&rig).await;
+    let cancel = |id: &str| json!({"session": 1, "message_id": id});
+    send_waiting(&rig, FIRST).await;
+    assert_eq!(next_queue(&mut feed).await, (vec![waiting(FIRST)], vec![]));
+    assert_eq!(rig.users()[0]["uuid"], FIRST, "client の id をそのまま渡す");
+
+    let result = rig.call("conversation_cancel_queued", cancel(FIRST)).await;
+    assert_eq!(result, json!({"cancelled": true}));
+    assert_eq!(next_queue(&mut feed).await, (vec![], vec![json!(FIRST)]));
+
+    send_waiting(&rig, SECOND).await;
+    assert_eq!(next_queue(&mut feed).await.0, [waiting(SECOND)]);
+    std::fs::write(rig.dir.join("too-late"), "").unwrap();
+    let result = rig.call("conversation_cancel_queued", cancel(SECOND)).await;
+    assert_eq!(result, json!({"cancelled": false}));
+    assert_eq!(
+        next_queue(&mut feed).await,
+        (vec![], vec![json!(FIRST)]),
+        "渡った発話は取り消しに数えない"
+    );
+    assert!(
+        rig.try_call("conversation_cancel_queued", json!({"session": 1}))
+            .await
+            .is_err()
+    );
+}
+
+/// 開き直した GUI は、送った発話の控えを持たない。
+#[tokio::test]
+async fn queued_messages_are_redelivered_after_replay_and_closed_with_the_engine() {
+    let rig = Rig::new("queue-replay").await;
+    let mut feed = start_with_feed(&rig).await;
+    send_waiting(&rig, FIRST).await;
+    assert_eq!(next_queue(&mut feed).await.0, [waiting(FIRST)]);
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    assert_eq!(next_queue(&mut feed).await.0, [waiting(FIRST)]);
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    assert_eq!(
+        next_queue(&mut feed).await,
+        (vec![], vec![]),
+        "engine と一緒に終わった発話は取り消しではない"
+    );
+}
+
+/// 順番を待つ間に進んだ状態を配る。先に読んでおくと、古い一覧が最後に届く。
+#[tokio::test]
+async fn a_queue_delivery_reads_the_list_after_its_turn_comes() {
+    let rig = Rig::new("queue-order").await;
+    let mut feed = start_with_feed(&rig).await;
+    let queue = rig.state.lane_pool.read().await.lane_send_queues(&rig.addr)[0]
+        .1
+        .clone();
+    let delivering = queue.delivery().await;
+    send_waiting(&rig, FIRST).await;
+    rig.settle().await;
+    queue.observe_line(
+        &json!({"type": "command_lifecycle", "command_uuid": FIRST, "state": "cancelled"})
+            .to_string(),
+    );
+    drop(delivering);
+    assert_eq!(next_queue(&mut feed).await, (vec![], vec![json!(FIRST)]));
+}
+
+/// 一覧の本文は「編集」で入力欄へ戻るので、VP の前置きを含まず、人が書いたタグは削らない。
+#[tokio::test]
+async fn the_listed_text_is_exactly_what_was_typed() {
+    let rig = Rig::new("queue-text").await;
+    *rig.state.wire_unread_override.lock().unwrap() =
+        Some(Arc::new(|_| Box::pin(async { (2, None) })));
+    let mut feed = start_with_feed(&rig).await;
+    let typed = "wait in line: <system-reminder> の扱い";
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": typed, "client_user_message_id": FIRST}),
+    )
+    .await;
+    assert_eq!(next_queue(&mut feed).await.0[0]["text"], typed);
+    let sent = rig.users()[0]["message"]["content"][0]["text"].clone();
+    assert!(sent.as_str().unwrap().contains("[VP wire]"), "{sent}");
+}
+
+/// VP の自動注入を、人が取り消せる発話として見せない。
+#[tokio::test]
+async fn injected_messages_are_not_listed_as_queued() {
+    let rig = Rig::new("queue-synthetic").await;
+    rig.start().await;
+    crate::repo::conversation_ops::ensure_and_submit_chat(
+        &rig.state,
+        "nudge",
+        &rig.addr.canonical(),
+        Some(1),
+        "wait in line",
+        Default::default(),
+        crate::conversation::SubmitOrigin::Synthetic,
+    )
+    .await
+    .unwrap();
+    rig.until("発話", |r| !r.users().is_empty()).await;
+    rig.settle().await;
+    assert!(rig.users()[0]["uuid"].is_string());
+    let queues = rig.state.lane_pool.read().await.lane_send_queues(&rig.addr);
+    assert!(queues[0].1.snapshot().queued.is_empty());
+}
+
+/// エコーを transcript の commit と数えると、生成中の本文が replay から落ちる。
+#[tokio::test]
+async fn an_echo_keeps_the_reply_in_progress_for_replay() {
+    use crate::conversation::ConversationEvent as E;
+    let rig = Rig::new("queue-echo").await;
+    let host = rig.spawn_host();
+    let mut events = host.subscribe();
+    let delta = |text: &str| {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}})
+    };
+    let frames = [
+        json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}}),
+        delta("one"),
+        json!({"type": "user", "uuid": FIRST, "isReplay": true, "parent_tool_use_id": null,
+            "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user"}]}}),
+        delta("two"),
+    ];
+    let lines: String = frames.iter().map(|f| format!("{f}\n")).collect();
+    std::fs::write(rig.dir.join("turn.jsonl"), lines).unwrap();
+    host.submit("turn").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                E::UserMessage { text } => panic!("二重表示になる: {text}"),
+                E::MessageChunk { text } if text == "two" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("本文が届かない");
+    assert_eq!(
+        host.in_flight().tail,
+        ["one", "two"].map(|t| E::MessageChunk { text: t.into() })
+    );
 }
 
 /// 知らない option を渡すと CLI は起動しないので、対応する CLI にだけ渡す。

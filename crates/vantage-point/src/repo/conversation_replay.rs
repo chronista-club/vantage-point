@@ -234,6 +234,7 @@ async fn replay_once(
         route_conversation(state, lane, resolved.key, events).await;
         route_pending_interactions(state, addr, lane, resolved.key).await;
         route_running_shells(state, addr, lane, resolved.key).await;
+        route_send_queue(state, addr, lane, resolved.key).await;
         // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
         state
             .lane_pool
@@ -274,6 +275,7 @@ async fn replay_once(
     route_conversation(state, lane, resolved.key, events).await;
     route_pending_interactions(state, addr, lane, resolved.key).await;
     route_running_shells(state, addr, lane, resolved.key).await;
+    route_send_queue(state, addr, lane, resolved.key).await;
     // transcript に無い Context の値は host に取り直させる。`ReplayStart` が内訳を消すので、列を流し終えてから頼む。
     state
         .lane_pool
@@ -432,6 +434,20 @@ async fn route_running_shells(
         .await
         .chat_running_shells(addr, session);
     route_conversation(state, lane, session, shells).await;
+}
+
+/// Claude の中で待っている発話は transcript に載らないので、`ReplayStart` で一覧を消した client に配り直す。
+async fn route_send_queue(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+) {
+    let queues = state.lane_pool.read().await.lane_send_queues(addr);
+    for (_, queue) in queues.iter().filter(|(key, _)| *key == session) {
+        super::conversation_pump::deliver_send_queue(&state.topic_router, lane, session, queue)
+            .await;
+    }
 }
 
 /// `sent` のうち、もう待っていない要求を閉じる event。

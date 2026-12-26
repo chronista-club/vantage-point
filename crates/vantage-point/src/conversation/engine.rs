@@ -202,15 +202,22 @@ impl Drop for ChatEngineSlot {
 /// chat engine へ渡す発話の出どころ。呼び手に必ず選ばせ、自動注入が人の発話に紛れるのを防ぐ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmitOrigin<'a> {
-    /// 人が Composer から送った発話。`client_id` は Codex が履歴との突き合わせに使う。
-    Human { client_id: Option<&'a str> },
+    /// 人が Composer から送った発話。`client_id` は Codex が履歴との突き合わせに、Claude が発話の `uuid` に使う。
+    /// `typed` は VP が前置きを足す前の本文（足していなければ `None`）。
+    Human {
+        client_id: Option<&'a str>,
+        typed: Option<&'a str>,
+    },
     /// wire 配送・nudge など、VP が代理で流し込む発話。
     Synthetic,
 }
 
 impl<'a> SubmitOrigin<'a> {
     #[cfg(test)]
-    pub(crate) const HUMAN: Self = Self::Human { client_id: None };
+    pub(crate) const HUMAN: Self = Self::Human {
+        client_id: None,
+        typed: None,
+    };
 
     pub fn is_synthetic(self) -> bool {
         matches!(self, Self::Synthetic)
@@ -218,14 +225,21 @@ impl<'a> SubmitOrigin<'a> {
 
     pub fn client_id(self) -> Option<&'a str> {
         match self {
-            Self::Human { client_id } => client_id,
+            Self::Human { client_id, .. } => client_id,
+            Self::Synthetic => None,
+        }
+    }
+
+    pub fn typed(self) -> Option<&'a str> {
+        match self {
+            Self::Human { typed, .. } => typed,
             Self::Synthetic => None,
         }
     }
 }
 
 pub enum ChatHost {
-    Claude(ClaudeHost),
+    Claude(Box<ClaudeHost>),
     Codex(CodexAgentHost),
     Grok(AcpAgentHost),
     OpenCode(AcpAgentHost),
@@ -274,6 +288,14 @@ impl ChatHost {
     pub(crate) fn prompt_suggestions(&self) -> Option<super::PromptSuggestions> {
         match self {
             ChatHost::Claude(h) => Some(h.prompt_suggestions()),
+            _ => None,
+        }
+    }
+
+    /// 送った発話の行方が分かるのは、対応する Claude の CLI だけ。
+    pub(crate) fn send_queue(&self) -> Option<super::SendQueue> {
+        match self {
+            ChatHost::Claude(h) => h.send_queue(),
             _ => None,
         }
     }
@@ -426,10 +448,7 @@ impl ChatHost {
         );
         match self {
             ChatHost::Agy(h) if !files.is_empty() => h.submit_with_files(prompt, images, files),
-            ChatHost::Claude(h) => {
-                h.submit_with_images(prompt, images, origin.is_synthetic())
-                    .await
-            }
+            ChatHost::Claude(h) => h.submit_with_images(prompt, images, origin).await,
             ChatHost::Codex(h) => {
                 h.submit_images_with_activity(prompt, images, None, None)
                     .await

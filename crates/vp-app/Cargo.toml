@@ -78,6 +78,8 @@ toml = "1.1"
 club-kdl = { workspace = true }
 dirs = "6"
 sha2 = "0.11"
+# Claude へ送る発話の id（CLI の `uuid` として使う）
+uuid = { version = "1", features = ["v4"] }
 # `.drawio`（`<mxfile>`）のページ抽出。DTD を拒否して外部エンティティを解決しない
 roxmltree = "0.21"
 # source_path の正規化（Windows で `\\?\` verbatim prefix を付けない）
