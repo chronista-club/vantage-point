@@ -87,6 +87,22 @@ pub(crate) enum RevealAlign {
     Center,
 }
 
+impl RevealAlign {
+    /// この寄せ方でのスクロール量（calculation）。動かさなくてよければ `None`。
+    fn scroll_offset(
+        self,
+        viewport: VSpan,
+        item: VSpan,
+        offset_y: f32,
+        max_offset_y: f32,
+    ) -> Option<f32> {
+        match self {
+            Self::Edge => reveal_scroll_offset(viewport, item, offset_y, max_offset_y),
+            Self::Center => center_scroll_offset(viewport, item, offset_y, max_offset_y),
+        }
+    }
+}
+
 /// 選択が移った先の行へ寄せる予約。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingReveal {
@@ -4043,11 +4059,7 @@ fn apply_pending_processings_reveal(
         bottom: row.span.bottom - dy,
     };
     let offset = scroll.offset();
-    let scroll_offset = match align {
-        RevealAlign::Edge => reveal_scroll_offset,
-        RevealAlign::Center => center_scroll_offset,
-    };
-    if let Some(y) = scroll_offset(
+    if let Some(y) = align.scroll_offset(
         VSpan {
             top: viewport.top().as_f32(),
             bottom: viewport.bottom().as_f32(),
@@ -6082,6 +6094,20 @@ mod tests {
             .as_ref()
             .filter(|p| p.align == RevealAlign::Center)
             .map(|p| p.address.as_str())
+    }
+
+    #[test]
+    fn reveal_align_moves_a_visible_row_only_when_centering() {
+        let span = |top, bottom| VSpan { top, bottom };
+        let (viewport, visible) = (span(100.0, 400.0), span(320.0, 360.0));
+        assert_eq!(
+            RevealAlign::Edge.scroll_offset(viewport, visible, 0.0, 1000.0),
+            None
+        );
+        assert_eq!(
+            RevealAlign::Center.scroll_offset(viewport, visible, 0.0, 1000.0),
+            Some(-90.0)
+        );
     }
 
     #[test]

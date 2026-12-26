@@ -508,11 +508,13 @@ fn render_result_row(
         ResultKind::Lane if cand.working => Some(("作業中", CreoPillVariant::Info)),
         ResultKind::Lane => None,
     };
-    let aria_label = match (ground.is_empty(), trailing) {
-        (true, Some((word, _))) => format!("{figure} ({word})"),
-        (true, None) => figure.clone(),
-        (false, _) => format!("{figure} / {ground}"),
-    };
+    let mut aria_label = figure.clone();
+    if !ground.is_empty() {
+        aria_label.push_str(&format!(" / {ground}"));
+    }
+    if let Some((word, _)) = trailing {
+        aria_label.push_str(&format!(" ({word})"));
+    }
     let hover_bg = to_rgba(theme.surface_bg_emphasis).alpha(ROW_HOVER_BG_ALPHA);
     let selected_bg = to_rgba(theme.brand_primary_subtle);
     let show_compass = kind == ResultKind::Lane && cand.is_root_lane;

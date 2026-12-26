@@ -214,12 +214,10 @@ fn rebind_shifted_pin_keys(cx: &mut App, is_jis: bool) {
     ));
 }
 
-/// Build keybindings scoped to the open Lane Switcher overlay (`"LaneSwitcher"` key context) and the
-/// Lanes sidebar's inline search field (`"LanesSearch"`).
-/// Registered after `cx.init_creo_ui()`: binding `"enter"` for both the context itself and
-/// `"<context> > CreoInput"` ensures `SwitcherConfirm` wins at `CreoInput`'s descendant depth
-/// ahead of `creo_input::Submit` (single confirmation path, zero double-fire, full editing & IME
-/// guard intact).
+/// `⌘K` の overlay（`"LaneSwitcher"`）と、Lanes サイドバーのインライン検索欄（`"LanesSearch"`）のキー割り当て。
+/// `cx.init_creo_ui()` の後に登録する。`"enter"` は context 自身と `"<context> > CreoInput"` の両方に
+/// 割り当て、`CreoInput` の深さでも `SwitcherConfirm` が `creo_input::Submit` より先に当たるようにする
+/// （確定は 1 経路だけで、文字の編集と変換中のガードはそのまま）。
 fn switcher_context_keybindings() -> Vec<KeyBinding> {
     [
         (
@@ -3008,7 +3006,7 @@ mod tests {
             );
         }
 
-        // Outside those contexts, `CreoInput` keeps its normal `Submit` binding on Enter.
+        // どちらの context の外でも、`CreoInput` の Enter は通常の `Submit` のまま。
         let outside_stack = [shell_ctx, input_ctx];
         assert_eq!(
             first_action("enter", &outside_stack),
