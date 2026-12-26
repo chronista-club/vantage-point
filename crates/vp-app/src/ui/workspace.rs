@@ -944,6 +944,7 @@ pub(crate) fn render_workspace(
     // Board 最大化中は 1 つも描かないので、全 Chat ペインを「隠れている」として扱う
     let rendered_chat_keys: &[(String, u32)] = if render_body { &visible_chat_keys } else { &[] };
     shell.chat_ui.scrolls.sync_inactive(rendered_chat_keys);
+    crate::chat::claude_rewind::withdraw_hidden(&mut shell.ui.chat_models, rendered_chat_keys);
 
     let body: Option<AnyElement> = if !render_body {
         shell.pane_drag = None;
@@ -2017,7 +2018,6 @@ impl VpShell {
 
     /// daemon に focus を片方向で伝える（Client → Daemon）。描画中からも呼べるよう notify しない。
     fn send_session_focus(&mut self, lane: &str, session: u32) {
-        self.withdraw_rewinds_except(|l, s| l == lane && s == session);
         crate::app::dispatch_window_event(
             crate::events::AppEvent::ConversationSessionFocus {
                 lane: lane.to_string(),

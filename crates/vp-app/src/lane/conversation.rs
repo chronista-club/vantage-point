@@ -47,12 +47,14 @@ fn pane_event(payload: &serde_json::Value) -> Option<serde_json::Value> {
         }));
     }
     if payload["type"] == "claude_send_queue" {
-        return Some(serde_json::json!({
-            "kind": "claude_send_queue",
-            "queued": payload["queued"],
-            "withdrawn": payload["withdrawn"],
-            "turn_starts": payload["turn_starts"],
-        }));
+        let mut event = serde_json::json!({ "kind": "claude_send_queue" });
+        // 無い項目を null で足すと、項目の少ない古い daemon の一覧が丸ごと読めなくなる。
+        for key in ["queued", "withdrawn", "turn_starts"] {
+            if let Some(value) = payload.get(key) {
+                event[key] = value.clone();
+            }
+        }
+        return Some(event);
     }
     let mut event = payload.get("event")?.clone();
     if let Some(fields) = event.as_object_mut() {
@@ -322,6 +324,23 @@ mod tests {
                 "kind": "claude_send_queue", "queued": queued, "withdrawn": ["b"], "turn_starts": ["c"],
             }))
         );
+    }
+
+    /// GUI だけ先に更新した時、daemon は `turn_starts` を知らない。
+    #[test]
+    fn a_send_queue_from_an_older_daemon_is_still_shown() {
+        let event = pane_event(&serde_json::json!({
+            "type": "claude_send_queue", "lane": "vp/lane/lead", "session": 1,
+            "queued": [{"id": "a", "text": "t", "image_count": 0}], "withdrawn": [],
+        }))
+        .expect("event");
+        assert!(event.get("turn_starts").is_none());
+        let mut chat = crate::chat::model::ChatState::new();
+        chat.fold_event(
+            &serde_json::json!({"kind": "user_message", "text": "t", "client_id": "a"}),
+        );
+        chat.fold_event(&event);
+        assert!(chat.items.is_empty(), "待っている発話は会話から外れる");
     }
 
     #[test]

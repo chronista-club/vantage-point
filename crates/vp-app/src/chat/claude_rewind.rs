@@ -2,6 +2,7 @@
 //!
 //! 先に下見（`dry_run`）で変わるファイルを見せ、利用者が「戻す」を押した時だけ実行する。会話は変わらない。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::model::{ChatItem, ChatState, head_line};
-use super::view::{CHAT_CONTENT_PAD_X_PX, bounded_block, fixed_slot, wrap_text_slot};
+use super::view::{CHAT_CONTENT_PAD_X_PX, ChatPaneKey, bounded_block, fixed_slot, wrap_text_slot};
 use crate::ui::VpShell;
 
 /// daemon は 40 秒まで待つ。先に諦めて、戻ったかどうかを見失わない長さにする。
@@ -50,7 +51,13 @@ impl Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Previewing,
-    Confirm(Outcome),
+    Confirm {
+        preview: Outcome,
+        /// 「戻す」を押した後の下見が、見せていた内容と違ったので、もう一度確認している。
+        changed: bool,
+    },
+    /// 「戻す」が押された。見せた内容のままかを、もう一度の下見で確かめている。
+    Rechecking(Outcome),
     /// 実行中。`files` は下見で数えたファイル数（実行の応答には載らない）。
     Executing {
         files: usize,
@@ -68,8 +75,6 @@ struct Request {
     message_id: String,
     /// 対象の発話の先頭行。
     head: String,
-    /// 下見を始めた時に、会話で一番新しかった戻せる発話。
-    latest: Option<String>,
     step: Step,
 }
 
@@ -80,23 +85,30 @@ pub struct ClaudeRewind {
 }
 
 impl ClaudeRewind {
-    /// 利用者が閉じる。実行中のものは、結果を見せるまで残す。
+    /// 利用者が閉じる。「戻す」を押した後のものは、結果を見せるまで残す。
     fn close(&mut self) {
         self.request
-            .take_if(|r| !matches!(r.step, Step::Executing { .. }));
+            .take_if(|r| !matches!(r.step, Step::Rechecking(_) | Step::Executing { .. }));
     }
 
-    /// 古くなった下見を取り下げる。実行したものは、見られないまま消えないよう残す。
+    /// 「戻す」を押す前の下見を取り下げる。押した後のものは、見られないまま消えないよう残す。
     pub(super) fn withdraw(&mut self) {
-        self.request
-            .take_if(|r| !matches!(r.step, Step::Executing { .. } | Step::Result(_)));
+        self.request.take_if(|r| {
+            matches!(
+                r.step,
+                Step::Previewing | Step::Confirm { .. } | Step::Note(_)
+            )
+        });
     }
 
     /// 応答を待っている。
     fn is_busy(&self) -> bool {
-        self.request
-            .as_ref()
-            .is_some_and(|r| matches!(r.step, Step::Previewing | Step::Executing { .. }))
+        self.request.as_ref().is_some_and(|r| {
+            matches!(
+                r.step,
+                Step::Previewing | Step::Rechecking(_) | Step::Executing { .. }
+            )
+        })
     }
 
     fn request_mut(&mut self, seq: u64) -> Option<&mut Request> {
@@ -105,27 +117,12 @@ impl ClaudeRewind {
 }
 
 impl ChatState {
-    /// 会話の event を受けた後に、下見がまだ使えるかを見直す。
+    /// 会話の event を受けた後に、turn が始まっていれば下見を取り下げる。
+    /// 読み直しは focus を移しただけでも起きるので、それだけでは取り下げない（実行の前に確かめ直す）。
     pub(super) fn review_rewind(&mut self) {
-        // 読み直しの途中は、終わってから見る。
-        if self.replaying {
-            return;
-        }
-        let moved_on = self
-            .claude_rewind
-            .request
-            .as_ref()
-            .is_some_and(|r| r.latest.as_deref() != self.latest_checkpoint());
-        if moved_on || !self.between_turns() {
+        if !self.replaying && !self.between_turns() {
             self.claude_rewind.withdraw();
         }
-    }
-
-    fn latest_checkpoint(&self) -> Option<&str> {
-        self.items.iter().rev().find_map(|item| match item {
-            ChatItem::User { checkpoint, .. } => checkpoint.as_deref(),
-            _ => None,
-        })
     }
 
     /// 下見を始める。返すのは、応答に添える番号。
@@ -141,14 +138,12 @@ impl ChatState {
             } if id == message_id => Some(head_line(text, 60)),
             _ => None,
         })?;
-        let latest = self.latest_checkpoint().map(str::to_string);
         let rewind = &mut self.claude_rewind;
         rewind.last_seq += 1;
         rewind.request = Some(Request {
             seq: rewind.last_seq,
             message_id: message_id.to_string(),
             head,
-            latest,
             step: Step::Previewing,
         });
         Some(rewind.last_seq)
@@ -167,23 +162,53 @@ impl ChatState {
             Ok(o) if o.files_changed.is_empty() => {
                 Step::Note("戻す対象の変更はありません".to_string())
             }
-            Ok(o) => Step::Confirm(o),
+            Ok(preview) => Step::Confirm {
+                preview,
+                changed: false,
+            },
         };
     }
 
-    /// 確認された依頼を実行に移す。確認を出していない・もう実行している・応答中なら None。
+    /// 「戻す」が押された。確認を出していない・もう押された・応答中なら None。
     fn begin_rewind(&mut self) -> Option<(u64, String)> {
         if !self.between_turns() {
             return None;
         }
         let request = self.claude_rewind.request.as_mut()?;
-        let Step::Confirm(preview) = &request.step else {
+        let Step::Confirm { preview, .. } = &request.step else {
             return None;
         };
-        request.step = Step::Executing {
-            files: preview.files_changed.len(),
-        };
+        request.step = Step::Rechecking(preview.clone());
         Some((request.seq, request.message_id.clone()))
+    }
+
+    /// 確かめ直した下見が、見せた内容と同じ時だけ実行に移す。true なら実行を送る。
+    fn finish_recheck(&mut self, seq: u64, result: Result<Outcome, String>) -> bool {
+        let between_turns = self.between_turns();
+        let Some(request) = self.claude_rewind.request_mut(seq) else {
+            return false;
+        };
+        let Step::Rechecking(shown) = &request.step else {
+            return false;
+        };
+        request.step = match result {
+            _ if !between_turns => {
+                Step::Result("Claude が作業を始めたため、戻していません".to_string())
+            }
+            Err(e) => Step::Result(format!("変更を確かめ直せなかったため、戻していません: {e}")),
+            Ok(o) if o == *shown => Step::Executing {
+                files: o.files_changed.len(),
+            },
+            Ok(o) if !o.can_rewind => Step::Result(format!("戻せません: {}", o.refusal())),
+            Ok(o) if o.files_changed.is_empty() => {
+                Step::Result("戻す対象の変更はもうありません".to_string())
+            }
+            Ok(preview) => Step::Confirm {
+                preview,
+                changed: true,
+            },
+        };
+        matches!(request.step, Step::Executing { .. })
     }
 
     fn finish_rewind(&mut self, seq: u64, result: Result<Outcome, String>) {
@@ -207,6 +232,20 @@ impl ChatState {
     }
 }
 
+/// 描いていない session の下見を取り下げる。戻って来た時に、離れる前の確認を残さない。
+pub(crate) fn withdraw_hidden(
+    chats: &mut HashMap<String, HashMap<u32, ChatState>>,
+    rendered: &[ChatPaneKey],
+) {
+    for (lane, sessions) in chats {
+        for (session, chat) in sessions {
+            if !rendered.iter().any(|(l, s)| l == lane && s == session) {
+                chat.claude_rewind.withdraw();
+            }
+        }
+    }
+}
+
 /// 作業場所の中のファイルは相対パスで見せる。
 fn shown_path<'a>(path: &'a str, cwd: &str) -> &'a str {
     if cwd.is_empty() {
@@ -225,17 +264,6 @@ impl VpShell {
         self.ui.chat_models.get_mut(lane)?.get_mut(&session)
     }
 
-    /// `keep` 以外の session の下見を取り下げる。戻って来た時に、古い下見のまま実行させない。
-    pub(crate) fn withdraw_rewinds_except(&mut self, keep: impl Fn(&str, u32) -> bool) {
-        for (lane, sessions) in &mut self.ui.chat_models {
-            for (session, chat) in sessions {
-                if !keep(lane, *session) {
-                    chat.claude_rewind.withdraw();
-                }
-            }
-        }
-    }
-
     fn preview_rewind(
         &mut self,
         lane: &str,
@@ -243,56 +271,73 @@ impl VpShell {
         message_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let key = (lane.to_string(), session);
         let Some(seq) = self
             .rewind_chat(lane, session)
             .and_then(|chat| chat.begin_rewind_preview(message_id))
         else {
             return;
         };
-        self.request_rewind(lane, session, message_id, true, cx, move |chat, result| {
-            chat.finish_rewind_preview(seq, result)
-        });
+        self.request_rewind(
+            &key.clone(),
+            message_id,
+            true,
+            cx,
+            move |shell, result, _| {
+                if let Some(chat) = shell.rewind_chat(&key.0, key.1) {
+                    chat.finish_rewind_preview(seq, result);
+                }
+            },
+        );
     }
 
     fn execute_rewind(&mut self, lane: &str, session: u32, cx: &mut Context<Self>) {
-        let Some((seq, message_id)) = self
+        let key = (lane.to_string(), session);
+        let Some((seq, id)) = self
             .rewind_chat(lane, session)
             .and_then(ChatState::begin_rewind)
         else {
             return;
         };
         self.request_rewind(
-            lane,
-            session,
-            &message_id,
-            false,
+            &key.clone(),
+            &id.clone(),
+            true,
             cx,
-            move |chat, result| chat.finish_rewind(seq, result),
+            move |shell, result, cx| {
+                let confirmed = shell
+                    .rewind_chat(&key.0, key.1)
+                    .is_some_and(|chat| chat.finish_recheck(seq, result));
+                if !confirmed {
+                    return;
+                }
+                shell.request_rewind(&key.clone(), &id, false, cx, move |shell, result, _| {
+                    if let Some(chat) = shell.rewind_chat(&key.0, key.1) {
+                        chat.finish_rewind(seq, result);
+                    }
+                });
+            },
         );
     }
 
     fn request_rewind(
         &mut self,
-        lane: &str,
-        session: u32,
+        key: &ChatPaneKey,
         message_id: &str,
         dry_run: bool,
         cx: &mut Context<Self>,
-        done: impl FnOnce(&mut ChatState, Result<Outcome, String>) + 'static,
+        done: impl FnOnce(&mut Self, Result<Outcome, String>, &mut Context<Self>) + 'static,
     ) {
-        let key = (lane.to_string(), session);
         self.claude_request(
-            &key.clone(),
+            key,
             "conversation_rewind_files",
             json!({ "user_message_id": message_id, "dry_run": dry_run }),
             REWIND_TIMEOUT,
             cx,
-            move |shell, result, _cx| {
+            move |shell, result, cx| {
                 let result =
                     result.and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
-                if let Some(chat) = shell.rewind_chat(&key.0, key.1) {
-                    done(chat, result);
-                }
+                done(shell, result, cx);
             },
         );
         cx.notify();
@@ -388,7 +433,7 @@ pub(crate) fn render_claude_rewind(
                     button("close", "キャンセル", CreoButtonVariant::Ghost).on_click(close),
                 ));
         }
-        Step::Executing { .. } => {
+        Step::Rechecking(_) | Step::Executing { .. } => {
             card = card.child(line("ファイルを戻しています…".into(), theme.text_secondary));
         }
         Step::Note(text) | Step::Result(text) => {
@@ -399,7 +444,13 @@ pub(crate) fn render_claude_rewind(
                         button("close", "閉じる", CreoButtonVariant::Ghost).on_click(close),
                     ));
         }
-        Step::Confirm(preview) => {
+        Step::Confirm { preview, changed } => {
+            if *changed {
+                card = card.child(line(
+                    "確認している間に内容が変わりました。もう一度確かめてください。".into(),
+                    theme.text_primary,
+                ));
+            }
             let mut files = div()
                 .id(SharedString::from(format!(
                     "claude-rewind-files-{lane}-{session}"
@@ -506,7 +557,10 @@ mod tests {
         assert_eq!(step(&st), Some(&Step::Previewing));
         assert_eq!(st.begin_rewind(), None, "下見を見せる前に実行しない");
         st.finish_rewind_preview(seq, two_files());
-        assert!(matches!(step(&st), Some(Step::Confirm(_))));
+        assert!(matches!(
+            step(&st),
+            Some(Step::Confirm { changed: false, .. })
+        ));
         (st, seq)
     }
 
@@ -549,6 +603,11 @@ mod tests {
         let (mut st, seq) = confirming();
         assert_eq!(st.begin_rewind(), Some((seq, A.to_string())));
         assert_eq!(st.begin_rewind(), None, "二度押し");
+        st.claude_rewind.close();
+        st.claude_rewind.withdraw();
+        assert!(matches!(step(&st), Some(Step::Rechecking(_))));
+        assert!(st.finish_recheck(seq, two_files()));
+        assert!(!st.finish_recheck(seq, two_files()), "実行は 1 回だけ送る");
         assert_eq!(st.begin_rewind_preview(A), None, "実行中は次を始めない");
         st.claude_rewind.close();
         assert_eq!(step(&st), Some(&Step::Executing { files: 2 }));
@@ -605,6 +664,7 @@ mod tests {
         ] {
             let (mut st, seq) = confirming();
             st.begin_rewind().unwrap();
+            assert!(st.finish_recheck(seq, two_files()));
             st.finish_rewind(seq, result);
             assert!(note(&st).contains(expected), "{}", note(&st));
         }
@@ -632,6 +692,7 @@ mod tests {
             // 実行中に turn が始まっても、結果は伝える。
             let (mut st, seq) = confirming();
             st.begin_rewind().unwrap();
+            assert!(st.finish_recheck(seq, two_files()));
             start(&mut st);
             st.finish_rewind(seq, outcome(json!({"can_rewind": true})));
             // 自動では閉じない。見る前に消えると、戻ったかどうかが分からなくなる。
@@ -661,15 +722,77 @@ mod tests {
         reread(&mut st, &[A], false);
         st.finish_rewind_preview(seq, two_files());
         reread(&mut st, &[A], false);
-        assert!(matches!(step(&st), Some(Step::Confirm(_))));
+        assert!(matches!(
+            step(&st),
+            Some(Step::Confirm { changed: false, .. })
+        ));
         assert!(st.begin_rewind().is_some());
 
-        // 切れていた間に turn が進んでいたら、下見はもう古い。
-        for (ids, in_flight) in [(&[A, B][..], false), (&[A][..], true)] {
-            let (mut st, _) = confirming();
-            reread(&mut st, ids, in_flight);
-            assert_eq!(step(&st), None);
+        let (mut st, _) = confirming();
+        reread(&mut st, &[A], true);
+        assert_eq!(step(&st), None, "読み直したら応答中だった");
+    }
+
+    /// 切れていた間の turn・別の client・利用者の編集など、下見が古くなる道筋は知り尽くせない。
+    #[test]
+    fn nothing_is_executed_unless_the_files_are_still_as_shown() {
+        let other = |files: Value| {
+            outcome(json!({"can_rewind": true, "files_changed": files,
+                "insertions": 9, "deletions": 2}))
+        };
+        let (mut st, seq) = confirming();
+        st.begin_rewind().unwrap();
+        assert!(!st.finish_recheck(seq, other(json!(["/w/a", "/w/b"]))));
+        assert!(
+            matches!(step(&st), Some(Step::Confirm { changed: true, preview })
+            if preview.insertions == 9)
+        );
+        st.begin_rewind().unwrap();
+        assert!(st.finish_recheck(seq, other(json!(["/w/a", "/w/b"]))));
+
+        for (result, expected) in [
+            (other(json!([])), "もうありません"),
+            (
+                outcome(json!({"can_rewind": false, "error": "gone"})),
+                "gone",
+            ),
+            (Err("timeout".into()), "戻していません: timeout"),
+        ] {
+            let (mut st, seq) = confirming();
+            st.begin_rewind().unwrap();
+            assert!(!st.finish_recheck(seq, result));
+            assert!(note(&st).contains(expected), "{}", note(&st));
         }
+
+        let (mut st, seq) = confirming();
+        st.begin_rewind().unwrap();
+        st.fold_event(&json!({"kind": "message_chunk", "text": "…"}));
+        assert!(!st.finish_recheck(seq, two_files()));
+        assert!(note(&st).contains("戻していません"));
+    }
+
+    #[test]
+    fn only_the_panes_on_screen_keep_their_confirmation() {
+        let running = {
+            let (mut st, _) = confirming();
+            st.begin_rewind().unwrap();
+            st
+        };
+        let mut chats: HashMap<String, HashMap<u32, ChatState>> = HashMap::from([
+            (
+                "r/lane/a".to_string(),
+                HashMap::from([(1, confirming().0), (2, confirming().0), (3, running)]),
+            ),
+            ("r/lane/b".to_string(), HashMap::from([(1, confirming().0)])),
+        ]);
+        withdraw_hidden(&mut chats, &[("r/lane/a".to_string(), 1)]);
+        assert!(step(&chats["r/lane/a"][&1]).is_some());
+        assert!(step(&chats["r/lane/a"][&2]).is_none());
+        assert!(
+            step(&chats["r/lane/a"][&3]).is_some(),
+            "押した後の結果は残す"
+        );
+        assert!(step(&chats["r/lane/b"][&1]).is_none());
     }
 
     /// 答えた直後は、次の出力が届くまで応答中に見えない。
