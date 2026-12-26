@@ -311,6 +311,8 @@ fn base_command(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::daemon::launcher::CREATE_NO_WINDOW);
     for key in inherited_agent_env {
         cmd.env_remove(key);
     }
@@ -712,9 +714,14 @@ mod tests {
         #[tokio::test]
         async fn a_grandchild_holding_the_pipe_does_not_hold_the_answer() {
             let started = std::time::Instant::now();
-            let out = run("sleep 60 & echo done", Duration::from_secs(30)).await;
+            let d = tempfile::tempdir().unwrap();
+            let pid = d.path().join("pid");
+            let body = format!("sleep 60 & echo $! > {}; echo done", pid.display());
+            let out = run(&body, Duration::from_secs(30)).await;
             assert_eq!(out, Ok("done".into()));
             assert!(started.elapsed() < Duration::from_secs(10));
+            let grandchild = read_pid(&pid).unwrap();
+            wait_until("孫が残っている", || !alive(grandchild)).await;
         }
 
         #[tokio::test]
@@ -737,12 +744,13 @@ mod tests {
                 cwd.display(),
                 pid.display()
             );
-            let task = tokio::spawn(async move { run(&body, Duration::from_secs(60)).await });
+            let mut task = tokio::task::JoinSet::new();
+            task.spawn(async move { run(&body, Duration::from_secs(60)).await });
             wait_until("起動しない", || read_pid(&pid).is_some()).await;
             let grandchild = read_pid(&pid).unwrap();
             let work = PathBuf::from(std::fs::read_to_string(&cwd).unwrap().trim());
             assert!(alive(grandchild) && work.exists());
-            task.abort();
+            task.abort_all();
             wait_until("孫が残っている", || !alive(grandchild)).await;
             wait_until("一時ディレクトリが残っている", || {
                 !work.exists()

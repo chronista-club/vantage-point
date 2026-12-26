@@ -743,19 +743,22 @@ pub fn save_memory_md(
 
 /// 提案を対象ファイルに反映する。
 ///
-/// 追記は今のファイルの末尾へ足す。置換は全文を消すので、`base_revision`（提案が出た時点）から
-/// 変わっていないときだけ通す。
+/// 追記は今のファイルの末尾へ足す。置換は全文を消すので、Bokka が全文を読んでいて
+/// （`base_revision` がある）、そこから変わっていないときだけ通す。
 pub fn apply_proposal(
     data_dir: &Path,
     id: &str,
     proposal: &ContextProposal,
-    base_revision: &str,
+    base_revision: Option<&str>,
 ) -> Result<CompanionDoc> {
     let _guard = write_lock();
     let dir = companion_dir(data_dir, id)?;
     let current = read_doc(&dir, proposal.target)?;
     if proposal.mode == ProposalMode::Replace {
-        ensure_revision(&current, proposal.target, base_revision)?;
+        let base = base_revision.ok_or_else(|| BokkaError::CompanionPartialRead {
+            file: proposal.target.file_name().to_string(),
+        })?;
+        ensure_revision(&current, proposal.target, base)?;
     }
     let next = proposal.preview(&current.text);
     write_capped(
@@ -799,8 +802,10 @@ pub struct ProposalRecord {
     pub proposal: ContextProposal,
     #[serde(default)]
     pub status: ProposalStatus,
-    /// Bokka がこの提案を出す時に読んでいた対象ファイルの revision。
-    pub base_revision: String,
+    /// Bokka がこの提案を出す時に全文を読んでいた対象ファイルの revision。
+    /// 長くて一部しか読ませていない時は `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1051,6 +1056,12 @@ const fn prompt_doc_limit(brain: &BrainSpec) -> usize {
     }
 }
 
+/// `text` が省略なしで prompt に入るか。
+#[must_use]
+pub fn fits_in_prompt(brain: &BrainSpec, text: &str) -> bool {
+    text.trim().chars().count() <= prompt_doc_limit(brain)
+}
+
 const OMITTED: &str = "（長いため省略）";
 
 /// 役割は冒頭ほど大事なので頭を、記憶は追記で伸びるので末尾（新しい方）を残す。
@@ -1100,7 +1111,7 @@ pub fn build_companion_system_prompt(
 ```\n\
 \n\
 - target: \"context\"（役割・口調・関心事）か \"memory\"（覚えたこと・約束・出来事）\n\
-- mode: \"append\"（末尾に追記）か \"replace\"（全文を書き直す。残したい内容もすべて含める）\n\
+- mode: \"append\"（末尾に追記）か \"replace\"（全文を書き直す。残したい内容もすべて含める。{OMITTED}とある文書には使えません）\n\
 - 1 ブロックに JSON オブジェクトを 1 つ。content の改行は \\n と書く",
         name = meta.name,
     )

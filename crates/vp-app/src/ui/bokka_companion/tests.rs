@@ -37,7 +37,10 @@ impl Fixture {
     }
 
     fn accept(&mut self, message: u64) -> Result<(), String> {
-        self.core.accept_proposal(self.dir.path(), message, 0)
+        let (dir, id) = (self.dir.path(), &self.id);
+        self.core.accept_proposal(dir, message, 0, |chat| {
+            save_chat(dir, id, chat).map_err(|e| e.to_string())
+        })
     }
 
     fn status(&self) -> ProposalStatus {
@@ -123,6 +126,61 @@ fn a_rewrite_is_refused_after_the_file_moved_on() {
     assert!(f.accept(m).is_err());
     assert_eq!(f.disk().context.text, "人が書いた役割");
     assert_eq!(f.status(), ProposalStatus::Pending);
+}
+
+#[test]
+fn an_unrecorded_accept_writes_nothing_so_a_restart_cannot_double_it() {
+    let mut f = Fixture::new();
+    let m = f.talk(PROPOSAL);
+    let refused = f
+        .core
+        .accept_proposal(f.dir.path(), m, 0, |_| Err("disk full".into()));
+    assert!(refused.unwrap_err().contains("disk full"));
+    assert_eq!(f.disk().memory.text, "");
+    assert_eq!(f.status(), ProposalStatus::Pending);
+
+    // 記録が確定した後なら、再起動しても復活しない
+    f.accept(m).unwrap();
+    f.core = open(f.dir.path(), &f.id);
+    f.accept(m).unwrap();
+    assert_eq!(f.disk().memory.text, "- 締切は金曜\n");
+    assert_eq!(f.status(), ProposalStatus::Applied);
+}
+
+#[test]
+fn a_brain_that_saw_only_part_of_the_file_cannot_rewrite_it() {
+    let mut f = Fixture::new();
+    let long = "古い記憶\n".repeat(2_000);
+    save_memory_md(f.dir.path(), &f.id, &long, None).unwrap();
+    let m = f.talk(
+        "```bokka-proposal\n{\"target\":\"memory\",\"mode\":\"replace\",\"content\":\"要約\"}\n```",
+    );
+    assert!(f.accept(m).unwrap_err().contains("全文を読めていません"));
+    assert_eq!(f.disk().memory.text, long);
+    assert_eq!(f.status(), ProposalStatus::Pending);
+    let on_disk = load_chat(f.dir.path(), &f.id).unwrap();
+    assert_eq!(on_disk, f.core.chat, "断った提案は記録の上でも保留");
+}
+
+#[test]
+fn opening_a_crlf_file_is_not_an_edit() {
+    let mut f = Fixture::new();
+    save_memory_md(f.dir.path(), &f.id, "一\r\n二\r\n", None).unwrap();
+    f.core = open(f.dir.path(), &f.id);
+    // editor は LF に揃えた本文を返してくる
+    let doc = f.core.doc_mut(CompanionDocKind::Memory);
+    doc.editor_stale = false;
+    assert!(!doc.edit("一\n二\n"));
+    assert!(!doc.is_dirty());
+    save_memory_md(f.dir.path(), &f.id, "一\r\n二\r\n三\r\n", None).unwrap();
+    let latest = f.disk();
+    f.core.observe_disk(latest);
+    let doc = f.core.doc(CompanionDocKind::Memory);
+    assert!(doc.conflict.is_none());
+    assert_eq!(doc.draft, "一\n二\n三\n");
+    let m = f.talk(PROPOSAL);
+    f.accept(m).unwrap();
+    assert!(f.disk().memory.text.ends_with("- 締切は金曜\n"));
 }
 
 #[test]
@@ -378,7 +436,7 @@ fn proposal_record_targets_the_revision_the_brain_read() {
     let read = f.disk().memory.revision;
     f.talk(PROPOSAL);
     let record = f.core.chat.messages.last().unwrap().proposals[0].clone();
-    assert_eq!(record.base_revision, read);
+    assert_eq!(record.base_revision, Some(read));
     assert_eq!(
         record.proposal,
         ContextProposal {

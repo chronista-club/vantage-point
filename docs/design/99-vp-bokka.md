@@ -180,10 +180,12 @@ L-Peek `World`（`⇧⌘W`）は「World ツリー（Lead `World Agent` → 子 
 ```kdl
 id "mina"
 name "ミナ"
-brain "frontier" engine="claude"   // または: brain "local" model="…"（model は任意）
+brain "frontier" engine="claude"
 enabled #true
-mixin "creo-atlas" source="vantage-point"   // Phase 1 は保存と表示だけ
+mixin "creo-atlas" source="vantage-point"
 ```
+
+`brain` は `"local"` か `"frontier"`。どちらも `model="…"` を足せる。画面で頭脳を切り替えると VP がファイルを書き直すので、手で書いたコメントは残らない。
 
 - ID は `[a-z0-9-]`（先頭は英数字、48 文字まで）。名前から作り、日本語だけの名前は `bokka` / `bokka-2` … になる。
 - `bokka` 以下のディレクトリとファイルは symlink を拒否し、正規化したパスが companions 直下であることを確かめる。`data_dir` 自体の symlink はユーザーの置き方として認める。
@@ -220,12 +222,13 @@ Bokka は返事の末尾に `bokka-proposal` フェンスで提案できる。**
 
 - `target` は `context` / `memory`、`mode` は `append`（既定）/ `replace`。1 返事 8 件、1 件 8,000 文字まで。
 - 読めないブロック（不正 JSON・未知の target・空や過大な本文・閉じていないフェンス）は提案にせず、本文にそのまま残す。別のコードフェンスの中の例示も拾わない。途中で止めた返事からは拾わない。
-- `append` は今のファイルの末尾に足す。`replace` は全文を消すので、Bokka が読んだ版から変わっていない時だけ通す。
+- `append` は今のファイルの末尾に足す。`replace` は全文を消すので、Bokka が全文を読んでいて、その版から変わっていない時だけ通す。長い文書は一部だけを読ませる（1 枚あたりローカル 3,000 文字・フロンティア 16,000 文字。`CONTEXT.md` は先頭、`MEMORY.md` は末尾を残す）ので、その間は `replace` を受けない。
+- 「反映済み」を `chat.json` に確定してから本文を書く。途中で落ちても二重に追記されない（未反映のまま「反映済み」になることはあり、内容はカードに残る）。
 - 対象ファイルに未保存の編集がある間は反映しない。
 
 ### 編集
 
-右側の `CONTEXT.md` / `MEMORY.md` で直接編集する（保存はボタンか ⌘Enter / Ctrl+Enter）。下書きは別の画面へ移っても残るが、**アプリを閉じると消える**。編集中に外部で変わったら、どちらの版を採るか選ぶ。
+右側の `CONTEXT.md` / `MEMORY.md` で直接編集する（保存はボタンか ⌘Enter / Ctrl+Enter）。下書きは別の画面へ移っても残るが、**アプリを閉じると消える**。編集中に外部で変わったら、どちらの版を採るか選ぶ。改行が CRLF のファイルは、編集して保存すると LF になる。
 
 ### Phase 2 以降
 

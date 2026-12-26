@@ -27,8 +27,8 @@ use vp_bokka::companions::{
     BrainSpec, Companion, CompanionChat, CompanionDoc, CompanionDocKind, CompanionEntry,
     CompanionMessage, CompanionMeta, CompanionRole, FrontierEngine, ProposalMode, ProposalRecord,
     ProposalStatus, apply_proposal, build_companion_system_prompt, create_companion,
-    delete_companion, list_companions, load_chat, load_companion, load_doc, parse_proposals,
-    save_chat, save_doc, set_brain, visible_streaming_text,
+    delete_companion, fits_in_prompt, list_companions, load_chat, load_companion, load_doc,
+    parse_proposals, save_chat, save_doc, set_brain, visible_streaming_text,
 };
 
 use super::VpShell;
@@ -61,10 +61,16 @@ pub(crate) struct DocState {
     editor_stale: bool,
 }
 
+/// `CreoTextarea` は改行を LF に揃える。同じ形で比べないと、CRLF のファイルが開いただけで
+/// 「未保存」になる。
+fn editor_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 impl DocState {
     pub(crate) fn new(disk: CompanionDoc) -> Self {
         Self {
-            draft: disk.text.clone(),
+            draft: editor_text(&disk.text),
             disk,
             conflict: None,
             editor_stale: true,
@@ -72,7 +78,7 @@ impl DocState {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        self.draft != self.disk.text
+        self.draft != editor_text(&self.disk.text)
     }
 
     /// editor の変更を取り込む。変わった時だけ `true`。
@@ -86,8 +92,9 @@ impl DocState {
     }
 
     fn adopt(&mut self, disk: CompanionDoc) {
-        if self.draft != disk.text {
-            self.draft.clone_from(&disk.text);
+        let text = editor_text(&disk.text);
+        if self.draft != text {
+            self.draft = text;
             self.editor_stale = true;
         }
         self.disk = disk;
@@ -98,7 +105,7 @@ impl DocState {
     pub(crate) fn observe_disk(&mut self, latest: CompanionDoc) {
         if latest.revision == self.disk.revision {
             self.conflict = None;
-        } else if !self.is_dirty() || latest.text == self.draft {
+        } else if !self.is_dirty() || editor_text(&latest.text) == self.draft {
             self.adopt(latest);
         } else {
             self.conflict = Some(latest);
@@ -127,9 +134,9 @@ struct ActiveTurn {
     assistant_id: u64,
     raw: String,
     started_at_ms: u64,
-    /// この返事を書く時に読ませた 2 枚の revision。
-    context_revision: String,
-    memory_revision: String,
+    /// この返事を書く時に全文を読ませた 2 枚の revision（省略した時は `None`）。
+    context_revision: Option<String>,
+    memory_revision: Option<String>,
 }
 
 /// 1 ターンの実行に要るもの一式。
@@ -228,6 +235,9 @@ impl CompanionCore {
             .messages
             .push(message(user_id + 1, CompanionRole::Assistant, ""));
 
+        let read_revision = |doc: &CompanionDoc| {
+            fits_in_prompt(&self.meta.brain, &doc.text).then(|| doc.revision.clone())
+        };
         let generation = self.next_generation;
         self.next_generation += 1;
         self.active = Some(ActiveTurn {
@@ -235,8 +245,8 @@ impl CompanionCore {
             assistant_id: user_id + 1,
             raw: String::new(),
             started_at_ms: now_ms,
-            context_revision: saved.context.revision.clone(),
-            memory_revision: saved.memory.revision.clone(),
+            context_revision: read_revision(&saved.context),
+            memory_revision: read_revision(&saved.memory),
         });
         Some(CompanionTicket {
             generation,
@@ -360,12 +370,28 @@ impl CompanionCore {
             .is_some()
     }
 
+    fn set_proposal_status(&mut self, message_id: u64, index: usize, status: ProposalStatus) {
+        if let Some(r) = self
+            .chat
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message_id)
+            .and_then(|m| m.proposals.get_mut(index))
+        {
+            r.status = status;
+        }
+    }
+
     /// 提案をファイルへ反映する。失敗した時は提案を保留のまま残す。
+    ///
+    /// 「反映済み」を先に `save_chat` で確定してから書く。逆の順だと、記録に失敗したまま
+    /// 再起動した時に提案が復活し、同じ内容を二重に追記できてしまう。
     pub(crate) fn accept_proposal(
         &mut self,
         data_dir: &Path,
         message_id: u64,
         index: usize,
+        mut save_chat: impl FnMut(&CompanionChat) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(record) = self.pending_proposal(message_id, index).cloned() else {
             return Ok(());
@@ -374,22 +400,34 @@ impl CompanionCore {
         if self.doc(kind).is_dirty() {
             return Err(format!("{} {DIRTY_PROPOSAL_NOTICE}", kind.file_name()));
         }
-        let doc = apply_proposal(
+        self.set_proposal_status(message_id, index, ProposalStatus::Applied);
+        if let Err(e) = save_chat(&self.chat) {
+            self.set_proposal_status(message_id, index, ProposalStatus::Pending);
+            return Err(format!(
+                "反映の記録を保存できないため、反映しませんでした: {e}"
+            ));
+        }
+        let applied = apply_proposal(
             data_dir,
             &self.meta.id,
             &record.proposal,
-            &record.base_revision,
-        )
-        .map_err(|e| match e {
+            record.base_revision.as_deref(),
+        );
+        if applied.is_err() {
+            self.set_proposal_status(message_id, index, ProposalStatus::Pending);
+            // ここで落ちると「反映済み」のまま残るが、内容はカードに残る。
+            let _ = save_chat(&self.chat);
+        }
+        let doc = applied.map_err(|e| match e {
             BokkaError::CompanionConflict { file } => format!(
                 "{file} がこの提案の後に変わったため、全文の置き換えはできません。もう一度提案してもらってください"
+            ),
+            BokkaError::CompanionPartialRead { file } => format!(
+                "{file} が長く、Bokka は全文を読めていません。全文の置き換えはできないので、手で整えてください"
             ),
             e => e.to_string(),
         })?;
         self.doc_mut(kind).adopt(doc);
-        if let Some(r) = self.pending_proposal(message_id, index) {
-            r.status = ProposalStatus::Applied;
-        }
         Ok(())
     }
 
@@ -860,15 +898,28 @@ impl VpShell {
         accept: bool,
         cx: &mut Context<Self>,
     ) {
-        self.with_companion(id, cx, |view, data_dir| {
-            if accept {
-                view.core.accept_proposal(data_dir, message_id, index)
-            } else {
+        if !accept {
+            self.with_companion(id, cx, |view, _| {
                 view.core.dismiss_proposal(message_id, index);
                 Ok(())
-            }
+            });
+            self.persist_companion_chat(id);
+            return;
+        }
+        self.with_companion(id, cx, |view, data_dir| {
+            let mut last = view
+                .persisted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            view.core
+                .accept_proposal(data_dir, message_id, index, |chat| {
+                    // 順番待ちの古い写しに上書きされないよう、世代を進めて同じ鍵の中で書く。
+                    view.persist_rev += 1;
+                    save_chat(data_dir, id, chat).map_err(|e| e.to_string())?;
+                    *last = view.persist_rev;
+                    Ok(())
+                })
         });
-        self.persist_companion_chat(id);
     }
 
     fn switch_companion_brain(&mut self, id: &str, brain: BrainSpec, cx: &mut Context<Self>) {

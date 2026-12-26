@@ -69,7 +69,7 @@ fn every_entry_point_rejects_traversal_ids() {
         assert!(save_context_md(d.path(), id, "x", None).is_err());
         assert!(save_memory_md(d.path(), id, "x", None).is_err());
         assert!(set_brain(d.path(), id, BrainSpec::default()).is_err());
-        assert!(apply_proposal(d.path(), id, &p, "").is_err());
+        assert!(apply_proposal(d.path(), id, &p, None).is_err());
         assert!(load_chat(d.path(), id).is_err());
         assert!(save_chat(d.path(), id, &CompanionChat::default()).is_err());
         assert!(delete_companion(d.path(), id).is_err());
@@ -293,6 +293,27 @@ fn symlinks_are_refused_at_every_level() {
     assert!(load_chat(d.path(), "a").is_err());
     assert!(save_chat(d.path(), "a", &CompanionChat::default()).is_err());
 
+    // 保存用の一時ファイル（名前は pid と連番で予測できる）
+    fs::remove_file(dir.join(CONTEXT_FILE)).unwrap();
+    let next: u64 = {
+        let probe = dir.join("probe");
+        atomic_write_bytes(&probe, b"").unwrap();
+        fs::remove_file(probe).unwrap();
+        crate::store::next_tmp_seq()
+    };
+    let planted: Vec<_> = (next..next + 4)
+        .map(|n| dir.join(format!(".{CONTEXT_FILE}.{}.{n}.tmp", std::process::id())))
+        .collect();
+    for at in &planted {
+        symlink(outside.path().join("secret"), at).unwrap();
+    }
+    save_context_md(d.path(), "a", "役割", None).unwrap();
+    assert_eq!(fs::read_to_string(dir.join(CONTEXT_FILE)).unwrap(), "役割");
+    assert!(
+        planted.iter().all(|p| p.is_symlink()),
+        "他人の物には触らない"
+    );
+
     // companion ディレクトリ
     symlink(outside.path(), companions_root(d.path()).join("link")).unwrap();
     assert!(load_companion(d.path(), "link").is_err());
@@ -380,14 +401,14 @@ fn append_lands_after_the_latest_text_and_replace_needs_the_base() {
     let base = load_companion(d.path(), "a").unwrap().memory.revision;
     let p = proposal(CompanionDocKind::Memory, ProposalMode::Append, "- 1 つ目\n");
     assert_eq!(
-        apply_proposal(d.path(), "a", &p, &base).unwrap().text,
+        apply_proposal(d.path(), "a", &p, Some(&base)).unwrap().text,
         "- 1 つ目\n"
     );
     // 提案が出た後に人が編集していても、追記は編集を残して足す。
     save_memory_md(d.path(), "a", "人の編集\n\n\n", None).unwrap();
     let p = proposal(CompanionDocKind::Memory, ProposalMode::Append, "- 2 つ目");
     assert_eq!(
-        apply_proposal(d.path(), "a", &p, &base).unwrap().text,
+        apply_proposal(d.path(), "a", &p, Some(&base)).unwrap().text,
         "人の編集\n\n- 2 つ目\n"
     );
     assert_eq!(
@@ -398,14 +419,48 @@ fn append_lands_after_the_latest_text_and_replace_needs_the_base() {
 
     let p = proposal(CompanionDocKind::Memory, ProposalMode::Replace, "書き直し");
     assert!(matches!(
-        apply_proposal(d.path(), "a", &p, &base),
+        apply_proposal(d.path(), "a", &p, Some(&base)),
         Err(BokkaError::CompanionConflict { .. })
     ));
     let now = load_companion(d.path(), "a").unwrap().memory.revision;
     assert_eq!(
-        apply_proposal(d.path(), "a", &p, &now).unwrap().text,
+        apply_proposal(d.path(), "a", &p, Some(&now)).unwrap().text,
         "書き直し\n"
     );
+}
+
+#[test]
+fn a_rewrite_by_a_brain_that_read_only_part_is_refused() {
+    let d = tmp();
+    create_companion(d.path(), "a", BrainSpec::default()).unwrap();
+    save_memory_md(d.path(), "a", "古い記憶", None).unwrap();
+    let p = proposal(CompanionDocKind::Memory, ProposalMode::Replace, "x");
+    assert!(matches!(
+        apply_proposal(d.path(), "a", &p, None),
+        Err(BokkaError::CompanionPartialRead { .. })
+    ));
+    let p = proposal(CompanionDocKind::Memory, ProposalMode::Append, "x");
+    assert!(apply_proposal(d.path(), "a", &p, None).is_ok());
+}
+
+#[test]
+fn fits_in_prompt_agrees_with_the_built_prompt() {
+    for brain in [
+        BrainSpec::default(),
+        BrainSpec::Frontier {
+            engine: FrontierEngine::Agy,
+            model: None,
+        },
+    ] {
+        let limit = prompt_doc_limit(&brain);
+        for (len, fits) in [(limit, true), (limit + 1, false)] {
+            let text = format!("{}\n", "あ".repeat(len));
+            assert_eq!(fits_in_prompt(&brain, &text), fits);
+            let p = build_companion_system_prompt(&meta(brain.clone()), "", &text);
+            assert_eq!(p.contains(&"あ".repeat(limit + 1)), false);
+            assert_eq!(p.contains(&format!("{OMITTED}\nあ")), !fits);
+        }
+    }
 }
 
 #[test]
@@ -415,7 +470,7 @@ fn a_proposal_that_overflows_the_file_is_refused() {
     let full = "a".repeat(usize::try_from(MAX_DOC_BYTES).unwrap());
     save_memory_md(d.path(), "a", &full, None).unwrap();
     let p = proposal(CompanionDocKind::Memory, ProposalMode::Append, "x");
-    assert!(apply_proposal(d.path(), "a", &p, "").is_err());
+    assert!(apply_proposal(d.path(), "a", &p, None).is_err());
     assert_eq!(load_companion(d.path(), "a").unwrap().memory.text, full);
 }
 
@@ -542,7 +597,7 @@ fn chat_roundtrips_with_proposal_state() {
     m.proposals = vec![ProposalRecord {
         proposal: proposal(CompanionDocKind::Context, ProposalMode::Replace, "x"),
         status: ProposalStatus::Dismissed,
-        base_revision: "rev".into(),
+        base_revision: Some("rev".into()),
     }];
     let chat = CompanionChat { messages: vec![m] };
     save_chat(d.path(), "a", &chat).unwrap();

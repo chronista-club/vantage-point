@@ -89,6 +89,9 @@ pub enum BokkaError {
     #[error("{file} は読み込んだ後に変更されています")]
     CompanionConflict { file: String },
 
+    #[error("{file} は長いため、Bokka が全文を読めていません")]
+    CompanionPartialRead { file: String },
+
     #[error("{file} が上限サイズ（{max} bytes）を超えています")]
     CompanionFileTooLarge { file: String, max: u64 },
 
