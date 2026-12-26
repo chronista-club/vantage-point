@@ -39,7 +39,6 @@ struct Waiting {
     message: QueuedMessage,
     /// この GUI で送った時の吹き出し。開き直した後や、別の client が送った発話には無い。
     bubble: Option<ChatItem>,
-    cancelling: bool,
 }
 
 /// 入力欄へ戻す発話。
@@ -49,9 +48,21 @@ pub(crate) struct Draft {
     images: Vec<WireImage>,
 }
 
+/// 取り消しの依頼。成立は応答と daemon の一覧の 2 通りで伝わり、どちらが先に来ることも、応答が失われることもある。
+#[derive(Debug, Clone)]
+struct Cancel {
+    id: String,
+    /// 「編集」なら、成立した時に入力欄へ戻す発話。
+    draft: Option<Draft>,
+    withdrawn: bool,
+    /// 応答を受け取れずに終わった。
+    unanswered: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeQueue {
     waiting: Vec<Waiting>,
+    cancels: Vec<Cancel>,
     /// 応答中に送った添付の中身。吹き出しは送信の受付で中身を手放すので、入力欄へ戻す時のために持つ。
     images: Vec<(String, Vec<WireImage>)>,
     error: Option<String>,
@@ -84,8 +95,21 @@ impl ClaudeQueue {
         self.error = None;
     }
 
-    fn find(&mut self, id: &str) -> Option<&mut Waiting> {
-        self.waiting.iter_mut().find(|w| w.message.id == id)
+    fn is_cancelling(&self, id: &str) -> bool {
+        self.cancels.iter().any(|c| c.id == id && !c.unanswered)
+    }
+
+    /// 応答の無いまま成立した「編集」。利用者が押すまで残す。
+    fn recovered(&self) -> impl Iterator<Item = (&str, &Draft)> {
+        self.cancels
+            .iter()
+            .filter(|c| c.unanswered && c.withdrawn)
+            .filter_map(|c| Some((c.id.as_str(), c.draft.as_ref()?)))
+    }
+
+    fn take_cancel(&mut self, id: &str) -> Option<Cancel> {
+        let at = self.cancels.iter().position(|c| c.id == id)?;
+        Some(self.cancels.remove(at))
     }
 
     /// 入力欄へ戻せる形。添付の中身が手元に無ければ None（本文だけ戻して添付を黙って落とさない）。
@@ -122,7 +146,6 @@ impl ChatState {
                 None => Waiting {
                     bubble: self.take_user_item(&message.id),
                     message,
-                    cancelling: false,
                 },
             });
         }
@@ -138,44 +161,65 @@ impl ChatState {
                 thumbnails: Vec::new(),
             }));
         }
+        // 応答の無い依頼は、発話が渡っていたら終わり。
+        self.claude_queue.cancels.retain(|c| {
+            !c.unanswered
+                || (c.withdrawn && c.draft.is_some())
+                || after.iter().any(|w| w.message.id == c.id)
+        });
         self.claude_queue.waiting = after;
     }
 
     /// 取り消された発話を消す。
     fn withdraw_queued(&mut self, id: &str) {
+        if let Some(cancel) = self.claude_queue.cancels.iter_mut().find(|c| c.id == id) {
+            cancel.withdrawn = true;
+        }
         self.claude_queue.waiting.retain(|w| w.message.id != id);
         self.claude_queue.forget_images(id);
         self.take_user_item(id);
         self.forget_thumbnails(id);
     }
 
-    /// 取り消しを始める。もう待っていない・頼み済みなら false。
-    fn begin_cancel_queued(&mut self, id: &str) -> bool {
-        self.claude_queue.error = None;
-        match self.claude_queue.find(id) {
-            Some(waiting) if !waiting.cancelling => {
-                waiting.cancelling = true;
-                true
-            }
-            _ => false,
+    /// 取り消しを始める。もう待っていない・頼み済み・`edit` なのに添付を戻せないなら false。
+    fn begin_cancel_queued(&mut self, id: &str, edit: bool) -> bool {
+        let queue = &mut self.claude_queue;
+        queue.error = None;
+        let draft = edit.then(|| queue.draft(id)).flatten();
+        if queue.is_cancelling(id)
+            || (edit && draft.is_none())
+            || !queue.waiting.iter().any(|w| w.message.id == id)
+        {
+            return false;
         }
+        queue.take_cancel(id);
+        queue.cancels.push(Cancel {
+            id: id.to_string(),
+            draft,
+            withdrawn: false,
+            unanswered: false,
+        });
+        true
     }
 
-    /// 取り消しの結果を受ける。取り消せたら true。
-    fn finish_cancel_queued(&mut self, id: &str, cancelled: Result<bool, String>) -> bool {
-        let error = match cancelled {
-            Ok(true) => {
-                self.withdraw_queued(id);
-                return true;
-            }
-            Ok(false) => "もう Claude に渡っているため、取り消せませんでした".to_string(),
-            Err(e) => format!("取り消しの結果を確認できませんでした: {e}"),
-        };
-        if let Some(waiting) = self.claude_queue.find(id) {
-            waiting.cancelling = false;
+    /// 応答を受ける。返すのは、入力欄へ戻す発話。
+    fn finish_cancel_queued(&mut self, id: &str, cancelled: Result<bool, String>) -> Option<Draft> {
+        if cancelled == Ok(true) {
+            self.withdraw_queued(id);
         }
-        self.claude_queue.error = Some(error);
-        false
+        let mut cancel = self.claude_queue.take_cancel(id)?;
+        if cancel.withdrawn {
+            return cancel.draft;
+        }
+        self.claude_queue.error = Some(match cancelled {
+            Err(e) => {
+                cancel.unanswered = true;
+                self.claude_queue.cancels.push(cancel);
+                format!("取り消しの結果を確認できませんでした: {e}")
+            }
+            Ok(_) => "もう Claude に渡っているため、取り消せませんでした".to_string(),
+        });
+        None
     }
 }
 
@@ -206,12 +250,7 @@ impl VpShell {
         let Some(chat) = self.claude_queue_chat(lane, session) else {
             return;
         };
-        let draft = if edit {
-            chat.claude_queue.draft(id)
-        } else {
-            None
-        };
-        if (edit && draft.is_none()) || !chat.begin_cancel_queued(id) {
+        if !chat.begin_cancel_queued(id, edit) {
             return;
         }
         let (lane, id) = (lane.to_string(), id.to_string());
@@ -228,10 +267,10 @@ impl VpShell {
                     .ok_or_else(|| "応答に結果がありません".to_string())
             });
             let _ = this.update_in(cx, |shell, window, cx| {
-                let cancelled = shell
+                let draft = shell
                     .claude_queue_chat(&lane, session)
-                    .is_some_and(|chat| chat.finish_cancel_queued(&id, result));
-                if cancelled && let Some(draft) = draft {
+                    .and_then(|chat| chat.finish_cancel_queued(&id, result));
+                if let Some(draft) = draft {
                     shell.restore_queued(&lane, session, draft, window, cx);
                 }
                 cx.notify();
@@ -239,6 +278,23 @@ impl VpShell {
         })
         .detach();
         cx.notify();
+    }
+
+    fn restore_recovered(
+        &mut self,
+        lane: &str,
+        session: u32,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self
+            .claude_queue_chat(lane, session)
+            .and_then(|chat| chat.claude_queue.take_cancel(id)?.draft);
+        if let Some(draft) = draft {
+            self.restore_queued(lane, session, draft, window, cx);
+            cx.notify();
+        }
     }
 
     fn restore_queued(
@@ -275,7 +331,7 @@ pub(crate) fn render_claude_queue(
     cx: &mut Context<VpShell>,
 ) -> Option<AnyElement> {
     let queue = &chat.claude_queue;
-    if queue.waiting.is_empty() && queue.error.is_none() {
+    if queue.waiting.is_empty() && queue.error.is_none() && queue.recovered().next().is_none() {
         return None;
     }
     let theme = shell.creo_theme(cx);
@@ -344,7 +400,7 @@ pub(crate) fn render_claude_queue(
                     )
                     .variant(CreoButtonVariant::Ghost)
                     .size(CreoButtonSize::S)
-                    .disabled(disabled || waiting.cancelling)
+                    .disabled(disabled || queue.is_cancelling(&message.id))
                     .on_click(cx.listener(move |shell, _, window, cx| {
                         shell.cancel_queued(&lane, session, &id, edit, window, cx);
                     })),
@@ -352,6 +408,33 @@ pub(crate) fn render_claude_queue(
             );
         }
         dock = dock.child(row);
+    }
+    for (id, draft) in queue.recovered() {
+        let (lane, id) = (lane.to_string(), id.to_string());
+        let label = format!("取り消した発話: {}", head_line(&draft.text, 100));
+        dock = dock.child(
+            bounded_block(div())
+                .flex()
+                .items_center()
+                .gap(logical_px(tokens::SPACING_XS))
+                .child(small(label.into(), theme.text_primary))
+                .child(
+                    fixed_slot(div()).child(
+                        CreoButton::new(
+                            SharedString::from(format!("claude-queue-restore-{session}-{id}")),
+                            "入力欄へ戻す",
+                        )
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .disabled(!draft_empty)
+                        .on_click(cx.listener(
+                            move |shell, _, window, cx| {
+                                shell.restore_recovered(&lane, session, &id, window, cx);
+                            },
+                        )),
+                    ),
+                ),
+        );
     }
     if let Some(error) = &queue.error {
         dock = dock.child(small(error.clone().into(), theme.text_secondary));
@@ -464,25 +547,78 @@ mod tests {
         );
     }
 
+    /// 添付つきの発話の「編集」を頼んだところ。
+    fn editing() -> (ChatState, Draft) {
+        let mut st = streaming();
+        send(&mut st, A, vec![image()]);
+        snapshot(&mut st, &[(A, 1)], &[]);
+        let draft = st.claude_queue.draft(A).unwrap();
+        assert!(st.begin_cancel_queued(A, true));
+        assert!(!st.begin_cancel_queued(A, true), "二度は頼まない");
+        (st, draft)
+    }
+
+    fn recovered(st: &ChatState) -> Vec<Draft> {
+        st.claude_queue
+            .recovered()
+            .map(|(_, d)| d.clone())
+            .collect()
+    }
+
+    /// 成立の知らせは、応答と一覧のどちらが先でもよく、応答は失われてもよい。
     #[test]
-    fn cancelling_removes_the_message_only_when_the_cli_agrees() {
-        for (result, cancelled) in [
-            (Ok(true), true),
-            (Ok(false), false),
-            (Err("timeout".to_string()), false),
-        ] {
-            let mut st = streaming();
-            send(&mut st, A, Vec::new());
-            snapshot(&mut st, &[(A, 0)], &[]);
-            assert!(st.begin_cancel_queued(A));
-            assert!(!st.begin_cancel_queued(A), "二度は頼まない");
-            assert_eq!(st.finish_cancel_queued(A, result), cancelled);
-            assert_eq!(waiting(&st).is_empty(), cancelled);
-            assert_eq!(st.claude_queue.error.is_none(), cancelled);
-            snapshot(&mut st, &[], if cancelled { &[A] } else { &[] });
-            assert_eq!(bubbles(&st).is_empty(), cancelled);
-            assert!(!st.begin_cancel_queued(A));
+    fn a_withdrawn_edit_returns_the_draft_whichever_news_comes_first() {
+        let lost = || Err("timeout".to_string());
+        for answer in [Ok(true), Ok(false), lost()] {
+            let (mut st, draft) = editing();
+            snapshot(&mut st, &[], &[A]);
+            assert_eq!(st.finish_cancel_queued(A, answer), Some(draft));
+            assert!(st.claude_queue.error.is_none() && recovered(&st).is_empty());
+            assert!(bubbles(&st).is_empty());
         }
+
+        let (mut st, draft) = editing();
+        assert_eq!(st.finish_cancel_queued(A, Ok(true)), Some(draft));
+        assert!(waiting(&st).is_empty() && bubbles(&st).is_empty());
+
+        let (mut st, draft) = editing();
+        assert_eq!(st.finish_cancel_queued(A, lost()), None);
+        assert!(st.claude_queue.error.is_some());
+        assert_eq!(waiting(&st), [A], "まだ待っている");
+        snapshot(&mut st, &[], &[A]);
+        snapshot(&mut st, &[], &[A]);
+        st.fold_event(&json!({"kind": "turn_completed"}));
+        assert_eq!(recovered(&st), [draft], "押すまで残す");
+    }
+
+    #[test]
+    fn a_message_that_reached_claude_stays_in_the_conversation() {
+        for answer in [Ok(false), Err("timeout".to_string())] {
+            let (mut st, _) = editing();
+            assert_eq!(st.finish_cancel_queued(A, answer), None);
+            assert!(st.claude_queue.error.is_some());
+            snapshot(&mut st, &[], &[]);
+            assert_eq!(bubbles(&st), [A]);
+            assert!(recovered(&st).is_empty() && st.claude_queue.cancels.is_empty());
+            assert!(!st.begin_cancel_queued(A, false), "もう待っていない");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_cancel_can_be_asked_again_and_a_plain_one_leaves_nothing() {
+        let (mut st, _) = editing();
+        st.finish_cancel_queued(A, Err("timeout".into()));
+        assert!(st.begin_cancel_queued(A, false));
+        assert_eq!(st.finish_cancel_queued(A, Ok(true)), None);
+        assert!(waiting(&st).is_empty() && recovered(&st).is_empty());
+        assert!(st.claude_queue.cancels.is_empty());
+
+        let (mut st, _) = editing();
+        st.finish_cancel_queued(A, Err("timeout".into()));
+        assert!(st.begin_cancel_queued(A, false));
+        st.finish_cancel_queued(A, Err("timeout".into()));
+        snapshot(&mut st, &[], &[A]);
+        assert!(st.claude_queue.cancels.is_empty());
     }
 
     #[test]

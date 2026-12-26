@@ -114,7 +114,7 @@ pub enum RepoMessage {
         suggestion: Option<String>,
     },
     /// Claude の中で順番を待っている発話の今の一覧。`PromptSuggestion` と同じ理由で単独の message にする。
-    /// `queued` から消えた発話は、`withdrawn` にあれば取り消し、無ければ Claude に渡っている。
+    /// `queued` から消えた発話は、`withdrawn` にあれば取り消し、無ければ Claude に渡ったか、engine と一緒に終わった。
     ClaudeSendQueue {
         lane: String,
         #[serde(default = "default_session_key")]

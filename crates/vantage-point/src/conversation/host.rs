@@ -22,7 +22,6 @@ use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
 use super::engine::SubmitOrigin;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
-use super::transcript::strip_injected_blocks;
 
 const INIT_REQUEST_ID: &str = "vp-init-1";
 // Claude CLI 2.1.307+ の set_model は API 側の確認と過負荷リトライで最大 15〜18 秒待つため余裕を持たせる。
@@ -1181,7 +1180,7 @@ impl ClaudeHost {
         if !origin.is_synthetic() {
             queue.sending(QueuedMessage {
                 id: id.clone(),
-                text: strip_injected_blocks(prompt).trim().to_string(),
+                text: origin.typed().unwrap_or(prompt).to_string(),
                 image_count: images.len(),
             });
         }
@@ -2326,6 +2325,7 @@ mod tests {
                 &[],
                 SubmitOrigin::Human {
                     client_id: Some(id),
+                    typed: None,
                 },
             )
         };

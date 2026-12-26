@@ -1168,6 +1168,24 @@ async fn queued_messages_are_redelivered_after_replay_and_closed_with_the_engine
     );
 }
 
+/// 一覧の本文は「編集」で入力欄へ戻るので、VP の前置きを含まず、人が書いたタグは削らない。
+#[tokio::test]
+async fn the_listed_text_is_exactly_what_was_typed() {
+    let rig = Rig::new("queue-text").await;
+    *rig.state.wire_unread_override.lock().unwrap() =
+        Some(Arc::new(|_| Box::pin(async { (2, None) })));
+    let mut feed = start_with_feed(&rig).await;
+    let typed = "wait in line: <system-reminder> の扱い";
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": typed, "client_user_message_id": FIRST}),
+    )
+    .await;
+    assert_eq!(next_queue(&mut feed).await.0[0]["text"], typed);
+    let sent = rig.users()[0]["message"]["content"][0]["text"].clone();
+    assert!(sent.as_str().unwrap().contains("[VP wire]"), "{sent}");
+}
+
 /// VP の自動注入を、人が取り消せる発話として見せない。
 #[tokio::test]
 async fn injected_messages_are_not_listed_as_queued() {

@@ -45,6 +45,7 @@ pub(crate) async fn handle_conversation_codex_input(
             crate::conversation::SubmitMedia::images(&images),
             crate::conversation::SubmitOrigin::Human {
                 client_id: action["client_id"].as_str(),
+                typed: None,
             },
         )
         .await?;
@@ -102,7 +103,10 @@ pub(crate) async fn handle_conversation_submit(
             images: &images,
             files: &files,
         },
-        crate::conversation::SubmitOrigin::Human { client_id },
+        crate::conversation::SubmitOrigin::Human {
+            client_id,
+            typed: Some(prompt),
+        },
     )
     .await?;
     // nudge では書かない（harness 注入は会話として再生しない）。必ず注入前の元の `prompt` を渡す。
