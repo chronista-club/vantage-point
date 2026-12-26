@@ -86,6 +86,14 @@ actions!(
         ToggleRrail,
         FocusPrevRrailTool,
         FocusNextRrailTool,
+        ToggleRrailPrs,
+        ToggleRrailCode,
+        ToggleRrailSkills,
+        ToggleRrailSubagents,
+        ToggleRrailChains,
+        ToggleRrailLogs,
+        ToggleRrailInspector,
+        ToggleRrailPlugins,
         ToggleBoard,
         OpenInTerminal,
         ToggleLaneSummary,
@@ -313,6 +321,29 @@ fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     }
 }
 
+/// R-Peek の各タブのショートカット。鍵は `RrailTab::shortcut_keystroke` が正本。
+/// Windows / Linux は Terminal に渡す。
+fn rrail_tab_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    use rrail::RrailTab;
+    let ctx = (!is_macos).then_some(NOT_TERMINAL_PANE_CONTEXT);
+    RrailTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let key = tab.shortcut_keystroke(is_macos);
+            match tab {
+                RrailTab::Prs => KeyBinding::new(key, ToggleRrailPrs, ctx),
+                RrailTab::Code => KeyBinding::new(key, ToggleRrailCode, ctx),
+                RrailTab::Skills => KeyBinding::new(key, ToggleRrailSkills, ctx),
+                RrailTab::Subagents => KeyBinding::new(key, ToggleRrailSubagents, ctx),
+                RrailTab::Chains => KeyBinding::new(key, ToggleRrailChains, ctx),
+                RrailTab::Logs => KeyBinding::new(key, ToggleRrailLogs, ctx),
+                RrailTab::Inspector => KeyBinding::new(key, ToggleRrailInspector, ctx),
+                RrailTab::Plugins => KeyBinding::new(key, ToggleRrailPlugins, ctx),
+            }
+        })
+        .collect()
+}
+
 /// Center 右上ヘッダの Board / Open in Terminal / Lane Summary のショートカット。
 /// 鍵と案内の文字は `workspace::HeaderShortcut` が正本（ヘッダの表示とずれない）。
 /// 非 macOS の新設 2 つは TerminalPane 内では奪わない（`ctrl-shift-b` は既存どおりどこでも効く）。
@@ -347,7 +378,7 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
 }
 
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
-/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/M/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
+/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Option+Cmd+P/E/S/A/C/L/I/U`, `Cmd+Shift+L/M/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -488,6 +519,7 @@ pub fn bind_shell_keys(cx: &mut App) {
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(rrail_focus_keybindings(cfg!(target_os = "macos")));
+    cx.bind_keys(rrail_tab_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
     buffer::bind_rich_text_keys(cx);
 
@@ -2217,6 +2249,30 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_toggle_rrail))
             .on_action(cx.listener(Self::on_focus_prev_rrail_tool))
             .on_action(cx.listener(Self::on_focus_next_rrail_tool))
+            .on_action(cx.listener(|shell, _: &ToggleRrailPrs, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Prs, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailCode, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Code, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailSkills, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Skills, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailSubagents, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Subagents, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailChains, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Chains, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailLogs, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Logs, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailInspector, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Inspector, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailPlugins, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Plugins, cx);
+            }))
             .on_action(cx.listener(Self::on_toggle_board))
             .on_action(cx.listener(Self::on_open_in_terminal))
             .on_action(cx.listener(Self::on_toggle_lane_summary))
@@ -3395,6 +3451,59 @@ mod tests {
             ctrl_matched.is_empty(),
             "ctrl-shift-p must remain unbound on non-macOS"
         );
+    }
+
+    #[test]
+    fn rrail_tab_keybindings_resolve_uniquely_against_all_shell_keys() {
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+
+        let action_name = |tab: rrail::RrailTab| {
+            use rrail::RrailTab;
+            match tab {
+                RrailTab::Prs => gpui::Action::name(&ToggleRrailPrs),
+                RrailTab::Code => gpui::Action::name(&ToggleRrailCode),
+                RrailTab::Skills => gpui::Action::name(&ToggleRrailSkills),
+                RrailTab::Subagents => gpui::Action::name(&ToggleRrailSubagents),
+                RrailTab::Chains => gpui::Action::name(&ToggleRrailChains),
+                RrailTab::Logs => gpui::Action::name(&ToggleRrailLogs),
+                RrailTab::Inspector => gpui::Action::name(&ToggleRrailInspector),
+                RrailTab::Plugins => gpui::Action::name(&ToggleRrailPlugins),
+            }
+        };
+
+        for is_macos in [true, false] {
+            let mut keymap = gpui::Keymap::default();
+            keymap.add_bindings(base_shell_bindings_for_test(is_macos));
+            keymap.add_bindings(header_shortcut_keybindings(is_macos));
+            keymap.add_bindings(section_keybindings(is_macos));
+            keymap.add_bindings(promote_lead_keybindings(is_macos));
+            keymap.add_bindings(rrail_focus_keybindings(is_macos));
+            keymap.add_bindings(switcher_context_keybindings());
+            keymap.add_bindings(rrail_tab_keybindings(is_macos));
+
+            for tab in rrail::RrailTab::ALL {
+                let key = tab.shortcut_keystroke(is_macos);
+                let ks = gpui::Keystroke::parse(key).expect("valid rail keystroke");
+                let resolve = |ctx: &[gpui::KeyContext]| -> Vec<&'static str> {
+                    let (matched, _) = keymap.bindings_for_input(std::slice::from_ref(&ks), ctx);
+                    matched.iter().map(|b| b.action().name()).collect()
+                };
+                assert_eq!(
+                    resolve(std::slice::from_ref(&shell_ctx)),
+                    vec![action_name(tab)],
+                    "{key} must resolve uniquely (macos={is_macos})"
+                );
+                // macOS は Terminal 内でも効き、Windows / Linux は Terminal に渡す
+                let in_term = resolve(&[shell_ctx.clone(), term_ctx.clone()]);
+                assert_eq!(
+                    !in_term.is_empty(),
+                    is_macos,
+                    "{key} inside TerminalPane (macos={is_macos})"
+                );
+            }
+        }
     }
 
     #[test]
