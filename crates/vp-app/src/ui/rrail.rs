@@ -144,8 +144,8 @@ impl RrailTab {
 
     /// このタブを開くショートカット（GPUI の keystroke 表記）。keymap（`ui::rrail_tab_keybindings`）と
     /// レールの案内はここから読む。macOS は巡回の `⌥⌘[` / `⌥⌘]` と同じ `⌥⌘`。Windows / Linux は
-    /// `Alt+Shift` の P / A / L が使用済みなので `Ctrl+Alt+Shift`（AltGr を兼ねる配列では、GPUI が
-    /// 入力欄での文字入力を優先する）。
+    /// `Alt+Shift` の P / A / L が使用済みなので `Ctrl+Alt+Shift`（Windows の AltGr を兼ねる配列では、
+    /// GPUI が入力欄での文字入力を優先する）。
     #[must_use]
     pub(crate) const fn shortcut_keystroke(self, is_macos: bool) -> &'static str {
         match (self, is_macos) {
