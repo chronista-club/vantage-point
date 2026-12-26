@@ -37,7 +37,7 @@ pub(crate) fn interrupt_undelivered_event(reason: &str) -> serde_json::Value {
     })
 }
 
-/// `pane` envelope の event。外側に添えられた Context の内訳を event の中へ移す。
+/// `pane` envelope の event。外側に添えられた Context の内訳と、ファイルを戻せる発話の id を event の中へ移す。
 /// 次の発話の候補と、Claude の中で待っている発話は、会話の event ではなく単独の message で届くので、同じ形に直す。
 fn pane_event(payload: &serde_json::Value) -> Option<serde_json::Value> {
     if payload["type"] == "prompt_suggestion" {
@@ -47,17 +47,22 @@ fn pane_event(payload: &serde_json::Value) -> Option<serde_json::Value> {
         }));
     }
     if payload["type"] == "claude_send_queue" {
-        return Some(serde_json::json!({
-            "kind": "claude_send_queue",
-            "queued": payload["queued"],
-            "withdrawn": payload["withdrawn"],
-        }));
+        let mut event = serde_json::json!({ "kind": "claude_send_queue" });
+        // 無い項目を null で足すと、項目の少ない古い daemon の一覧が丸ごと読めなくなる。
+        for key in ["queued", "withdrawn", "turn_starts"] {
+            if let Some(value) = payload.get(key) {
+                event[key] = value.clone();
+            }
+        }
+        return Some(event);
     }
     let mut event = payload.get("event")?.clone();
-    if let (Some(fields), Some(breakdown)) =
-        (event.as_object_mut(), payload.get("context_breakdown"))
-    {
-        fields.insert("context_breakdown".into(), breakdown.clone());
+    if let Some(fields) = event.as_object_mut() {
+        for key in ["context_breakdown", "checkpoint"] {
+            if let Some(value) = payload.get(key) {
+                fields.insert(key.into(), value.clone());
+            }
+        }
     }
     Some(event)
 }
@@ -313,12 +318,39 @@ mod tests {
         assert_eq!(
             pane_event(&serde_json::json!({
                 "type": "claude_send_queue", "lane": "vp/lane/lead", "session": 2,
-                "queued": queued.clone(), "withdrawn": ["b"],
+                "queued": queued.clone(), "withdrawn": ["b"], "turn_starts": ["c"],
             })),
             Some(serde_json::json!({
-                "kind": "claude_send_queue", "queued": queued, "withdrawn": ["b"],
+                "kind": "claude_send_queue", "queued": queued, "withdrawn": ["b"], "turn_starts": ["c"],
             }))
         );
+    }
+
+    /// GUI だけ先に更新した時、daemon は `turn_starts` を知らない。
+    #[test]
+    fn a_send_queue_from_an_older_daemon_is_still_shown() {
+        let event = pane_event(&serde_json::json!({
+            "type": "claude_send_queue", "lane": "vp/lane/lead", "session": 1,
+            "queued": [{"id": "a", "text": "t", "image_count": 0}], "withdrawn": [],
+        }))
+        .expect("event");
+        assert!(event.get("turn_starts").is_none());
+        let mut chat = crate::chat::model::ChatState::new();
+        chat.fold_event(
+            &serde_json::json!({"kind": "user_message", "text": "t", "client_id": "a"}),
+        );
+        chat.fold_event(&event);
+        assert!(chat.items.is_empty(), "待っている発話は会話から外れる");
+    }
+
+    #[test]
+    fn pane_event_carries_the_checkpoint_of_a_message() {
+        let event = pane_event(&serde_json::json!({
+            "type": "conversation_event", "lane": "vp/lane/lead", "session": 1,
+            "event": {"kind": "user_message", "text": "t"}, "checkpoint": "u1",
+        }))
+        .expect("event");
+        assert_eq!(event["checkpoint"], "u1");
     }
 
     #[test]

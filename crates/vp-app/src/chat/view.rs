@@ -588,6 +588,17 @@ impl ChatAutoScrollState {
 /// Chat ペインを識別する `(lane address key, session key)`。
 pub(crate) type ChatPaneKey = (String, u32);
 
+/// このフレームで描く Chat ペインを伝える。描かないペインはスクロールに印を付け、ファイルを戻す確認を取り下げる。
+/// chat を描かない画面でも、空の一覧で呼ぶ。
+pub(crate) fn sync_rendered_chats(
+    scrolls: &mut ChatPaneScrolls,
+    chats: &mut HashMap<String, HashMap<u32, ChatState>>,
+    rendered: &[ChatPaneKey],
+) {
+    scrolls.sync_inactive(rendered);
+    super::claude_rewind::withdraw_hidden(chats, rendered);
+}
+
 /// Chat ペインごとの自動スクロール状態。並列表示で 2 つの Chat を同時に描いても、
 /// 片方のスクロール位置・最下部追従がもう片方に漏れないよう `(lane, session)` で分ける。
 #[derive(Debug, Default)]
@@ -614,7 +625,7 @@ impl ChatPaneScrolls {
 
     /// このフレームで描かない Chat ペインに印を付ける。読んでいた位置と最下部追従は保ち、
     /// 追従中だったペインだけが次に表示されたとき最下部へ進む。
-    pub fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
+    fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
         for (key, state) in &mut self.states {
             if !rendered.contains(key) {
                 state.mark_inactive();
@@ -1262,6 +1273,11 @@ pub(crate) fn render_chat_view(
         super::prompt_suggestion::render_prompt_suggestion(shell, lane, session_key, &chat, cx)
     {
         root = root.child(suggestion);
+    }
+    if let Some(rewind) =
+        super::claude_rewind::render_claude_rewind(shell, lane, session_key, &chat, cwd, cx)
+    {
+        root = root.child(rewind);
     }
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
@@ -2564,6 +2580,7 @@ fn render_single_item(
             text,
             image_count,
             submission_id,
+            checkpoint,
             thumbnails,
             ..
         } => {
@@ -2598,6 +2615,15 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
+            header = header.children(super::claude_rewind::render_rewind_chip(
+                shell,
+                lane,
+                session_key,
+                chat,
+                checkpoint.as_deref(),
+                &theme,
+                cx,
+            ));
             let mut band = flat_user_band(&theme).child(header);
             if !thumbnails.is_empty() {
                 band = band.child(render_zoomable_thumbnail_strip(

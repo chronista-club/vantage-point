@@ -19,6 +19,7 @@ use crate::repo::unison_server::dispatch_repo_method;
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$*" in *--input-format*) ;; *) exit 1 ;; esac
 printf '%s' "$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" > '@DIR@/bg-ceiling'
+printf '%s' "$CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING" > '@DIR@/checkpointing'
 frame() { printf '{"type":"system","subtype":"session_title_changed","title":"%s","session_id":"s"}\n' "$1"; }
 lifecycle() { printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s","uuid":"x","session_id":"s"}\n' "$1" "$2"; }
 while IFS= read -r line; do
@@ -72,6 +73,11 @@ while IFS= read -r line; do
         lifecycle "$id" cancelled; done=true
       fi
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"cancelled":%s}}}\n' "$rid" "$done" ;;
+    *'"subtype":"rewind_files"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/rewind.json')" ;;
+    *'take it now'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      lifecycle "$id" queued; lifecycle "$id" started ;;
     *'wait in line'*)
       lifecycle "$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')" queued ;;
     *'"text":"add-command"'*)
@@ -1145,6 +1151,168 @@ async fn a_queued_message_can_be_cancelled_until_claude_takes_it() {
             .await
             .is_err()
     );
+}
+
+/// GUI は、turn を始めたと知らされた発話にだけ「ファイルを戻す」を出す。
+#[tokio::test]
+async fn a_message_that_starts_a_turn_is_announced() {
+    let rig = Rig::new("turn-start").await;
+    let mut feed = start_with_feed(&rig).await;
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": "take it now", "client_user_message_id": FIRST}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, message) = feed.0.recv().await.expect("router");
+            let message = serde_json::to_value(message).unwrap();
+            if message["turn_starts"] == json!([FIRST]) {
+                assert_eq!(message["type"], "claude_send_queue");
+                assert_eq!(message["queued"], json!([]));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn_starts が届かない");
+}
+
+fn rewind(dry_run: bool) -> Value {
+    json!({"session": 1, "user_message_id": FIRST, "dry_run": dry_run})
+}
+
+#[tokio::test]
+async fn files_are_previewed_and_rewound_without_restarting_the_engine() {
+    let rig = Rig::new("rewind").await;
+    rig.start().await;
+    let checkpointing = std::fs::read_to_string(rig.dir.join("checkpointing")).unwrap();
+    assert_eq!(checkpointing, "1");
+    let reply = |v: Value| std::fs::write(rig.dir.join("rewind.json"), v.to_string()).unwrap();
+    let method = "conversation_rewind_files";
+
+    reply(json!({"canRewind": true, "filesChanged": ["/w/a.rs"], "insertions": 3, "deletions": 1}));
+    assert_eq!(
+        rig.call(method, rewind(true)).await,
+        json!({"can_rewind": true, "files_changed": ["/w/a.rs"],
+            "insertions": 3, "deletions": 1, "skipped_links": 0})
+    );
+    reply(json!({"canRewind": true, "skippedLinks": 2}));
+    let done = rig.call(method, rewind(false)).await;
+    assert_eq!(
+        (&done["can_rewind"], &done["skipped_links"]),
+        (&json!(true), &json!(2))
+    );
+    reply(json!({"canRewind": false, "error": "No file checkpoint found for this message."}));
+    let refused = rig.call(method, rewind(true)).await;
+    assert_eq!(
+        refused["error"],
+        "No file checkpoint found for this message."
+    );
+    reply(json!({"canRewind": true}));
+    assert!(
+        rig.try_call(method, rewind(true)).await.is_err(),
+        "変更なしと読まない"
+    );
+
+    assert_eq!(
+        rig.requests("rewind_files"),
+        [true, false, true, true].map(|dry_run| json!({
+            "subtype": "rewind_files", "user_message_id": FIRST, "dry_run": dry_run
+        }))
+    );
+    assert_eq!(rig.requests("initialize").len(), 1, "再起動しない");
+}
+
+/// 省略を実行と読むと、確認していないファイルを書き換える。
+#[tokio::test]
+async fn an_incomplete_rewind_request_never_reaches_the_engine() {
+    let rig = Rig::new("rewind-invalid").await;
+    let method = "conversation_rewind_files";
+    assert!(
+        rig.try_call(method, rewind(true)).await.is_err(),
+        "眠っている engine は起こさない"
+    );
+    rig.start().await;
+    for payload in [
+        json!({"session": 1, "user_message_id": FIRST}),
+        json!({"session": 1, "user_message_id": FIRST, "dry_run": "false"}),
+        json!({"session": 1, "user_message_id": "", "dry_run": true}),
+        json!({"session": 1, "dry_run": true}),
+        json!({"user_message_id": FIRST, "dry_run": true}),
+    ] {
+        assert!(
+            rig.try_call(method, payload.clone()).await.is_err(),
+            "{payload}"
+        );
+    }
+    assert!(rig.requests("rewind_files").is_empty());
+}
+
+/// 確認を出した後に、別の client や wire が turn を始めることがある。
+#[tokio::test]
+async fn files_are_not_rewound_while_claude_is_working() {
+    use crate::conversation::ConversationEvent as E;
+    let rig = Rig::new("rewind-busy").await;
+    rig.start().await;
+    std::fs::write(
+        rig.dir.join("rewind.json"),
+        r#"{"canRewind":true,"filesChanged":[]}"#,
+    )
+    .unwrap();
+    let progress = &rig.state.topic_router.conversation_progress;
+    let lane = rig.addr.canonical();
+    progress.observe(&lane, 1, &E::MessageChunk { text: "x".into() });
+    let method = "conversation_rewind_files";
+    let refused = rig.call(method, rewind(false)).await;
+    assert_eq!(refused["can_rewind"], false);
+    assert!(refused["error"].is_string());
+    assert!(rig.requests("rewind_files").is_empty());
+    assert_eq!(
+        rig.call(method, rewind(true)).await["can_rewind"],
+        true,
+        "下見はできる"
+    );
+
+    progress.observe(
+        &lane,
+        1,
+        &E::TurnCompleted {
+            session_id: "s".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        },
+    );
+    assert_eq!(rig.call(method, rewind(false)).await["can_rewind"], true);
+}
+
+/// 応答を待つ間に lock を握ると、同じ repo の全 lane が止まる。
+#[tokio::test]
+async fn waiting_for_a_rewind_does_not_hold_the_lane_pool() {
+    let rig = Rig::new("rewind-lock").await;
+    rig.start().await;
+    let fifo = rig.dir.join("rewind.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let call = async { rig.call("conversation_rewind_files", rewind(false)).await };
+    let meanwhile = async {
+        rig.until("request", |r| r.requests("rewind_files").len() == 1)
+            .await;
+        let free = tokio::time::timeout(Duration::from_secs(5), rig.state.lane_pool.write()).await;
+        assert!(free.is_ok(), "lane_pool が空かない");
+        drop(free);
+        tokio::fs::write(&fifo, r#"{"canRewind":true}"#)
+            .await
+            .unwrap();
+    };
+    let (done, ()) = tokio::join!(call, meanwhile);
+    assert_eq!(done["can_rewind"], true);
 }
 
 /// 開き直した GUI は、送った発話の控えを持たない。

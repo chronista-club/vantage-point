@@ -24,6 +24,7 @@
 //! - [`agy_artifacts`]: agy の Artifact（計画書・Blueprint）のカードと Board への投影、承認・フィードバック。
 //! - [`plan_checklist`]: 常駐ステップ表示（agy の `update_steps` / Claude の `TodoWrite`）。
 //! - [`claude_queue`]: 応答中に送って、Claude の中で順番を待っている発話（表示・取り消し・編集）。
+//! - [`claude_rewind`]: 発話を送る前の状態へファイルを戻す、Claude の `rewind_files` の下見と確認。
 //! - [`prompt_suggestion`]: Composer 直上の「次の発話の候補」チップ（Claude）。
 //! - [`thumb_cache`]: 添付画像の縮小サムネイル生成（展開爆弾ガード付き）と `scratch/chat-thumbs` 軽量キャッシュ。
 
@@ -33,6 +34,7 @@ pub mod at_mention;
 pub mod attachments;
 pub(crate) mod claude_control;
 pub mod claude_queue;
+pub mod claude_rewind;
 pub mod claude_tasks;
 pub mod composer_input;
 pub mod engine_strip;

@@ -1,10 +1,11 @@
 //! 稼働中の `ClaudeHost` へ turn を起こさずに問い合わせる RPC（`@` / `/` の候補、MCP の状態と操作、背景の shell、
-//! 順番を待つ発話の取り消し）。
+//! 順番を待つ発話の取り消し、ファイルの巻き戻し）。
 use serde_json::{Value, json};
 
 use super::lane::LaneAddress;
 use super::state::RepoState;
-use crate::conversation::ClaudeConfigHandle;
+use crate::conversation::progress::ProgressPhase;
+use crate::conversation::{ClaudeConfigHandle, RewindFilesResult};
 use crate::lane::session_registry::SessionKey;
 
 fn target(method: &str, payload: &Value) -> Result<(LaneAddress, SessionKey), String> {
@@ -113,4 +114,35 @@ pub(crate) async fn handle_cancel_queued(
     let message_id = required(method, &payload, "message_id")?;
     let host = live_host(state, method, &payload).await?;
     Ok(json!({ "cancelled": host.cancel_queued(message_id).await? }))
+}
+
+/// `can_rewind: false` は失敗ではなく、戻せない理由を表す。`dry_run` の省略は、下見にも実行にも倒さず断る。
+pub(crate) async fn handle_rewind_files(
+    state: &RepoState,
+    payload: Value,
+) -> Result<Value, String> {
+    let method = "conversation_rewind_files";
+    let message_id = required(method, &payload, "user_message_id")?;
+    let dry_run = payload["dry_run"]
+        .as_bool()
+        .ok_or_else(|| format!("{method}: dry_run 未指定"))?;
+    let host = live_host(state, method, &payload).await?;
+    let (addr, session) = target(method, &payload)?;
+    // 確認を出した後に、wire や別の client が turn を始めていることがある。
+    let phase = state
+        .topic_router
+        .conversation_progress
+        .view(&addr.canonical(), session)
+        .map(|view| view.phase);
+    if !dry_run
+        && matches!(
+            phase,
+            Some(ProgressPhase::Working | ProgressPhase::Requesting)
+        )
+    {
+        return Ok(json!(RewindFilesResult::refused(
+            "Claude が作業中です。終わってからもう一度試してください"
+        )));
+    }
+    Ok(json!(host.rewind_files(message_id, dry_run).await?))
 }

@@ -597,7 +597,11 @@ pub(crate) fn render_world_center(
 fn hide_non_workspace_surfaces(shell: &mut VpShell, cx: &mut Context<VpShell>) {
     shell.board_ui.clear_image_viewer(cx);
     shell.board_ui.hide_webview();
-    shell.chat_ui.scrolls.sync_inactive(&[]);
+    crate::chat::view::sync_rendered_chats(
+        &mut shell.chat_ui.scrolls,
+        &mut shell.ui.chat_models,
+        &[],
+    );
     shell.pane_drag = None;
 }
 
