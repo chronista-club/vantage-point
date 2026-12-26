@@ -588,6 +588,17 @@ impl ChatAutoScrollState {
 /// Chat ペインを識別する `(lane address key, session key)`。
 pub(crate) type ChatPaneKey = (String, u32);
 
+/// このフレームで描く Chat ペインを伝える。描かないペインはスクロールに印を付け、ファイルを戻す確認を取り下げる。
+/// chat を描かない画面でも、空の一覧で呼ぶ。
+pub(crate) fn sync_rendered_chats(
+    scrolls: &mut ChatPaneScrolls,
+    chats: &mut HashMap<String, HashMap<u32, ChatState>>,
+    rendered: &[ChatPaneKey],
+) {
+    scrolls.sync_inactive(rendered);
+    super::claude_rewind::withdraw_hidden(chats, rendered);
+}
+
 /// Chat ペインごとの自動スクロール状態。並列表示で 2 つの Chat を同時に描いても、
 /// 片方のスクロール位置・最下部追従がもう片方に漏れないよう `(lane, session)` で分ける。
 #[derive(Debug, Default)]
@@ -614,7 +625,7 @@ impl ChatPaneScrolls {
 
     /// このフレームで描かない Chat ペインに印を付ける。読んでいた位置と最下部追従は保ち、
     /// 追従中だったペインだけが次に表示されたとき最下部へ進む。
-    pub fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
+    fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
         for (key, state) in &mut self.states {
             if !rendered.contains(key) {
                 state.mark_inactive();

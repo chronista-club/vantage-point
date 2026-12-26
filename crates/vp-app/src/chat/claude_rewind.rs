@@ -117,10 +117,16 @@ impl ClaudeRewind {
 }
 
 impl ChatState {
+    /// turn が始まっている。読み直しの間は、流れてくる過去の本文と今の応答を見分けられないので数えない
+    /// （作業中の実行は daemon が断る）。
+    fn turn_is_open(&self) -> bool {
+        !self.replaying && !self.between_turns()
+    }
+
     /// 会話の event を受けた後に、turn が始まっていれば下見を取り下げる。
     /// 読み直しは focus を移しただけでも起きるので、それだけでは取り下げない（実行の前に確かめ直す）。
     pub(super) fn review_rewind(&mut self) {
-        if !self.replaying && !self.between_turns() {
+        if self.turn_is_open() {
             self.claude_rewind.withdraw();
         }
     }
@@ -171,7 +177,7 @@ impl ChatState {
 
     /// 「戻す」が押された。確認を出していない・もう押された・応答中なら None。
     fn begin_rewind(&mut self) -> Option<(u64, String)> {
-        if !self.between_turns() {
+        if self.turn_is_open() {
             return None;
         }
         let request = self.claude_rewind.request.as_mut()?;
@@ -184,7 +190,7 @@ impl ChatState {
 
     /// 確かめ直した下見が、見せた内容と同じ時だけ実行に移す。true なら実行を送る。
     fn finish_recheck(&mut self, seq: u64, result: Result<Outcome, String>) -> bool {
-        let between_turns = self.between_turns();
+        let turn_is_open = self.turn_is_open();
         let Some(request) = self.claude_rewind.request_mut(seq) else {
             return false;
         };
@@ -192,7 +198,7 @@ impl ChatState {
             return false;
         };
         request.step = match result {
-            _ if !between_turns => {
+            _ if turn_is_open => {
                 Step::Result("Claude が作業を始めたため、戻していません".to_string())
             }
             Err(e) => Step::Result(format!("変更を確かめ直せなかったため、戻していません: {e}")),
@@ -233,7 +239,7 @@ impl ChatState {
 }
 
 /// 描いていない session の下見を取り下げる。戻って来た時に、離れる前の確認を残さない。
-pub(crate) fn withdraw_hidden(
+pub(super) fn withdraw_hidden(
     chats: &mut HashMap<String, HashMap<u32, ChatState>>,
     rendered: &[ChatPaneKey],
 ) {
@@ -498,6 +504,7 @@ pub(crate) fn render_claude_rewind(
 
 #[cfg(test)]
 mod tests {
+    use super::super::view::sync_rendered_chats;
     use super::*;
     use serde_json::Value;
 
@@ -733,6 +740,27 @@ mod tests {
         assert_eq!(step(&st), None, "読み直したら応答中だった");
     }
 
+    /// 分割表示で「戻す」を押すと、focus の移動による読み直しと、確かめ直しが同時に走る。
+    #[test]
+    fn rereading_is_not_mistaken_for_claude_working() {
+        let past = |st: &mut ChatState| {
+            st.fold_event(&json!({"kind": "replay_start"}));
+            st.fold_event(&json!({"kind": "message_chunk", "text": "過去の本文"}));
+        };
+        let (mut st, seq) = confirming();
+        past(&mut st);
+        assert!(st.begin_rewind().is_some(), "押したのに反応しない");
+        assert!(st.finish_recheck(seq, two_files()));
+
+        let (mut st, seq) = confirming();
+        st.begin_rewind().unwrap();
+        past(&mut st);
+        assert!(st.finish_recheck(seq, two_files()));
+        st.fold_event(&json!({"kind": "replay_end", "in_flight": false}));
+        st.finish_rewind(seq, outcome(json!({"can_rewind": true})));
+        assert_eq!(note(&st), "2 個のファイルを戻しました");
+    }
+
     /// 切れていた間の turn・別の client・利用者の編集など、下見が古くなる道筋は知り尽くせない。
     #[test]
     fn nothing_is_executed_unless_the_files_are_still_as_shown() {
@@ -785,7 +813,8 @@ mod tests {
             ),
             ("r/lane/b".to_string(), HashMap::from([(1, confirming().0)])),
         ]);
-        withdraw_hidden(&mut chats, &[("r/lane/a".to_string(), 1)]);
+        let mut scrolls = Default::default();
+        sync_rendered_chats(&mut scrolls, &mut chats, &[("r/lane/a".to_string(), 1)]);
         assert!(step(&chats["r/lane/a"][&1]).is_some());
         assert!(step(&chats["r/lane/a"][&2]).is_none());
         assert!(
@@ -793,6 +822,10 @@ mod tests {
             "押した後の結果は残す"
         );
         assert!(step(&chats["r/lane/b"][&1]).is_none());
+        // chat を 1 つも描かない画面（Bokka など）。
+        sync_rendered_chats(&mut scrolls, &mut chats, &[]);
+        assert!(step(&chats["r/lane/a"][&1]).is_none());
+        assert!(step(&chats["r/lane/a"][&3]).is_some());
     }
 
     /// 答えた直後は、次の出力が届くまで応答中に見えない。

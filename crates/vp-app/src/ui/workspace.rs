@@ -499,7 +499,11 @@ pub(crate) fn render_workspace(
     else {
         shell.board_ui.clear_image_viewer(cx);
         shell.board_ui.hide_webview();
-        shell.chat_ui.scrolls.sync_inactive(&[]);
+        crate::chat::view::sync_rendered_chats(
+            &mut shell.chat_ui.scrolls,
+            &mut shell.ui.chat_models,
+            &[],
+        );
         shell.pane_drag = None;
         return div()
             .flex_1()
@@ -943,8 +947,11 @@ pub(crate) fn render_workspace(
         .unwrap_or_else(|| vec![(addr.clone(), focused_key)]);
     // Board 最大化中は 1 つも描かないので、全 Chat ペインを「隠れている」として扱う
     let rendered_chat_keys: &[(String, u32)] = if render_body { &visible_chat_keys } else { &[] };
-    shell.chat_ui.scrolls.sync_inactive(rendered_chat_keys);
-    crate::chat::claude_rewind::withdraw_hidden(&mut shell.ui.chat_models, rendered_chat_keys);
+    crate::chat::view::sync_rendered_chats(
+        &mut shell.chat_ui.scrolls,
+        &mut shell.ui.chat_models,
+        rendered_chat_keys,
+    );
 
     let body: Option<AnyElement> = if !render_body {
         shell.pane_drag = None;
