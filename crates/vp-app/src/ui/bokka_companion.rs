@@ -3,19 +3,21 @@
 //! - 正本は [`vp_bokka::companions`]（ディスク上の `CONTEXT.md` / `MEMORY.md`）。ここは会話と編集の状態だけを持つ。
 //! - 送信のたびにディスクから読み直して system prompt を組む。頭脳を替えても同じ役割と記憶で話す。
 //! - `CONTEXT.md` / `MEMORY.md` を書くのは「保存」と、提案カードの「反映する」だけ。
+//! - 予定を走らせるのは daemon（[`vp_bokka::scheduler`]）。ここは `bokka.kdl` と記録を読み書きするだけで、
+//!   daemon が会話に足した返事は、下書きや応答中の発言に触らず末尾へ取り込む。
 //! - 判断は GPUI 非依存の [`CompanionCore`] / [`DocState`] に置き、描画と分ける。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, SystemTime};
 
+use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
 use creo_ui_gpui::{
     CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName, CreoIconSize, CreoInput,
-    CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList, CreoSurface,
-    CreoTextarea, CreoTheme, PresenceState, SurfaceElevation, SurfacePadding, TextareaSubmitMode,
-    logical_px, to_hsla, to_rgba, tokens,
+    CreoListGap, CreoPill, CreoPillSize, CreoPillVariant, CreoScrollList, CreoSurface, CreoSwitch,
+    CreoSwitchSize, CreoTextarea, CreoTheme, PresenceState, SurfaceElevation, SurfacePadding,
+    TextareaSubmitMode, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -23,29 +25,33 @@ use gpui::{
     prelude::FluentBuilder,
 };
 use vp_bokka::BokkaError;
+use vp_bokka::chat::{MAX_RESPONSE_BYTES, STOPPED_RESPONSE_MSG, StreamEvent, now_epoch_ms};
+use vp_bokka::companions::turn::{
+    ReadRevisions, finalize_reply, run_companion_turn, visible_reply,
+};
 use vp_bokka::companions::{
-    BrainSpec, Companion, CompanionChat, CompanionDoc, CompanionDocKind, CompanionEntry,
+    BrainSpec, CHAT_FILE, Companion, CompanionChat, CompanionDoc, CompanionDocKind, CompanionEntry,
     CompanionMessage, CompanionMeta, CompanionRole, FrontierEngine, ProposalMode, ProposalRecord,
-    ProposalStatus, apply_proposal, build_companion_system_prompt, create_companion_avoiding,
-    delete_companion, fits_in_prompt, list_companions, load_chat, load_companion, load_doc,
-    parse_proposals, save_chat, save_doc, set_brain, visible_streaming_text,
+    ProposalStatus, apply_proposal, build_companion_system_prompt, companions_root,
+    create_companion_avoiding, delete_companion, list_companions, load_chat, load_companion,
+    load_doc, save_chat, save_doc, set_brain, visible_streaming_text,
+};
+use vp_bokka::frontier::detect_engines;
+use vp_bokka::schedule::{
+    FRONTIER_DAILY_LIMIT, RunStatus, Schedule, ScheduleSpec, ScheduleState, add_schedule,
+    clear_unread, compute_next_run, delete_schedule, read_schedule_state, request_run,
+    set_schedule_enabled,
 };
 
 use super::VpShell;
-use super::bokka_chat::{
-    BokkaChatRole, EMPTY_RESPONSE_MSG, INTERRUPTED_ON_RESTART_MSG, MAX_HISTORY_CHARS,
-    MAX_RESPONSE_BYTES, PromptEntry, STOPPED_RESPONSE_MSG, StreamEvent, build_chat_body,
-    format_elapsed_ms, now_epoch_ms, select_prompt_turns, stream_local_chat, strip_think_blocks,
-};
-use super::bokka_frontier::{detect_engines, run_frontier_turn};
-use super::bokka_recall::truncate_chars;
+use super::bokka_chat::{INTERRUPTED_ON_RESTART_MSG, format_elapsed_ms};
 use super::world_center::WorldSelection;
 use super::world_panel::{BOKKA_NODE_LABEL, ensure_bokka_overview_fresh};
 
 pub(crate) const ADD_COMPANION_LABEL: &str = "+ Bokka";
-const UNLOADED_MODEL_HINT: &str =
-    "対象モデルを読み込むか、ヘッダーでモデルを「自動」に戻してください。";
-const PROPOSAL_ONLY_TEXT: &str = "（提案だけが届きました）";
+/// daemon が書いた返事や記録を見に行く間隔（World を開いている間だけ）。
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const SCHEDULES_OFF_NOTICE: &str = "外部へ送る頭脳に切り替えたため、予定をすべて OFF にしました。続ける予定は Schedules で ON にしてください";
 const DIRTY_PROPOSAL_NOTICE: &str =
     "に未保存の編集があります。保存するか元に戻してから反映してください";
 
@@ -134,21 +140,14 @@ struct ActiveTurn {
     generation: u64,
     assistant_id: u64,
     raw: String,
-    /// ローカルモデルは `<think>` を本文に混ぜる。フロンティアの返事にある `<think>` は本文そのもの。
     hides_think: bool,
     started_at_ms: u64,
-    /// この返事を書く時に全文を読ませた 2 枚の revision（省略した時は `None`）。
-    context_revision: Option<String>,
-    memory_revision: Option<String>,
+    read: ReadRevisions,
 }
 
 impl ActiveTurn {
     fn reply(&self) -> String {
-        if self.hides_think {
-            strip_think_blocks(&self.raw)
-        } else {
-            self.raw.clone()
-        }
+        visible_reply(self.hides_think, &self.raw)
     }
 }
 
@@ -218,6 +217,11 @@ impl CompanionCore {
         self.memory.observe_disk(latest.memory);
     }
 
+    /// 予定が書いた返事を会話の末尾に足す。応答中の発言・下書き・提案の状態には触らない。
+    pub(crate) fn absorb_scheduled(&mut self, disk: &CompanionChat) -> bool {
+        self.chat.absorb_scheduled(disk)
+    }
+
     /// 発言を足して新しい返事を始める。prompt には保存済みの版だけを使う。
     pub(crate) fn begin_turn(
         &mut self,
@@ -229,7 +233,7 @@ impl CompanionCore {
         if prompt.is_empty() || self.is_generating() || !self.meta.enabled {
             return None;
         }
-        let user_id = self.chat.messages.iter().map(|m| m.id).max().unwrap_or(0) + 1;
+        let user_id = self.chat.next_message_id();
         let message = |id, role, content: &str| CompanionMessage {
             id,
             role,
@@ -239,6 +243,7 @@ impl CompanionCore {
             elapsed_ms: None,
             error: None,
             proposals: Vec::new(),
+            schedule: None,
         };
         self.chat
             .messages
@@ -248,9 +253,6 @@ impl CompanionCore {
             .messages
             .push(message(user_id + 1, CompanionRole::Assistant, ""));
 
-        let read_revision = |doc: &CompanionDoc| {
-            fits_in_prompt(&self.meta.brain, &doc.text).then(|| doc.revision.clone())
-        };
         let generation = self.next_generation;
         self.next_generation += 1;
         self.active = Some(ActiveTurn {
@@ -259,8 +261,7 @@ impl CompanionCore {
             raw: String::new(),
             hides_think: matches!(self.meta.brain, BrainSpec::Local { .. }),
             started_at_ms: now_ms,
-            context_revision: read_revision(&saved.context),
-            memory_revision: read_revision(&saved.memory),
+            read: ReadRevisions::of(&self.meta.brain, saved),
         });
         Some(CompanionTicket {
             generation,
@@ -324,30 +325,13 @@ impl CompanionCore {
         };
         let text = active.reply();
         // 途中で終わった返事は、書きかけや閉じた提案ブロックも含めて届いたまま残す。
-        let (mut content, mut proposals) = (text.clone(), Vec::new());
-        let mut error = error;
-        if error.is_none() {
-            let (clean, found) = parse_proposals(&text);
-            content = clean;
-            proposals = found
-                .into_iter()
-                .map(|proposal| ProposalRecord {
-                    base_revision: match proposal.target {
-                        CompanionDocKind::Context => active.context_revision.clone(),
-                        CompanionDocKind::Memory => active.memory_revision.clone(),
-                    },
-                    status: ProposalStatus::Pending,
-                    proposal,
-                })
-                .collect();
-            if content.trim().is_empty() {
-                if proposals.is_empty() {
-                    error = Some(EMPTY_RESPONSE_MSG.to_string());
-                } else {
-                    content = PROPOSAL_ONLY_TEXT.to_string();
-                }
-            }
-        }
+        let (content, proposals, error) = match error {
+            Some(e) => (text, Vec::new(), Some(e)),
+            None => match finalize_reply(&text, &active.read) {
+                Ok((content, proposals)) => (content, proposals, None),
+                Err(e) => (text, Vec::new(), Some(e)),
+            },
+        };
         if let Some(m) = self
             .chat
             .messages
@@ -477,94 +461,190 @@ impl CompanionCore {
     }
 }
 
-// ── 頭脳の実行 ──────────────────────────────────────────────────────────────────────────────
+// ── 予定（純粋） ────────────────────────────────────────────────────────────────────────────
 
-/// 過去の会話を prompt に載せる上限（文字、最新の発言は含まない）。
-const fn history_limit(brain: &BrainSpec) -> usize {
-    match brain {
-        BrainSpec::Local { .. } => MAX_HISTORY_CHARS,
-        BrainSpec::Frontier { .. } => 60_000,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleKind {
+    Daily,
+    Every,
+    Once,
+}
+
+impl ScheduleKind {
+    const ALL: [Self; 3] = [Self::Daily, Self::Every, Self::Once];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Daily => "毎日",
+            Self::Every => "N 分おき",
+            Self::Once => "1 回だけ",
+        }
+    }
+
+    /// 入力欄の文字を予定に直す。全角の数字や `8:00` も受ける。
+    fn parse(self, raw: &str) -> Result<ScheduleSpec, String> {
+        let text: String = raw
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '０'..='９' => char::from_digit(c as u32 - '０' as u32, 10).unwrap_or(c),
+                '：' => ':',
+                '\u{3000}' | 'T' => ' ',
+                '/' | '／' | '－' => '-',
+                c => c,
+            })
+            .collect();
+        match self {
+            Self::Daily => NaiveTime::parse_from_str(&text, "%H:%M")
+                .map(|at| ScheduleSpec::Daily { at })
+                .map_err(|_| "時刻は 08:00 のように書いてください".to_string()),
+            Self::Every => text
+                .trim_end_matches('分')
+                .trim()
+                .parse()
+                .map(|minutes| ScheduleSpec::Every { minutes })
+                .map_err(|_| "間隔は 30 のように分で書いてください".to_string()),
+            Self::Once => NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M")
+                .map(|at| ScheduleSpec::Once { at })
+                .map_err(|_| "日時は 2027-01-01 08:00 のように書いてください".to_string()),
+        }
     }
 }
 
-/// prompt に載せる発言を選ぶ。最新の発言はそのまま、過去の発言は 1 つを上限の 1/4 までに縮める。
-/// こうすると、長文を貼った後でも直近の往復は必ず残る。
-fn prompt_turns(brain: &BrainSpec, history: &[CompanionMessage]) -> Vec<(BokkaChatRole, String)> {
-    let limit = history_limit(brain);
-    let latest = history.len().saturating_sub(1);
-    let texts: Vec<String> = history
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            if i == latest {
-                m.content.clone()
-            } else {
-                truncate_chars(&m.content, limit / 4)
-            }
-        })
-        .collect();
-    let latest_chars = texts.last().map_or(0, |t| t.chars().count());
-    let entries = history.iter().zip(&texts).map(|(m, text)| PromptEntry {
-        role: match m.role {
-            CompanionRole::User => BokkaChatRole::User,
-            CompanionRole::Assistant => BokkaChatRole::Assistant,
-        },
-        content: text,
-        failed: m.error.is_some(),
+/// 無人で外へ送ることの注意。ローカルの頭脳なら `None`。
+fn schedule_warning(brain: &BrainSpec) -> Option<String> {
+    let BrainSpec::Frontier { engine, .. } = brain else {
+        return None;
+    };
+    Some(format!(
+        "ON にすると、実行のたびに会話と CONTEXT.md / MEMORY.md が {} に送られ、利用枠や料金を使います（1 日 {FRONTIER_DAILY_LIMIT} 回まで）",
+        engine.label()
+    ))
+}
+
+/// `Schedules` タブの 1 件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScheduleRow {
+    /// 次回、または今の様子。
+    status: String,
+    last: Option<String>,
+    error: Option<String>,
+    /// 実行中・順番待ち（「今すぐ実行」を重ねて押せなくする）。
+    busy: bool,
+}
+
+fn schedule_row<Tz: TimeZone>(
+    s: &Schedule,
+    state: Option<&ScheduleState>,
+    paused: bool,
+    now: &DateTime<Tz>,
+) -> ScheduleRow
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let show = |t: DateTime<chrono::Utc>| {
+        t.with_timezone(&now.timezone())
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    };
+    let run = state.and_then(|st| st.runs.get(&s.id));
+    let running = run.is_some_and(|r| r.last_status == Some(RunStatus::Running));
+    let queued = run.is_some_and(|r| r.run_requested);
+    let status = if running {
+        "実行中…".to_string()
+    } else if queued {
+        "順番待ち（daemon がまもなく実行します）".to_string()
+    } else if paused {
+        "休止中".to_string()
+    } else if !s.enabled {
+        "OFF".to_string()
+    } else {
+        run.and_then(|r| r.next_run_at)
+            .or_else(|| compute_next_run(s, now, run.and_then(|r| r.last_run_at)))
+            .map_or_else(|| "OFF".to_string(), |t| format!("次回 {}", show(t)))
+    };
+    let last = run.and_then(|r| {
+        let result = match r.last_status? {
+            RunStatus::Running => return None,
+            RunStatus::Ok => "成功",
+            RunStatus::Error => "失敗",
+        };
+        let today = state.is_some_and(|st| st.day == Some(now.date_naive()));
+        let count = if today { r.run_count_today } else { 0 };
+        Some(format!(
+            "前回 {} {result} · 今日 {count} 回",
+            show(r.last_run_at?)
+        ))
     });
-    select_prompt_turns(entries, limit + latest_chars)
-        .into_iter()
-        .map(|(role, text)| (role, text.to_string()))
+    ScheduleRow {
+        status,
+        last,
+        error: run.and_then(|r| r.last_error.clone()),
+        busy: running || queued,
+    }
+}
+
+// ── ディスクの読み直し ──────────────────────────────────────────────────────────────────────
+
+/// `chat.json` が変わったかを見る目印。
+type ChatStamp = (SystemTime, u64);
+
+fn chat_stamp(data_dir: &Path, id: &str) -> Option<ChatStamp> {
+    let path = companions_root(data_dir).join(id).join(CHAT_FILE);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// 定期的な読み直しの結果。読むのは main thread の外で行う。
+struct DiskSnapshot {
+    /// 読み始めた時の [`BokkaCompanionsState::epoch`]。
+    epoch: u64,
+    entries: Vec<CompanionEntry>,
+    states: HashMap<String, ScheduleState>,
+    /// 前回から変わっていた会話。
+    chats: Vec<(String, Option<ChatStamp>, CompanionChat)>,
+}
+
+impl DiskSnapshot {
+    /// 読んでいる間に画面の操作が入っていたら、会話も含めて丸ごと捨てる。Bokka を消して同じ ID で
+    /// 作り直していると、前の Bokka の会話が混ざるため。次の読み直しで拾い直す。
+    fn if_current(self, epoch: u64) -> Option<Self> {
+        (self.epoch == epoch).then_some(self)
+    }
+}
+
+fn read_states(data_dir: &Path, entries: &[CompanionEntry]) -> HashMap<String, ScheduleState> {
+    entries
+        .iter()
+        .filter_map(|e| Some((e.id.clone(), read_schedule_state(data_dir, &e.id).ok()?)))
         .collect()
 }
 
-/// 1 ターン実行して `tx` へ流す。task を abort すると HTTP / CLI ごと止まる。
-async fn run_companion_turn(ticket: CompanionTicket, tx: async_channel::Sender<StreamEvent>) {
-    let started = Instant::now();
-    let owned = prompt_turns(&ticket.brain, &ticket.history);
-    let turns: Vec<(BokkaChatRole, &str)> = owned.iter().map(|(r, t)| (*r, t.as_str())).collect();
-    let (model, error) = match &ticket.brain {
-        BrainSpec::Local { model } => {
-            // 中止は task の abort で行うので、この旗は倒れない。
-            let cancel = AtomicBool::new(false);
-            let build = |m: &str| build_chat_body(m, &ticket.system_prompt, &turns);
-            match stream_local_chat(&cancel, model.as_deref(), UNLOADED_MODEL_HINT, build, &tx)
-                .await
-            {
-                Ok(m) => (Some(m), None),
-                Err((m, e)) => (m, Some(e)),
+fn read_snapshot(
+    epoch: u64,
+    data_dir: &Path,
+    open: &[(String, Option<ChatStamp>)],
+) -> vp_bokka::Result<DiskSnapshot> {
+    let entries = list_companions(data_dir)?;
+    // 記録 → 会話の順に読む。未読の印が見えたなら、その返事は会話にも入っている。
+    let states = read_states(data_dir, &entries);
+    let chats = open
+        .iter()
+        .filter_map(|(id, seen)| {
+            // 目印を先に取る。読んだ後に書かれた分は、次の回で拾う。
+            let stamp = chat_stamp(data_dir, id);
+            if stamp.is_none() || stamp == *seen {
+                return None;
             }
-        }
-        BrainSpec::Frontier { engine, model } => {
-            let label = frontier_label(*engine, model.as_deref());
-            let _ = tx.send(StreamEvent::Model(label.clone())).await;
-            let reply =
-                run_frontier_turn(*engine, model.as_deref(), &ticket.system_prompt, &turns).await;
-            let error = match reply {
-                Ok(text) => {
-                    let _ = tx.send(StreamEvent::Delta(text)).await;
-                    None
-                }
-                Err(e) => Some(e),
-            };
-            (Some(label), error)
-        }
-    };
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let _ = tx
-        .send(StreamEvent::Finished {
-            model,
-            elapsed_ms,
-            error,
+            Some((id.clone(), stamp, load_chat(data_dir, id).ok()?))
         })
-        .await;
-}
-
-fn frontier_label(engine: FrontierEngine, model: Option<&str>) -> String {
-    model.map_or_else(
-        || engine.label().to_string(),
-        |m| format!("{} · {m}", engine.label()),
-    )
+        .collect();
+    Ok(DiskSnapshot {
+        epoch,
+        entries,
+        states,
+        chats,
+    })
 }
 
 // ── GPUI 状態 ───────────────────────────────────────────────────────────────────────────────
@@ -573,16 +653,18 @@ fn frontier_label(engine: FrontierEngine, model: Option<&str>) -> String {
 pub(crate) enum CompanionTab {
     Context,
     Memory,
+    Schedules,
     Mixins,
 }
 
 impl CompanionTab {
-    const ALL: [Self; 3] = [Self::Context, Self::Memory, Self::Mixins];
+    const ALL: [Self; 4] = [Self::Context, Self::Memory, Self::Schedules, Self::Mixins];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Context => "CONTEXT.md",
             Self::Memory => "MEMORY.md",
+            Self::Schedules => "Schedules",
             Self::Mixins => "Mixins",
         }
     }
@@ -591,7 +673,47 @@ impl CompanionTab {
         match self {
             Self::Context => Some(CompanionDocKind::Context),
             Self::Memory => Some(CompanionDocKind::Memory),
-            Self::Mixins => None,
+            Self::Schedules | Self::Mixins => None,
+        }
+    }
+}
+
+struct ScheduleForm {
+    kind: ScheduleKind,
+    time: Entity<CreoInput>,
+    minutes: Entity<CreoInput>,
+    date_time: Entity<CreoInput>,
+    prompt: Entity<CreoTextarea>,
+    error: Option<String>,
+    confirm_delete: Option<String>,
+}
+
+impl ScheduleForm {
+    fn new(cx: &mut Context<VpShell>) -> Self {
+        let mut input = |placeholder: &'static str| cx.new(|cx| CreoInput::new(placeholder, cx));
+        Self {
+            kind: ScheduleKind::Daily,
+            time: input("時刻（例: 08:00）"),
+            minutes: input("間隔（分、例: 30）"),
+            date_time: input("日時（例: 2027-01-01 08:00）"),
+            prompt: cx.new(|cx| {
+                CreoTextarea::new(
+                    "その時に話しかける内容（例: 今日の予定を一緒に整理して）",
+                    cx,
+                )
+                .with_submit_mode(TextareaSubmitMode::NewlineOnEnter)
+                .with_rows(2, Some(6))
+            }),
+            error: None,
+            confirm_delete: None,
+        }
+    }
+
+    const fn when(&self) -> &Entity<CreoInput> {
+        match self.kind {
+            ScheduleKind::Daily => &self.time,
+            ScheduleKind::Every => &self.minutes,
+            ScheduleKind::Once => &self.date_time,
         }
     }
 }
@@ -609,6 +731,9 @@ struct CompanionView {
     persist_rev: u64,
     /// 最後に書いた世代。`u64::MAX` は「削除済み。もう書くな」。
     persisted: Arc<Mutex<u64>>,
+    schedule_form: ScheduleForm,
+    /// 最後に取り込んだ `chat.json`。
+    chat_seen: Option<ChatStamp>,
 }
 
 impl CompanionView {
@@ -643,6 +768,9 @@ struct CreateForm {
 pub(crate) struct BokkaCompanionsState {
     data_dir: PathBuf,
     entries: Vec<CompanionEntry>,
+    states: HashMap<String, ScheduleState>,
+    /// 画面の操作で書くたびに進める。それより前に読み始めた一覧は古いので使わない。
+    epoch: u64,
     list_error: Option<String>,
     engines: Vec<FrontierEngine>,
     /// 一度開いた companion。編集中の下書きは、別の画面へ移っても残る。
@@ -673,6 +801,8 @@ impl BokkaCompanionsState {
         let mut state = Self {
             data_dir: vp_paths::vp_data_dir(),
             entries: Vec::new(),
+            states: HashMap::new(),
+            epoch: 0,
             list_error: None,
             engines: Vec::new(),
             views: HashMap::new(),
@@ -687,17 +817,73 @@ impl BokkaCompanionsState {
             },
         };
         state.refresh_list();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let Ok(wanted) = this.update(cx, |shell, _| shell.companions_to_poll()) else {
+                    break;
+                };
+                let Some((epoch, data_dir, open)) = wanted else {
+                    continue;
+                };
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { read_snapshot(epoch, &data_dir, &open) })
+                    .await;
+                if let Ok(snapshot) = read
+                    && this
+                        .update(cx, |shell, cx| {
+                            shell.apply_companion_snapshot(snapshot, cx);
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         state
     }
 
     fn refresh_list(&mut self) {
         self.engines = detect_engines();
+        self.refresh_entries();
+    }
+
+    fn refresh_entries(&mut self) {
+        self.epoch += 1;
         match list_companions(&self.data_dir) {
             Ok(entries) => {
+                self.states = read_states(&self.data_dir, &entries);
                 self.entries = entries;
                 self.list_error = None;
+                self.sync_view_metas();
             }
             Err(e) => self.list_error = Some(e.to_string()),
+        }
+    }
+
+    /// 開いている画面の予定・頭脳を、読み直した `bokka.kdl` に合わせる。
+    fn sync_view_metas(&mut self) {
+        for entry in &self.entries {
+            if let (Some(view), Ok(meta)) = (self.views.get_mut(&entry.id), &entry.meta) {
+                view.core.meta = meta.clone();
+            }
+        }
+    }
+
+    /// 開いた Bokka を、画面が取り込んだ返事（`seen`）まで既読にする。
+    fn mark_read(&mut self, id: &str, seen: u64) {
+        let Some(state) = self.states.get_mut(id).filter(|s| s.unread) else {
+            return;
+        };
+        match clear_unread(&self.data_dir, id, seen) {
+            Ok(cleared) => {
+                // 読んだ後に届いた分があれば残る。次の読み直しで取り込んでから消す。
+                state.unread = !cleared;
+                self.epoch += 1;
+            }
+            Err(e) => tracing::warn!(id, error = %e, "未読を消せません"),
         }
     }
 
@@ -714,7 +900,13 @@ impl BokkaCompanionsState {
                     .views
                     .get(&e.id)
                     .is_some_and(|v| v.core.is_generating());
-                companion_row(e, generating, &self.engines, resident)
+                companion_row(
+                    e,
+                    self.states.get(&e.id),
+                    generating,
+                    &self.engines,
+                    resident,
+                )
             })
             .collect()
     }
@@ -728,10 +920,36 @@ pub(crate) struct CompanionRow {
     pub(crate) badge: &'static str,
     pub(crate) active: bool,
     pub(crate) presence: PresenceState,
+    /// 予定が書いた、まだ見ていない返事がある。
+    pub(crate) unread: bool,
+    /// ON の予定がある時の控えめな印。
+    pub(crate) schedule: Option<&'static str>,
+}
+
+/// ON の予定が 1 つでもあれば印を出す。直近に失敗したものがあれば、そう書く。
+/// `once` は終わると OFF になるので、失敗したものは消すまで数える。
+fn schedule_mark(meta: &CompanionMeta, state: Option<&ScheduleState>) -> Option<&'static str> {
+    if !meta.enabled {
+        return None;
+    }
+    let failed = meta
+        .schedules
+        .iter()
+        .filter(|s| s.enabled || matches!(s.spec, ScheduleSpec::Once { .. }))
+        .any(|s| {
+            state
+                .and_then(|st| st.runs.get(&s.id))
+                .is_some_and(|r| r.last_status == Some(RunStatus::Error))
+        });
+    if failed {
+        return Some("予定失敗");
+    }
+    meta.schedules.iter().any(|s| s.enabled).then_some("予定")
 }
 
 fn companion_row(
     entry: &CompanionEntry,
+    state: Option<&ScheduleState>,
     generating: bool,
     engines: &[FrontierEngine],
     resident: PresenceState,
@@ -757,6 +975,12 @@ fn companion_row(
         badge,
         active: generating,
         presence,
+        unread: state.is_some_and(|s| s.unread),
+        schedule: entry
+            .meta
+            .as_ref()
+            .ok()
+            .and_then(|m| schedule_mark(m, state)),
     }
 }
 
@@ -774,11 +998,18 @@ impl VpShell {
 
     fn open_companion(&mut self, id: &str, cx: &mut Context<Self>) {
         let state = &mut self.bokka_companions;
-        let loaded = load_companion(&state.data_dir, id);
+        let stamp = chat_stamp(&state.data_dir, id);
+        let loaded = load_companion(&state.data_dir, id)
+            .and_then(|c| Ok((c, load_chat(&state.data_dir, id)?)));
+        if let Ok((_, chat)) = &loaded {
+            state.mark_read(id, chat.last_scheduled_id());
+        }
         if let Some(view) = state.views.get_mut(id) {
             match loaded {
-                Ok(latest) => {
+                Ok((latest, chat)) => {
                     view.core.observe_disk(latest);
+                    view.scroll_pending |= view.core.absorb_scheduled(&chat);
+                    view.chat_seen = stamp;
                     view.notice = None;
                 }
                 // 下書きを失わないよう、画面は残して理由だけ出す。
@@ -786,16 +1017,116 @@ impl VpShell {
             }
             return;
         }
-        let opened = loaded.and_then(|c| Ok((c, load_chat(&state.data_dir, id)?)));
-        match opened {
+        match loaded {
             Ok((companion, chat)) => {
-                let view = new_companion_view(id, CompanionCore::new(companion, chat), cx);
+                let mut view = new_companion_view(id, CompanionCore::new(companion, chat), cx);
+                view.chat_seen = stamp;
                 self.bokka_companions.open_errors.remove(id);
                 self.bokka_companions.views.insert(id.to_string(), view);
             }
             Err(e) => {
                 state.open_errors.insert(id.to_string(), e.to_string());
             }
+        }
+    }
+
+    /// 定期の読み直しに要るもの。World を見ていない間は読まない（開いた時に読み直す）。
+    #[allow(clippy::type_complexity)]
+    fn companions_to_poll(&self) -> Option<(u64, PathBuf, Vec<(String, Option<ChatStamp>)>)> {
+        if self.active_section != super::NavSection::World {
+            return None;
+        }
+        let state = &self.bokka_companions;
+        let open = state
+            .views
+            .iter()
+            .map(|(id, v)| (id.clone(), v.chat_seen))
+            .collect();
+        Some((state.epoch, state.data_dir.clone(), open))
+    }
+
+    fn apply_companion_snapshot(&mut self, snapshot: DiskSnapshot, cx: &mut Context<Self>) {
+        let state = &mut self.bokka_companions;
+        let Some(snapshot) = snapshot.if_current(state.epoch) else {
+            return;
+        };
+        let mut changed = false;
+        for (id, stamp, chat) in snapshot.chats {
+            if let Some(view) = state.views.get_mut(&id) {
+                view.chat_seen = stamp;
+                if view.core.absorb_scheduled(&chat) {
+                    view.scroll_pending = true;
+                    changed = true;
+                }
+            }
+        }
+        if state.entries != snapshot.entries || state.states != snapshot.states {
+            state.entries = snapshot.entries;
+            state.states = snapshot.states;
+            state.list_error = None;
+            state.sync_view_metas();
+            changed = true;
+        }
+        // 開いて見ている Bokka は、届いたその場で既読にする。アプリが裏にある間は残す。
+        if cx.active_window().is_some()
+            && self.active_section == super::NavSection::World
+            && let WorldSelection::CustomBokka(id) = &self.world_panel.selection
+            && let Some(seen) = state.views.get(id).map(|v| v.core.chat.last_scheduled_id())
+            && state.states.get(id).is_some_and(|s| s.unread)
+        {
+            state.mark_read(id, seen);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 予定を書き換えて、一覧と画面に反映する。
+    fn edit_schedules(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&Path) -> vp_bokka::Result<()>,
+    ) {
+        let state = &mut self.bokka_companions;
+        let error = edit(&state.data_dir).err().map(|e| e.to_string());
+        state.refresh_entries();
+        if let Some(view) = state.views.get_mut(id) {
+            view.schedule_form.error = error;
+            view.schedule_form.confirm_delete = None;
+        }
+        cx.notify();
+    }
+
+    fn submit_schedule_form(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.bokka_companions.views.get(id) else {
+            return;
+        };
+        let form = &view.schedule_form;
+        let (when, prompt) = (form.when().clone(), form.prompt.clone());
+        if when.read(cx).is_composing() || prompt.read(cx).is_composing() {
+            return;
+        }
+        let parsed = form.kind.parse(when.read(cx).text());
+        let text = prompt.read(cx).text().to_string();
+        let mut added = false;
+        match parsed {
+            Ok(spec) => self.edit_schedules(id, cx, |dir| {
+                add_schedule(dir, id, spec, &text, &Local::now())?;
+                added = true;
+                Ok(())
+            }),
+            Err(e) => {
+                if let Some(view) = self.bokka_companions.views.get_mut(id) {
+                    view.schedule_form.error = Some(e);
+                }
+                cx.notify();
+            }
+        }
+        if added {
+            when.update(cx, |i, cx| i.set_text("", window, cx));
+            prompt.update(cx, |t, cx| t.set_text("", window, cx));
         }
     }
 
@@ -857,7 +1188,9 @@ impl VpShell {
         view.abort_turn();
         let generation = ticket.generation;
         let (tx, rx) = async_channel::unbounded::<StreamEvent>();
-        let join = self.runtime.rt_handle.spawn(run_companion_turn(ticket, tx));
+        let join = self.runtime.rt_handle.spawn(async move {
+            run_companion_turn(&ticket.brain, &ticket.system_prompt, &ticket.history, tx).await;
+        });
         view.abort = Some(join.abort_handle());
         self.persist_companion_chat(id);
         cx.notify();
@@ -971,7 +1304,13 @@ impl VpShell {
 
     fn switch_companion_brain(&mut self, id: &str, brain: BrainSpec, cx: &mut Context<Self>) {
         self.with_companion(id, cx, |view, data_dir| {
-            view.core.switch_brain(data_dir, brain)
+            let had_schedules = view.core.meta.schedules.iter().any(|s| s.enabled);
+            view.core.switch_brain(data_dir, brain)?;
+            if had_schedules && view.core.meta.schedules.iter().all(|s| !s.enabled) {
+                // 失敗ではないが、同じ場所に出して気づけるようにする。
+                return Err(SCHEDULES_OFF_NOTICE.to_string());
+            }
+            Ok(())
         });
         self.bokka_companions.refresh_list();
     }
@@ -1004,6 +1343,7 @@ impl VpShell {
             Ok(()) => {
                 state.views.remove(id);
                 state.open_errors.remove(id);
+                state.epoch += 1;
                 self.select_world_target(WorldSelection::BokkaBase, cx);
             }
             Err(e) => {
@@ -1120,15 +1460,18 @@ fn new_companion_view(id: &str, core: CompanionCore, cx: &mut Context<VpShell>) 
         .detach();
         editor
     };
+    let context_editor = editor(
+        CompanionDocKind::Context,
+        "今の役割・口調・関心事。空のまま話し始めても大丈夫です。",
+    );
+    let memory_editor = editor(
+        CompanionDocKind::Memory,
+        "覚えたこと・約束・出来事。提案カードの「反映する」でも増えます。",
+    );
+    let schedule_form = ScheduleForm::new(cx);
     CompanionView {
-        context_editor: editor(
-            CompanionDocKind::Context,
-            "今の役割・口調・関心事。空のまま話し始めても大丈夫です。",
-        ),
-        memory_editor: editor(
-            CompanionDocKind::Memory,
-            "覚えたこと・約束・出来事。提案カードの「反映する」でも増えます。",
-        ),
+        context_editor,
+        memory_editor,
         core,
         input,
         scroll: ScrollHandle::new(),
@@ -1138,6 +1481,8 @@ fn new_companion_view(id: &str, core: CompanionCore, cx: &mut Context<VpShell>) 
         abort: None,
         persist_rev: 0,
         persisted: Arc::new(Mutex::new(0)),
+        schedule_form,
+        chat_seen: None,
     }
 }
 
@@ -1199,7 +1544,7 @@ pub(crate) fn render_companion_page(
                 .child(render_timeline(id, view, &theme, cx)),
         )
         .child(render_composer(id, view, &theme, cx));
-    let side = render_side(id, view, &theme, cx);
+    let side = render_side(id, view, shell.bokka_companions.states.get(id), &theme, cx);
 
     let mut page = super::world_center::world_center_page_shell().child(header);
     if let Some(notice) = &view.notice {
@@ -1566,7 +1911,9 @@ fn render_message(
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
     let is_user = m.role == CompanionRole::User;
-    let who = if is_user {
+    let who = if is_user && m.schedule.is_some() {
+        "予定".to_string()
+    } else if is_user {
         "あなた".to_string()
     } else {
         view.core.meta.name.clone()
@@ -1776,6 +2123,7 @@ fn render_composer(
 fn render_side(
     id: &str,
     view: &CompanionView,
+    state: Option<&ScheduleState>,
     theme: &CreoTheme,
     cx: &mut Context<VpShell>,
 ) -> AnyElement {
@@ -1798,9 +2146,11 @@ fn render_side(
             )),
         );
     }
-    let body = match view.tab.doc() {
-        Some(kind) => render_doc_editor(id, view, kind, theme, cx),
-        None => render_mixins(&view.core.meta, theme),
+    let body = match view.tab {
+        CompanionTab::Context => render_doc_editor(id, view, CompanionDocKind::Context, theme, cx),
+        CompanionTab::Memory => render_doc_editor(id, view, CompanionDocKind::Memory, theme, cx),
+        CompanionTab::Schedules => render_schedules(id, view, state, theme, cx),
+        CompanionTab::Mixins => render_mixins(&view.core.meta, theme),
     };
     div()
         .id("companion-side")
@@ -1918,6 +2268,183 @@ fn render_doc_editor(
                 )),
         )
         .into_any_element()
+}
+
+fn render_schedules(
+    id: &str,
+    view: &CompanionView,
+    state: Option<&ScheduleState>,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let column = || {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(logical_px(tokens::SPACING_XS))
+    };
+    let row = || {
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(logical_px(tokens::SPACING_XS))
+    };
+    let meta = &view.core.meta;
+    let form = &view.schedule_form;
+    let mut out = column().child(
+        caption(
+            "決めた時刻に daemon が話しかけ、返事をこの会話に足します。アプリを閉じていても動きます。",
+            theme,
+        )
+        .whitespace_normal(),
+    );
+    if let Some(warning) = schedule_warning(&meta.brain) {
+        out = out.child(warning_line(warning, theme));
+    }
+    if meta.schedules.is_empty() {
+        out = out.child(caption("予定はまだありません", theme));
+    }
+    let now = Local::now();
+    for s in &meta.schedules {
+        let info = schedule_row(s, state, !meta.enabled, &now);
+        let switch = {
+            let (weak, id, sid) = (cx.weak_entity(), id.to_string(), s.id.clone());
+            CreoSwitch::new(
+                SharedString::from(format!("schedule-switch-{}", s.id)),
+                s.enabled,
+            )
+            .size(CreoSwitchSize::S)
+            .on_change(move |next, _, cx| {
+                let next = *next;
+                let _ = weak.update(cx, |shell, cx| {
+                    shell.edit_schedules(&id, cx, |dir| {
+                        set_schedule_enabled(dir, &id, &sid, next, &Local::now())
+                    });
+                });
+            })
+        };
+        let button = |key: &str, label: &'static str, variant, disabled: bool| {
+            CreoButton::new(
+                SharedString::from(format!("schedule-{key}-{}", s.id)),
+                label,
+            )
+            .variant(variant)
+            .size(CreoButtonSize::S)
+            .disabled(disabled)
+        };
+        let run_now = {
+            let (id, sid) = (id.to_string(), s.id.clone());
+            button(
+                "run",
+                "今すぐ実行",
+                CreoButtonVariant::Secondary,
+                info.busy || !meta.enabled,
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                shell.edit_schedules(&id, cx, |dir| request_run(dir, &id, &sid));
+            }))
+        };
+        let confirming = form.confirm_delete.as_deref() == Some(s.id.as_str());
+        let delete = {
+            let (id, sid) = (id.to_string(), s.id.clone());
+            let (label, variant) = if confirming {
+                ("本当に削除", CreoButtonVariant::Danger)
+            } else {
+                ("削除", CreoButtonVariant::Ghost)
+            };
+            button("delete", label, variant, false).on_click(cx.listener(move |shell, _, _, cx| {
+                if confirming {
+                    shell.edit_schedules(&id, cx, |dir| delete_schedule(dir, &id, &sid));
+                } else if let Some(view) = shell.bokka_companions.views.get_mut(&id) {
+                    view.schedule_form.confirm_delete = Some(sid.clone());
+                    cx.notify();
+                }
+            }))
+        };
+        let mut card = column()
+            .p(logical_px(tokens::SPACING_S))
+            .rounded(logical_px(tokens::RADIUS_S))
+            .border_1()
+            .border_color(to_rgba(theme.surface_border_subtle))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(to_rgba(theme.text_primary))
+                            .child(SharedString::from(s.spec.label())),
+                    )
+                    .child(switch),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                    .text_color(to_rgba(theme.text_primary))
+                    .whitespace_normal()
+                    .child(SharedString::from(s.prompt.clone())),
+            )
+            .child(caption(info.status, theme));
+        if let Some(last) = info.last {
+            card = card.child(caption(last, theme));
+        }
+        if let Some(error) = info.error {
+            card = card.child(warning_line(error, theme));
+        }
+        out = out.child(card.child(row().child(run_now).child(delete)));
+    }
+
+    let mut kinds = row().child(caption("新しい予定", theme));
+    for kind in ScheduleKind::ALL {
+        let id = id.to_string();
+        kinds = kinds.child(
+            chip(
+                format!("schedule-kind-{}", kind.label()),
+                kind.label().to_string(),
+                kind == form.kind,
+                false,
+                theme,
+            )
+            .on_click(cx.listener(move |shell, _, _, cx| {
+                if let Some(view) = shell.bokka_companions.views.get_mut(&id) {
+                    view.schedule_form.kind = kind;
+                    view.schedule_form.error = None;
+                }
+                cx.notify();
+            })),
+        );
+    }
+    let submit_id = id.to_string();
+    out = out
+        .child(kinds)
+        .child(form.when().clone())
+        .child(form.prompt.clone());
+    if let Some(e) = &form.error {
+        out = out.child(warning_line(e.clone(), theme));
+    }
+    let hint = match &meta.brain {
+        BrainSpec::Local { .. } => "追加するとすぐ ON になります",
+        BrainSpec::Frontier { .. } => "OFF で追加します。送ってよければ ON にしてください",
+    };
+    out.child(
+        row()
+            .child(
+                CreoButton::new("schedule-add", "追加")
+                    .variant(CreoButtonVariant::Primary)
+                    .size(CreoButtonSize::S)
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.submit_schedule_form(&submit_id, window, cx);
+                    })),
+            )
+            .child(caption(hint, theme)),
+    )
+    .into_any_element()
 }
 
 fn render_mixins(meta: &CompanionMeta, theme: &CreoTheme) -> AnyElement {

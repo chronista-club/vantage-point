@@ -1512,7 +1512,10 @@ fn render_bokka_child(
                             row.presence,
                             Some(CreoIconName::Robot),
                             SharedString::from(row.label.clone()),
-                            row.badge.to_string(),
+                            row.schedule.map_or_else(
+                                || row.badge.to_string(),
+                                |mark| format!("{mark} · {}", row.badge),
+                            ),
                             row.active,
                             Some(target),
                         )
@@ -1561,6 +1564,17 @@ fn render_bokka_child(
                     .truncate()
                     .child(label),
             );
+            let unread =
+                matches!(child.kind, BokkaBaseChildKind::Companion(i) if companions[i].unread);
+            if unread {
+                left = left.child(
+                    div()
+                        .flex_shrink_0()
+                        .size(logical_px(6.0))
+                        .rounded_full()
+                        .bg(to_rgba(theme.brand_primary)),
+                );
+            }
             let child_row = div()
                 .w_full()
                 .flex()

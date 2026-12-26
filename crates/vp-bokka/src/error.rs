@@ -86,6 +86,12 @@ pub enum BokkaError {
     #[error("Bokka '{id}' は見つかりません")]
     CompanionNotFound { id: String },
 
+    #[error("予定 '{id}': {message}")]
+    InvalidSchedule { id: String, message: String },
+
+    #[error("予定 '{id}' は見つかりません")]
+    ScheduleNotFound { id: String },
+
     #[error("{file} は読み込んだ後に変更されています")]
     CompanionConflict { file: String },
 

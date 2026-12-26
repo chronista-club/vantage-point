@@ -11734,6 +11734,7 @@ dependencies = [
 name = "vp-bokka"
 version = "0.115.0"
 dependencies = [
+ "async-channel",
  "axum",
  "chrono",
  "club-kdl",
@@ -11750,6 +11751,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "vp-paths",
  "windows 0.62.2",
 ]
