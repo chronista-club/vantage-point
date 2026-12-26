@@ -8,6 +8,8 @@ pub mod board_kanban;
 pub mod board_pane;
 pub mod bokka_bot;
 pub mod bokka_chat;
+pub mod bokka_companion;
+pub(crate) mod bokka_frontier;
 pub mod bokka_lab;
 pub mod bokka_models;
 pub mod bokka_recall;
@@ -645,6 +647,7 @@ pub struct VpShell {
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) world_center: world_center::WorldCenterState,
     pub(crate) bokka_chat: bokka_chat::BokkaChatState,
+    pub(crate) bokka_companions: bokka_companion::BokkaCompanionsState,
     pub(crate) bokka_lab: bokka_lab::BokkaLabState,
     pub(crate) bokka_models: bokka_models::BokkaModelsState,
     pub(crate) installed_fonts: Vec<String>,
@@ -761,6 +764,7 @@ impl VpShell {
             .detach();
         let settings_panel = settings_panel::SettingsPanelState::new(cx);
         let bokka_chat = bokka_chat::BokkaChatState::new(cx);
+        let bokka_companions = bokka_companion::BokkaCompanionsState::new(cx);
         let bokka_lab = bokka_lab::BokkaLabState::new(cx);
         let bokka_models = bokka_models::BokkaModelsState::new(cx);
 
@@ -888,6 +892,7 @@ impl VpShell {
             world_panel: world_panel::WorldPanelState::default(),
             world_center: world_center::WorldCenterState::default(),
             bokka_chat,
+            bokka_companions,
             bokka_lab,
             bokka_models,
             installed_fonts,
@@ -1166,6 +1171,9 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
         self.bokka_models.core.cancel_rm();
+        if next == NavSection::World {
+            self.sync_companions(cx);
+        }
         if prev == NavSection::Devices && next != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
