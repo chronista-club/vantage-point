@@ -7,6 +7,8 @@
 //!   常駐ローカル Agent 基地（歩荷くんアバター + 常駐状態 + Sync + 3 タブ: Overview / Models / Lab）。
 //! - `WorldSelection::BokkaRole(role)`:
 //!   役割別ボッカ画面（パンくず + アバター + ON/OFF スイッチ + 担当モデル情報 + 実行履歴 / 待機状態）。
+//! - `WorldSelection::CustomBokka(id)`:
+//!   育つ常駐 Bokka の会話と `CONTEXT.md` / `MEMORY.md`（[`super::bokka_companion`]）。
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -53,6 +55,8 @@ pub(crate) enum WorldSelection {
     BokkaChat,
     /// 役割別ボッカ画面（`Session Title` / `Topic Watch`）。
     BokkaRole(BokkaRole),
+    /// ユーザーが生やした育つ常駐 Bokka（companion ID）。
+    CustomBokka(String),
 }
 
 /// Center 画面ごとのスクロールハンドル。
@@ -187,9 +191,10 @@ pub(crate) fn resolve_world_target_lane(
     selection: &WorldSelection,
 ) -> (Option<PinLaneTarget>, Option<WorldSelection>) {
     match selection {
-        WorldSelection::BokkaBase | WorldSelection::BokkaChat | WorldSelection::BokkaRole(_) => {
-            (None, None)
-        }
+        WorldSelection::BokkaBase
+        | WorldSelection::BokkaChat
+        | WorldSelection::BokkaRole(_)
+        | WorldSelection::CustomBokka(_) => (None, None),
         WorldSelection::WorldAgent => {
             let target = resolve_world_root_lane(state).map(|(wp, lane)| PinLaneTarget {
                 path: wp.to_string(),
@@ -242,9 +247,10 @@ pub(crate) fn world_center_matches_active_lane(
             resolve_world_root_lane(state).is_some_and(|(_, root)| root.address.key() == addr)
         }
         WorldSelection::WorldSubLane(target_addr) => addr == *target_addr,
-        WorldSelection::BokkaBase | WorldSelection::BokkaChat | WorldSelection::BokkaRole(_) => {
-            false
-        }
+        WorldSelection::BokkaBase
+        | WorldSelection::BokkaChat
+        | WorldSelection::BokkaRole(_)
+        | WorldSelection::CustomBokka(_) => false,
     }
 }
 
@@ -345,7 +351,7 @@ pub(crate) fn plan_world_section_transition(
             WorldSelection::BokkaBase | WorldSelection::BokkaRole(_) => {
                 plan.refresh_chains = true;
             }
-            WorldSelection::BokkaChat => {}
+            WorldSelection::BokkaChat | WorldSelection::CustomBokka(_) => {}
         }
         return plan;
     }
@@ -393,7 +399,8 @@ pub(crate) fn reconcile_lanes_after_load(
             }
             WorldSelection::BokkaBase
             | WorldSelection::BokkaChat
-            | WorldSelection::BokkaRole(_) => {}
+            | WorldSelection::BokkaRole(_)
+            | WorldSelection::CustomBokka(_) => {}
         },
         NavSection::Lanes | NavSection::Actions => {
             let active_is_world = find_active_lane_in(state).is_some_and(|(repo_path, lane)| {
@@ -590,6 +597,10 @@ pub(crate) fn render_world_center(
         WorldSelection::BokkaRole(role) => {
             hide_non_workspace_surfaces(shell, cx);
             render_bokka_role_page(shell, role, cx)
+        }
+        WorldSelection::CustomBokka(id) => {
+            hide_non_workspace_surfaces(shell, cx);
+            super::bokka_companion::render_companion_page(shell, &id, window, cx)
         }
     }
 }
@@ -2084,6 +2095,28 @@ mod tests {
             &state,
             &WorldSelection::WorldAgent
         ));
+    }
+
+    #[test]
+    fn custom_bokka_never_touches_lanes_or_chain_runs() {
+        let state = make_state_with_world_and_repo();
+        let selection = WorldSelection::CustomBokka("mina".into());
+        assert_eq!(resolve_world_target_lane(&state, &selection), (None, None));
+        assert!(!world_center_matches_active_lane(&state, &selection));
+        let plan = plan_world_section_transition(
+            NavSection::Lanes,
+            NavSection::World,
+            &state,
+            &selection,
+            None,
+        );
+        assert_eq!(plan.select_lane, None);
+        assert_eq!(plan.corrected_selection, None);
+        assert!(!plan.refresh_chains);
+        assert_eq!(
+            reconcile_lanes_after_load(NavSection::World, &state, &selection, None),
+            WorldTransitionPlan::default()
+        );
     }
 
     #[test]

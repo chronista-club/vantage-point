@@ -162,6 +162,75 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
 
 L-Peek `World`（`⇧⌘W`）は「World ツリー（Lead `World Agent` → 子 `Bokka`・World の sub-lane）+ `Hub`」の 2 区画。歩荷くんは World Agent の最初の子ノード `Bokka` として住み、既定はコンパクトな Bot プレゼンス行（アバター・常駐の状態・ひとこと）。開くと役割（`セッションの命名`・`話題の変化を検知`）の `CreoSwitch` トグルを主表示に、その下に折りたたみのモデル一覧（`Active` / `Synced` / `Not Installed` / `Unmanaged` ピル、容量、`ChainStore` 連動の `Sync` トリガー）とエラーを出す。気分・モーション・ひとことの規則は [design 95 §7](95-vp-app-gpui.md#7-world-peek--world-ツリーと歩荷くんbokka) が正本。
 
+## 育つ常駐 Bokka（Phase 1）
+
+役割・cron・prompt を先に決めず、**名前だけで生やして、話しながら役割と記憶が育っていく** 常駐 bot。World Peek の `Bokka Base` 配下にある `+ Bokka` から作る。
+
+### 正本（`crates/vp-bokka/src/companions.rs`、GPUI 非依存）
+
+`<vp_data_dir>/bokka/companions/<id>/`（`VP_PROFILE=dev` では `vp-dev` 側に分かれる）:
+
+| ファイル | 中身 | 書き手 |
+|---|---|---|
+| `bokka.kdl` | `id` / `name` / `brain` / `color`（任意）/ `enabled` / `mixin`（予約枠） | 作成・頭脳の切替・人 |
+| `CONTEXT.md` | 今の役割・口調・関心事 | 人の保存・反映した提案 |
+| `MEMORY.md` | 覚えたこと・約束・出来事 | 人の保存・反映した提案 |
+| `chat.json` | 会話履歴（新しい 400 件・2 MiB まで。古い順に落とす） | VP |
+
+```kdl
+id "mina"
+name "ミナ"
+brain "frontier" engine="claude"   // または: brain "local" model="…"（model は任意）
+enabled #true
+mixin "creo-atlas" source="vantage-point"   // Phase 1 は保存と表示だけ
+```
+
+- ID は `[a-z0-9-]`（先頭は英数字、48 文字まで）。名前から作り、日本語だけの名前は `bokka` / `bokka-2` … になる。
+- `bokka` 以下のディレクトリとファイルは symlink を拒否し、正規化したパスが companions 直下であることを確かめる。`data_dir` 自体の symlink はユーザーの置き方として認める。
+- 保存は読んだ時点の revision（SHA-256）と突き合わせ、外部で変わっていれば書かずに食い違いとして返す。突き合わせと書き込みは VP のプロセス内で直列。他プロセスがその間に書いた場合までは防げない。
+- 壊れた `chat.json` は `chat.corrupt.json` へ退避して空で始める。壊れた `bokka.kdl` は一覧に `破損` と出し、理由を見て直すか削除できる。
+- `color` は保存だけで、画面ではまだ使っていない。
+
+### 頭脳（`BrainSpec`）
+
+役割と記憶はエンジンの外にあり、**発言のたびにディスクから読み直して** system prompt を組む。頭脳を替えても同じ人格・役割・記憶・会話で続く。
+
+- **Bokka ローカル**: `Bokka Chat` と同じ loopback 限定の SSE 経路（`stream_local_chat`）。
+- **フロンティア**（`crates/vp-app/src/ui/bokka_frontier.rs`）: 手元の CLI を 1 ターンだけ非対話で呼ぶ。会話と 2 枚の Markdown が各社に送られるので、入力欄の下に明示する。
+
+| engine | ファイル・シェルを塞ぐ引数 |
+|---|---|
+| `claude` | `--tools ""` + `--restricted` + `--safe-mode` + `--strict-mcp-config` |
+| `codex` | `--sandbox read-only` + `--ignore-user-config` + `--disable shell_tool` / `unified_exec` / `view_image` 等 |
+| `agy` | `--sandbox` + `--settings` で `permissions.deny` に全種類 |
+
+`claude` の `--restricted` は外せない。`--tools ""` だけだと、本文の `@/path` 展開が cwd の外のファイルを読む（2.1.355 で実測）。`agy` は deny が無いと非対話でも許可待ちで返らない（1.6.4 で実測）。実 CLI の確認は `cargo test -p vp-app --lib real_clis -- --ignored --nocapture`。
+
+共通の守り: cwd は毎回作って捨てる空ディレクトリ（0700）。prompt は argv に載せず stdin と一時ファイルで渡す。親 agent の環境変数と `VP_REPO` / `VP_LANE` / `VP_SESSION_KEY` は渡さない。300 秒で打ち切り、中止・破棄では process group ごと止める（Windows は直接の子だけ）。prompt と出力はログに書かず、エラー文のメールアドレスは伏せる。`agy` は会話を自分の履歴（`~/.gemini`）に残し、止める引数は見つかっていない。
+
+### 提案カード
+
+Bokka は返事の末尾に `bokka-proposal` フェンスで提案できる。**「反映する」を押すまでファイルは変わらない**（自動要約による上書きはしない、mako 裁定）。
+
+````text
+```bokka-proposal
+{"target":"memory","mode":"append","content":"- 締切は金曜","reason":"約束"}
+```
+````
+
+- `target` は `context` / `memory`、`mode` は `append`（既定）/ `replace`。1 返事 8 件、1 件 8,000 文字まで。
+- 読めないブロック（不正 JSON・未知の target・空や過大な本文・閉じていないフェンス）は提案にせず、本文にそのまま残す。別のコードフェンスの中の例示も拾わない。途中で止めた返事からは拾わない。
+- `append` は今のファイルの末尾に足す。`replace` は全文を消すので、Bokka が読んだ版から変わっていない時だけ通す。
+- 対象ファイルに未保存の編集がある間は反映しない。
+
+### 編集
+
+右側の `CONTEXT.md` / `MEMORY.md` で直接編集する（保存はボタンか ⌘Enter / Ctrl+Enter）。下書きは別の画面へ移っても残るが、**アプリを閉じると消える**。編集中に外部で変わったら、どちらの版を採るか選ぶ。
+
+### Phase 2 以降
+
+Mixin の実通信（Creo Memories Atlas・repo の `AGENTS.md`）、`vp wire` の宛先、cron やイベントでの自律発火。
+
 ## やってはいけないこと / Non-goals
 
 - `vpcode` 側にダウンロード機構や HF クライアントを持ち込まない（山小屋を mmap で読むだけの境界を守る）。

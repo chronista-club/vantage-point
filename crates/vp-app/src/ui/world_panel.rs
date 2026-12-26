@@ -8,6 +8,7 @@
 //!      - **`Bokka Chat`**（対話常駐型、`WorldSelection::BokkaChat`）
 //!      - **`Session Title`**（`BokkaRole::SessionNaming`）
 //!      - **`Topic Watch`**（`BokkaRole::TopicShift`）
+//!      - **育つ常駐 Bokka**（作った数だけ、`WorldSelection::CustomBokka(id)`）と、作成フォームを開く **`+ Bokka`**
 //!    - モデル一覧・Sync・役割トグル・実行履歴は World Center（[`super::world_center`]）へ集約し、
 //!      サイドバーは軽量なナビゲーションツリーに保つ。
 //! 2. **`Hub`**: Header right `接続数/総数` counter and a collapsible `@handle → (#場所) → Machine`
@@ -448,6 +449,10 @@ pub(crate) enum BokkaBaseChildKind {
     Chat,
     /// 役割常駐型ボッカ（`Session Title` / `Topic Watch`）。
     Role(BokkaRole),
+    /// 育つ常駐 Bokka（一覧の index）。
+    Companion(usize),
+    /// 作成フォームを開く `+ Bokka`（末尾固定）。
+    AddCompanion,
 }
 
 /// 第 3 段（`Bokka Base` 配下）ノード 1 つ。
@@ -457,14 +462,17 @@ pub(crate) struct BokkaBaseChildNode {
     pub(crate) is_last: bool,
 }
 
-/// `Bokka Base` の下にぶら下がる子を並べる（`Bokka Chat` → `Session Title` → `Topic Watch`）。
+/// `Bokka Base` の下にぶら下がる子を並べる
+/// （`Bokka Chat` → `Session Title` → `Topic Watch` → 育つ常駐 Bokka → `+ Bokka`）。
 #[must_use]
-pub(crate) fn project_bokka_base_children() -> Vec<BokkaBaseChildNode> {
-    let mut kinds = Vec::with_capacity(1 + BokkaRole::ALL.len());
+pub(crate) fn project_bokka_base_children(companions: usize) -> Vec<BokkaBaseChildNode> {
+    let mut kinds = Vec::with_capacity(2 + BokkaRole::ALL.len() + companions);
     kinds.push(BokkaBaseChildKind::Chat);
     for role in BokkaRole::ALL {
         kinds.push(BokkaBaseChildKind::Role(role));
     }
+    kinds.extend((0..companions).map(BokkaBaseChildKind::Companion));
+    kinds.push(BokkaBaseChildKind::AddCompanion);
     let last = kinds.len().saturating_sub(1);
     kinds
         .into_iter()
@@ -1074,6 +1082,7 @@ fn world_peek_visible(shell: &VpShell) -> bool {
                 WorldSelection::BokkaBase
                     | WorldSelection::BokkaChat
                     | WorldSelection::BokkaRole(_)
+                    | WorldSelection::CustomBokka(_)
             ))
 }
 
@@ -1447,7 +1456,8 @@ fn render_bokka_child(
         let role_states = overview.role_states();
         let chat_generating = shell.bokka_chat.is_generating();
         let chat_session_count = shell.bokka_chat.store.sessions().len();
-        for child in project_bokka_base_children() {
+        let companions = shell.bokka_companions.rows(resident_dot);
+        for child in project_bokka_base_children(companions.len()) {
             let (row_id, dot_id, selected, dot_state, icon, label, badge, badge_active, target) =
                 match child.kind {
                     BokkaBaseChildKind::Chat => (
@@ -1460,7 +1470,7 @@ fn render_bokka_child(
                             resident_dot
                         },
                         Some(CreoIconName::Chat),
-                        super::bokka_chat::BOKKA_CHAT_NODE_LABEL,
+                        SharedString::from(super::bokka_chat::BOKKA_CHAT_NODE_LABEL),
                         if chat_generating {
                             "生成中".to_string()
                         } else if chat_session_count > 0 {
@@ -1469,7 +1479,7 @@ fn render_bokka_child(
                             "対話".to_string()
                         },
                         chat_generating,
-                        WorldSelection::BokkaChat,
+                        Some(WorldSelection::BokkaChat),
                     ),
                     BokkaBaseChildKind::Role(role) => {
                         let badge = match role {
@@ -1486,19 +1496,48 @@ fn render_bokka_child(
                             wp.selection == WorldSelection::BokkaRole(role),
                             bokka_role_presence(role, role_states, overview.resident.as_ref()),
                             None,
-                            bokka_role_node_label(role),
+                            SharedString::from(bokka_role_node_label(role)),
                             badge.to_string(),
                             role_states.is_effective(role),
-                            WorldSelection::BokkaRole(role),
+                            Some(WorldSelection::BokkaRole(role)),
                         )
                     }
+                    BokkaBaseChildKind::Companion(index) => {
+                        let row = &companions[index];
+                        let target = WorldSelection::CustomBokka(row.id.clone());
+                        (
+                            SharedString::from(format!("world-companion-{}", row.id)),
+                            SharedString::from(format!("world-companion-dot-{}", row.id)),
+                            wp.selection == target,
+                            row.presence,
+                            Some(CreoIconName::Robot),
+                            SharedString::from(row.label.clone()),
+                            row.badge.to_string(),
+                            row.active,
+                            Some(target),
+                        )
+                    }
+                    BokkaBaseChildKind::AddCompanion => (
+                        SharedString::from("world-companion-add"),
+                        SharedString::from("world-companion-add-dot"),
+                        false,
+                        PresenceState::Offline,
+                        None,
+                        SharedString::from(super::bokka_companion::ADD_COMPANION_LABEL),
+                        String::new(),
+                        false,
+                        None,
+                    ),
                 };
             let mut left = div()
                 .flex()
                 .items_center()
                 .gap(logical_px(tokens::SPACING_XS))
-                .min_w_0()
-                .child(PresenceDot::new(dot_id, dot_state).diameter(6.5));
+                .min_w_0();
+            // `+ Bokka` は操作なので、状態の点を付けない。
+            if target.is_some() {
+                left = left.child(PresenceDot::new(dot_id, dot_state).diameter(6.5));
+            }
             if let Some(icon_name) = icon {
                 left = left.child(
                     CreoIcon::new(icon_name)
@@ -1558,8 +1597,9 @@ fn render_bokka_child(
                         })
                         .cursor_pointer()
                         .hover(move |s| if selected { s } else { s.bg(hover_bg) })
-                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                            shell.select_world_target(target.clone(), cx);
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| match &target {
+                            Some(target) => shell.select_world_target(target.clone(), cx),
+                            None => shell.toggle_companion_form(cx),
                         }))
                         .flex()
                         .items_center()
@@ -1580,6 +1620,30 @@ fn render_bokka_child(
                         ),
                 );
             node = node.child(child_row);
+        }
+        let extras = [
+            super::bokka_companion::render_create_form(shell, theme, cx),
+            shell.bokka_companions.list_error().map(|e| {
+                div()
+                    .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_XS))
+                    .text_color(to_rgba(theme.text_secondary))
+                    .whitespace_normal()
+                    .child(SharedString::from(e.to_string()))
+                    .into_any_element()
+            }),
+        ];
+        for extra in extras.into_iter().flatten() {
+            node = node.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .child(world_child_gutter(
+                        TreeGuide::continuation(!is_last, WORLD_TREE_TRUNK_X_PX),
+                        world_branch_style(theme, tuning, false),
+                    ))
+                    .child(div().flex_1().min_w_0().child(extra)),
+            );
         }
     }
     node.into_any_element()
@@ -2123,7 +2187,7 @@ mod tests {
         assert_eq!(wp.selection, WorldSelection::WorldAgent);
         assert!(wp.bokka_base_expanded);
 
-        let children = project_bokka_base_children();
+        let children = project_bokka_base_children(2);
         assert_eq!(
             children,
             vec![
@@ -2137,10 +2201,26 @@ mod tests {
                 },
                 BokkaBaseChildNode {
                     kind: BokkaBaseChildKind::Role(BokkaRole::TopicShift),
+                    is_last: false,
+                },
+                BokkaBaseChildNode {
+                    kind: BokkaBaseChildKind::Companion(0),
+                    is_last: false,
+                },
+                BokkaBaseChildNode {
+                    kind: BokkaBaseChildKind::Companion(1),
+                    is_last: false,
+                },
+                BokkaBaseChildNode {
+                    kind: BokkaBaseChildKind::AddCompanion,
                     is_last: true,
                 },
             ]
         );
+        // 1 体もいなくても作る入口は出る
+        let empty = project_bokka_base_children(0);
+        assert_eq!(empty.last().unwrap().kind, BokkaBaseChildKind::AddCompanion);
+        assert_eq!(empty.len(), 4);
         // 第 3 段の枝の長さも第 2 段 / Lanes sub-lane と一致
         assert!(
             ((WORLD_L3_GUTTER_PX - WORLD_L3_TRUNK_X_PX) - (TREE_LEVEL_GUTTER_PX - TREE_L2_TRUNK_X))
