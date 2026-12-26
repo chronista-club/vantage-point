@@ -890,7 +890,7 @@ impl ChatUiState {
 
     /// 失敗した発話を Composer へ戻してよいか。戻す側と今の Composer の両方に添付がある時は、上限で入りきらない
     /// 分の行き場が無くなるので断り、案内を出す（失敗した発話は残るので、添付を外してから戻せる）。
-    fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
+    pub(super) fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
         let ok = restoring == 0 || self.attached_images_for(lane, session_key).is_empty();
         if !ok {
             self.set_attachment_error(

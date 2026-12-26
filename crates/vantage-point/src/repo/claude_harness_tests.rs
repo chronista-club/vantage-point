@@ -1168,6 +1168,25 @@ async fn queued_messages_are_redelivered_after_replay_and_closed_with_the_engine
     );
 }
 
+/// 順番を待つ間に進んだ状態を配る。先に読んでおくと、古い一覧が最後に届く。
+#[tokio::test]
+async fn a_queue_delivery_reads_the_list_after_its_turn_comes() {
+    let rig = Rig::new("queue-order").await;
+    let mut feed = start_with_feed(&rig).await;
+    let queue = rig.state.lane_pool.read().await.lane_send_queues(&rig.addr)[0]
+        .1
+        .clone();
+    let delivering = queue.delivery().await;
+    send_waiting(&rig, FIRST).await;
+    rig.settle().await;
+    queue.observe_line(
+        &json!({"type": "command_lifecycle", "command_uuid": FIRST, "state": "cancelled"})
+            .to_string(),
+    );
+    drop(delivering);
+    assert_eq!(next_queue(&mut feed).await, (vec![], vec![json!(FIRST)]));
+}
+
 /// 一覧の本文は「編集」で入力欄へ戻るので、VP の前置きを含まず、人が書いたタグは削らない。
 #[tokio::test]
 async fn the_listed_text_is_exactly_what_was_typed() {

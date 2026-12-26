@@ -3,15 +3,11 @@
 //! 共有語彙（`ConversationEvent`）には無い Claude 固有の値なので、会話の event とは別の口で配る。
 //! 契約は `docs/design/101-claude-live-settings.md` §12。
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
-
-/// 覚えておく取り消しの数。取り消しは 1 回の配信で伝わるので、配信がまとまっても足りる長さにする。
-const MAX_WITHDRAWN: usize = 32;
 
 /// 順番を待っている発話。`id` は CLI へ渡した発話の `uuid`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +22,7 @@ pub struct QueuedMessage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct QueueSnapshot {
     pub queued: Vec<QueuedMessage>,
-    /// Claude に渡らずに取り消された発話（新しいものだけ）。
+    /// Claude に渡らずに取り消された発話。
     pub withdrawn: Vec<String>,
 }
 
@@ -69,7 +65,8 @@ struct Entry {
 pub(crate) struct State {
     /// 送った発話のうち、まだ Claude に渡っていないもの（送った順）。
     entries: Vec<Entry>,
-    withdrawn: VecDeque<String>,
+    /// engine が終わるまで捨てない: 欠けた id を、client は Claude に渡ったと読む。
+    withdrawn: Vec<String>,
 }
 
 impl State {
@@ -84,10 +81,7 @@ impl State {
             Progress::Queued(_) => !std::mem::replace(&mut self.entries[at].waiting, true),
             Progress::Cancelled(_) => {
                 self.entries.remove(at);
-                self.withdrawn.push_back(id.clone());
-                if self.withdrawn.len() > MAX_WITHDRAWN {
-                    self.withdrawn.pop_front();
-                }
+                self.withdrawn.push(id.clone());
                 true
             }
             Progress::Left(_) => self.entries.remove(at).waiting,
@@ -119,7 +113,7 @@ impl SendQueue {
                 .filter(|e| e.waiting)
                 .map(|e| e.message.clone())
                 .collect(),
-            withdrawn: state.withdrawn.iter().cloned().collect(),
+            withdrawn: state.withdrawn.clone(),
         }
     }
 
@@ -284,17 +278,5 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
         queue.clear();
         assert!(rx.has_changed().unwrap());
-    }
-
-    #[test]
-    fn remembered_withdrawals_are_bounded() {
-        let ids: Vec<String> = (0..MAX_WITHDRAWN + 1).map(|i| i.to_string()).collect();
-        let queue = waiting(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-        for id in &ids {
-            queue.observe_line(&lifecycle(id, "cancelled"));
-        }
-        let withdrawn = queue.snapshot().withdrawn;
-        assert_eq!(withdrawn.len(), MAX_WITHDRAWN);
-        assert_eq!(withdrawn[0], "1");
     }
 }

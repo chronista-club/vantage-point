@@ -55,8 +55,8 @@ struct Cancel {
     /// 「編集」なら、成立した時に入力欄へ戻す発話。
     draft: Option<Draft>,
     withdrawn: bool,
-    /// 応答を受け取れずに終わった。
-    unanswered: bool,
+    /// もう応答を待っていない。成立していれば、戻す発話は利用者が押すまで残す。
+    settled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,15 +96,25 @@ impl ClaudeQueue {
     }
 
     fn is_cancelling(&self, id: &str) -> bool {
-        self.cancels.iter().any(|c| c.id == id && !c.unanswered)
+        self.cancels.iter().any(|c| c.id == id && !c.settled)
     }
 
-    /// 応答の無いまま成立した「編集」。利用者が押すまで残す。
+    /// 成立したのに、まだ入力欄へ戻していない「編集」。
     fn recovered(&self) -> impl Iterator<Item = (&str, &Draft)> {
         self.cancels
             .iter()
-            .filter(|c| c.unanswered && c.withdrawn)
+            .filter(|c| c.settled && c.withdrawn)
             .filter_map(|c| Some((c.id.as_str(), c.draft.as_ref()?)))
+    }
+
+    /// 入力欄へ今は戻せない発話を残す。
+    fn keep(&mut self, id: String, draft: Draft) {
+        self.cancels.push(Cancel {
+            id,
+            draft: Some(draft),
+            withdrawn: true,
+            settled: true,
+        });
     }
 
     fn take_cancel(&mut self, id: &str) -> Option<Cancel> {
@@ -161,9 +171,9 @@ impl ChatState {
                 thumbnails: Vec::new(),
             }));
         }
-        // 応答の無い依頼は、発話が渡っていたら終わり。
+        // 応答を待っていない依頼は、発話が渡っていたら終わり。
         self.claude_queue.cancels.retain(|c| {
-            !c.unanswered
+            !c.settled
                 || (c.withdrawn && c.draft.is_some())
                 || after.iter().any(|w| w.message.id == c.id)
         });
@@ -197,7 +207,7 @@ impl ChatState {
             id: id.to_string(),
             draft,
             withdrawn: false,
-            unanswered: false,
+            settled: false,
         });
         true
     }
@@ -213,7 +223,7 @@ impl ChatState {
         }
         self.claude_queue.error = Some(match cancelled {
             Err(e) => {
-                cancel.unanswered = true;
+                cancel.settled = true;
                 self.claude_queue.cancels.push(cancel);
                 format!("取り消しの結果を確認できませんでした: {e}")
             }
@@ -271,6 +281,16 @@ impl VpShell {
                     .claude_queue_chat(&lane, session)
                     .and_then(|chat| chat.finish_cancel_queued(&id, result));
                 if let Some(draft) = draft {
+                    if !shell
+                        .chat_ui
+                        .may_restore(&lane, session, draft.images.len())
+                    {
+                        if let Some(chat) = shell.claude_queue_chat(&lane, session) {
+                            chat.claude_queue.keep(id, draft);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     shell.restore_queued(&lane, session, draft, window, cx);
                 }
                 cx.notify();
@@ -589,6 +609,16 @@ mod tests {
         snapshot(&mut st, &[], &[A]);
         st.fold_event(&json!({"kind": "turn_completed"}));
         assert_eq!(recovered(&st), [draft], "押すまで残す");
+    }
+
+    /// 取り消しを待つ間に添付が足され、入力欄に入りきらない時。
+    #[test]
+    fn a_draft_that_cannot_return_yet_is_kept() {
+        let (mut st, draft) = editing();
+        assert_eq!(st.finish_cancel_queued(A, Ok(true)), Some(draft.clone()));
+        st.claude_queue.keep(A.into(), draft.clone());
+        snapshot(&mut st, &[], &[A]);
+        assert_eq!(recovered(&st), [draft]);
     }
 
     #[test]
