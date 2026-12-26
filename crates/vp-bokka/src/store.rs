@@ -89,11 +89,9 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         source: e,
     })?;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("bokka");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+    let (tmp, mut f) = create_tmp(parent, file_name)?;
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -106,6 +104,7 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             source: e,
         });
     }
+    drop(f);
 
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -116,6 +115,37 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn next_tmp_seq() -> u64 {
+    TMP_SEQ.load(Ordering::Relaxed)
+}
+
+/// 一時ファイルを必ず新規に作る。名前は予測できるので、先に置かれた symlink を辿らない。
+fn create_tmp(parent: &Path, file_name: &str) -> Result<(PathBuf, fs::File)> {
+    const ATTEMPTS: usize = 16;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            // 落ちたプロセスの残骸（pid の再利用）や、先に置かれたもの。触らず次の番号へ。
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < ATTEMPTS => {}
+            Err(e) => {
+                return Err(BokkaError::Io {
+                    context: format!("一時ファイル作成 ({})", tmp.display()),
+                    source: e,
+                });
+            }
+        }
+    }
 }
 
 /// ファイルを 64 KiB 単位でストリーミング読込し、`(byte_len, hex_sha256)` を計算する。

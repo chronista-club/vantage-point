@@ -66,10 +66,11 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 
-const EMPTY_RESPONSE_MSG: &str = "空の応答が返されました（思考ブロックのみ、または出力なし）";
+pub(crate) const EMPTY_RESPONSE_MSG: &str =
+    "空の応答が返されました（思考ブロックのみ、または出力なし）";
 const TRUNCATED_RESPONSE_MSG: &str = "応答が上限サイズ（128 KiB）に達したため切り上げました";
-const INTERRUPTED_ON_RESTART_MSG: &str = "前回の応答は完了前に中断されました";
-const STOPPED_RESPONSE_MSG: &str = "応答を停止しました";
+pub(crate) const INTERRUPTED_ON_RESTART_MSG: &str = "前回の応答は完了前に中断されました";
+pub(crate) const STOPPED_RESPONSE_MSG: &str = "応答を停止しました";
 
 pub(crate) const SYSTEM_PROMPT: &str = "あなたは歩荷くん（Vantage Point に常駐するローカルアシスタント）です。\
 簡潔で丁寧な日本語で応答してください。設計の相談・手順の整理・メモの要約など、\
@@ -87,7 +88,7 @@ pub(crate) fn sessions_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SESSIONS_REL_PATH)
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -450,27 +451,54 @@ pub(crate) fn build_chat_request_body_with_recall(
     history: &[BokkaChatMessage],
     recall_prompt_block: Option<&str>,
 ) -> serde_json::Value {
+    let system_prompt = build_system_prompt_with_block(SYSTEM_PROMPT, recall_prompt_block);
+    let turns = select_prompt_turns(
+        history.iter().map(|m| PromptEntry {
+            role: m.role,
+            content: &m.content,
+            failed: m.error.is_some(),
+        }),
+        MAX_HISTORY_CHARS,
+    );
+    build_chat_body(model, &system_prompt, &turns)
+}
+
+/// 履歴 1 件のうち、prompt に載せるか決めるのに要る部分。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PromptEntry<'a> {
+    pub(crate) role: BokkaChatRole,
+    pub(crate) content: &'a str,
+    pub(crate) failed: bool,
+}
+
+/// 履歴から prompt に載せる発言を選ぶ（完了した往復 + 末尾の未応答 user）。
+#[must_use]
+pub(crate) fn select_prompt_turns<'a>(
+    history: impl IntoIterator<Item = PromptEntry<'a>>,
+    max_chars: usize,
+) -> Vec<(BokkaChatRole, &'a str)> {
+    let history: Vec<PromptEntry<'a>> = history.into_iter().collect();
     // 1. 有効な (user, assistant) 完了ペアと、末尾の現在プロンプト (user) を抽出
-    let mut pairs: Vec<(&BokkaChatMessage, &BokkaChatMessage)> = Vec::new();
-    let mut current_user: Option<&BokkaChatMessage> = None;
+    let mut pairs: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut current_user: Option<&'a str> = None;
 
     let mut i = 0;
     while i < history.len() {
+        let content = history[i].content;
         match history[i].role {
             BokkaChatRole::User => {
                 if let Some(next) = history.get(i + 1)
                     && next.role == BokkaChatRole::Assistant
                 {
-                    let valid_user = !history[i].content.trim().is_empty();
-                    let valid_assistant = next.error.is_none() && !next.content.trim().is_empty();
-                    if valid_user && valid_assistant {
-                        pairs.push((&history[i], next));
+                    let valid_assistant = !next.failed && !next.content.trim().is_empty();
+                    if !content.trim().is_empty() && valid_assistant {
+                        pairs.push((content, next.content));
                     }
                     i += 2;
                 } else {
-                    if !history[i].content.trim().is_empty() {
+                    if !content.trim().is_empty() {
                         // 連続する未応答 user があれば最新だけを残す
-                        current_user = Some(&history[i]);
+                        current_user = Some(content);
                     }
                     i += 1;
                 }
@@ -482,46 +510,44 @@ pub(crate) fn build_chat_request_body_with_recall(
         }
     }
 
-    // 2. 末尾から MAX_HISTORY_TURNS / MAX_HISTORY_CHARS の範囲に過去ペアを絞る
-    let mut used_chars = current_user.map_or(0, |u| u.content.chars().count());
-    let mut kept_pairs: Vec<(&BokkaChatMessage, &BokkaChatMessage)> = Vec::new();
+    // 2. 末尾から MAX_HISTORY_TURNS / max_chars の範囲に過去ペアを絞る
+    let mut used_chars = current_user.map_or(0, |u| u.chars().count());
+    let mut kept_pairs: Vec<(&'a str, &'a str)> = Vec::new();
     for pair in pairs.into_iter().rev() {
         if kept_pairs.len() >= MAX_HISTORY_TURNS {
             break;
         }
-        let pair_chars = pair.0.content.chars().count() + pair.1.content.chars().count();
-        if used_chars.saturating_add(pair_chars) > MAX_HISTORY_CHARS {
+        let pair_chars = pair.0.chars().count() + pair.1.chars().count();
+        if used_chars.saturating_add(pair_chars) > max_chars {
             break;
         }
         used_chars = used_chars.saturating_add(pair_chars);
         kept_pairs.push(pair);
     }
-    kept_pairs.reverse();
 
-    let system_prompt = build_system_prompt_with_block(SYSTEM_PROMPT, recall_prompt_block);
-    let mut messages =
-        Vec::with_capacity(1 + kept_pairs.len() * 2 + usize::from(current_user.is_some()));
-    messages.push(serde_json::json!({
-        "role": "system",
-        "content": system_prompt,
-    }));
-    for (u, a) in kept_pairs {
-        messages.push(serde_json::json!({
-            "role": "user",
-            "content": u.content,
-        }));
-        messages.push(serde_json::json!({
-            "role": "assistant",
-            "content": a.content,
-        }));
+    let mut turns = Vec::with_capacity(kept_pairs.len() * 2 + usize::from(current_user.is_some()));
+    for (u, a) in kept_pairs.into_iter().rev() {
+        turns.push((BokkaChatRole::User, u));
+        turns.push((BokkaChatRole::Assistant, a));
     }
     if let Some(u) = current_user {
-        messages.push(serde_json::json!({
-            "role": "user",
-            "content": u.content,
-        }));
+        turns.push((BokkaChatRole::User, u));
     }
+    turns
+}
 
+/// 選んだ発言から OpenAI 互換リクエスト本体を組む。
+#[must_use]
+pub(crate) fn build_chat_body(
+    model: &str,
+    system_prompt: &str,
+    turns: &[(BokkaChatRole, &str)],
+) -> serde_json::Value {
+    let mut messages = Vec::with_capacity(1 + turns.len());
+    messages.push(serde_json::json!({ "role": "system", "content": system_prompt }));
+    for (role, content) in turns {
+        messages.push(serde_json::json!({ "role": role, "content": content }));
+    }
     serde_json::json!({
         "model": model,
         "messages": messages,
@@ -530,7 +556,7 @@ pub(crate) fn build_chat_request_body_with_recall(
     })
 }
 
-fn truncate_error_body(text: &str) -> String {
+pub(crate) fn truncate_error_body(text: &str) -> String {
     let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = compact.chars();
     let head: String = chars.by_ref().take(MAX_ERROR_BODY_CHARS).collect();
@@ -833,6 +859,7 @@ pub(crate) fn resolve_chat_model_with_hint(
 }
 
 /// Bokka Chat 用の推論モデル解決（ヘッダーの「×」解除案内付き）。
+#[cfg(test)]
 pub(crate) fn resolve_chat_model(
     available_models: &[String],
     preferred_override: Option<&str>,
@@ -1290,7 +1317,8 @@ impl BokkaChatStore {
 
 // ── バックグラウンド SSE ストリーミング実行 ─────────────────────────────────────────────────
 
-enum StreamEvent {
+/// ローカル推論の進行通知。
+pub(crate) enum StreamEvent {
     Model(String),
     Delta(String),
     Finished {
@@ -1334,6 +1362,31 @@ async fn stream_inner(
     ticket: &TurnTicket,
     tx: &async_channel::Sender<StreamEvent>,
 ) -> Result<String, (Option<String>, String)> {
+    stream_local_chat(
+        &ticket.cancel,
+        ticket.preferred_model.as_deref(),
+        CHAT_UNLOADED_MODEL_HINT,
+        |model| {
+            build_chat_request_body_with_recall(
+                model,
+                &ticket.history,
+                ticket.recall_prompt_block.as_deref(),
+            )
+        },
+        tx,
+    )
+    .await
+}
+
+/// ローカル常駐推論（loopback 限定）に 1 ターン答えさせ、差分を `tx` へ流す。
+/// 戻り値は使ったモデル名（失敗時は `(分かっていればモデル名, 理由)`）。
+pub(crate) async fn stream_local_chat(
+    cancel: &AtomicBool,
+    preferred_model: Option<&str>,
+    unloaded_hint: &str,
+    build_body: impl FnOnce(&str) -> serde_json::Value,
+    tx: &async_channel::Sender<StreamEvent>,
+) -> Result<String, (Option<String>, String)> {
     let override_url = std::env::var(ENV_INFER_URL).ok();
     let in_process = current_endpoint();
     let mut status = read_status(&vp_paths::vp_state_dir());
@@ -1356,7 +1409,7 @@ async fn stream_inner(
     })?);
 
     let probe = probe_models(&validated_base, PROBE_TIMEOUT).await;
-    if ticket.cancel.load(Ordering::Acquire) {
+    if cancel.load(Ordering::Acquire) {
         return Err((None, STOPPED_RESPONSE_MSG.to_string()));
     }
     if !probe.ok {
@@ -1368,7 +1421,7 @@ async fn stream_inner(
             ),
         ));
     }
-    let model = resolve_chat_model(&probe.models, ticket.preferred_model.as_deref())
+    let model = resolve_chat_model_with_hint(&probe.models, preferred_model, unloaded_hint)
         .map_err(|err| (None, err))?;
     if tx.send(StreamEvent::Model(model.clone())).await.is_err() {
         return Ok(model);
@@ -1387,11 +1440,7 @@ async fn stream_inner(
         })?;
 
     touch();
-    let body = build_chat_request_body_with_recall(
-        &model,
-        &ticket.history,
-        ticket.recall_prompt_block.as_deref(),
-    );
+    let body = build_body(&model);
     let send_res = tokio::time::timeout(
         HEADER_TIMEOUT,
         client.post(&completions_url).json(&body).send(),
@@ -1425,13 +1474,13 @@ async fn stream_inner(
     let mut parser = SseParser::new();
     let mut raw_bytes = 0usize;
     loop {
-        if ticket.cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
             return Err((Some(model), STOPPED_RESPONSE_MSG.to_string()));
         }
         let next = tokio::time::timeout(CHUNK_TIMEOUT, resp.chunk()).await;
         match next {
             Ok(Ok(Some(bytes))) => {
-                if ticket.cancel.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) {
                     return Err((Some(model), STOPPED_RESPONSE_MSG.to_string()));
                 }
                 for ev in parser.push_bytes(&bytes) {

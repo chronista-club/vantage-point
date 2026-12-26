@@ -77,6 +77,27 @@ pub enum BokkaError {
     )]
     UnmanagedModel { target: String, path: PathBuf },
 
+    #[error("不正な Bokka ID '{raw}': {reason}")]
+    InvalidCompanionId { raw: String, reason: String },
+
+    #[error("Bokka '{id}' の設定が不正です: {message}")]
+    InvalidCompanion { id: String, message: String },
+
+    #[error("Bokka '{id}' は見つかりません")]
+    CompanionNotFound { id: String },
+
+    #[error("{file} は読み込んだ後に変更されています")]
+    CompanionConflict { file: String },
+
+    #[error("{file} は長いため、Bokka が全文を読めていません")]
+    CompanionPartialRead { file: String },
+
+    #[error("{file} が上限サイズ（{max} bytes）を超えています")]
+    CompanionFileTooLarge { file: String, max: u64 },
+
+    #[error("{file} が UTF-8 ではありません")]
+    CompanionDocNotUtf8 { file: String },
+
     #[error("I/O エラー ({context}): {source}")]
     Io {
         context: String,
