@@ -4211,7 +4211,6 @@ mod tests {
             st.fold_event(&before);
             st.fold_event(&json!({"kind":"prompt_suggestion","suggestion":"old"}));
             st.fold_event(&json!({"kind":"replay_end","in_flight":false}));
-            st.fold_event(&json!({"kind":"turn_completed"}));
             assert_eq!(st.offered_suggestion(true), None, "{before}");
         }
         let mut st = suggested();
@@ -4235,13 +4234,14 @@ mod tests {
             json!({"kind":"tool_call","id":"t","name":"Bash","input":{}}),
             json!({"kind":"question","request_id":"q","questions":[]}),
             json!({"kind":"permission_request","request_id":"p","tool_name":"Bash"}),
+            json!({"kind":"turn_completed"}),
             json!({"kind":"error","message":"x"}),
             json!({"kind":"engine_exited","message":"x"}),
             json!({"kind":"replay_start"}),
         ] {
             let mut st = suggested();
             st.fold_event(&next);
-            st.fold_event(&json!({"kind":"turn_completed"}));
+            // 後ろに別の event を足さない（それ自体が候補を消すと、`next` の故障が隠れる）。
             assert_eq!(st.take_prompt_suggestion(), None, "{next}");
         }
         let mut st = suggested();
