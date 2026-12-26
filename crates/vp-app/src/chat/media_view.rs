@@ -411,7 +411,7 @@ fn icon_button(
 }
 
 fn board_icon(theme: &CreoTheme) -> CreoIcon {
-    // Center 右上の Board トグルと同じ正本アイコン（Phosphor `chalkboard-simple`）
+    // Center 右上の Board トグルと同じ正本アイコン（Twin-Leg Billboard）
     CreoIcon::from_svg_bytes(crate::ui::board_pane::board_icon_svg())
         .size(CreoIconSize::Xs)
         .color(to_hsla(theme.text_tertiary))
