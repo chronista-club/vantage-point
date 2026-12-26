@@ -5201,8 +5201,8 @@ fn render_composer(
     );
     // 上段 = 入力欄。`CreoTextarea` 自前の枠（1px・角丸）を、overflow_hidden の器（gpui のクリップは矩形）の
     // 外へ押し出して切る。textarea の地は `surface_bg_base` でデッキの地と同色なので、切った縁は見えない。
-    // 器を上と左右に 1px 内側へ入れるのは、押し出した textarea の角丸（半径 RADIUS_S）の中心を
-    // デッキ外縁の角丸の中心に重ねるため（入れないと、上の 2 隅で地がデッキの角丸の外へ僅かにはみ出す）。
+    // 器を上と左右に `COMPOSER_INPUT_INSET_PX` だけ内側へ入れるのは、矩形で切られた地の上 2 隅を
+    // デッキの角丸（半径 RADIUS_S）の内側に収めるため（足りないと、地が隅の枠線を塗り潰す）。
     let input_wrapper = div()
         .min_w_0()
         .mt(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))

@@ -76,7 +76,7 @@ Wave 2〜4 の並列開発（複数 Neon sub-lane による同時実装）でフ
 | `src/ui/actions_panel.rs` | Actions（Todo / Atlas）一覧・編集・同期面 | **実働** | Wave 2-B (`#1344`) |
 | `src/ui/devices_panel.rs` | MIDI / LNX Gear 状態カード（`Held` / `Present` / `Offline`、所有者・revision、`.glb`/`.json` マニフェスト検証、Lease ON/OFF `CreoSwitch` + 他プロセス所有時の Takeover 確認。ただし `ROTO` / `LPD8` は Inspect 専用で Lease トグルを出さず `Inspect 専用` バッジと「Inspect を開く」だけを置き、旧設定で VP が握っていれば「VP から解放して Inspect へ渡す」で OFF + Inspect を開く）、MIDI Lane Pins（#1〜#8、`midi-pins.json`）、Luau スクリプト・接続ポート・直近 HW 制御フィードバック | **実働** | Wave 3 |
 | `src/ui/lane_rack.rs` | Devices パネルの `Lane` Rack（`CreoRack` 縦 + `LaneRack` / `ChannelRackLabels::vp_lane()`）。`#1..#8` ピンを 8 strip に投影し、`S` / `R` / `LANE ◀ ▶` / `SESSION ◀ ▶` / `SET` / `CYC` を VP のピン・Lane・Session・Inspector 操作へ戻す。基準の Lane は Devices に入る直前の Lane。nanoKONTROL2 の LNX 状態から Link（`Linked` / `Standby` / `Virtual`）と 1U 折りたたみを決める純粋計算を持つ | **実働** | `vp-creo-rack-integration` |
-| `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・アップデート確認・ユーザ既定の Creo 8 テーマ選択（`vp-app.kdl`、旧 `vp-app.toml` は自動移行） | **実働** | Wave 2-B (`#1344`) |
+| `src/ui/settings_panel.rs` | 開発者モード・Repo Root・Daemon 設定・アップデート確認・ユーザ既定の Creo 12 テーマ選択（`vp-app.kdl`、旧 `vp-app.toml` は自動移行） | **実働** | Wave 2-B (`#1344`) |
 
 ## 4. やってはいけない
 
@@ -163,3 +163,4 @@ World Peek（`world_panel.rs`）は Lanes と同じ「Lead → 子供」のツ�
 - 2026-12-20: Board `Creorize` を追加（§6、`mem_1CiBanU85aPtv1wYrZZH7A`）。Board item を Creo memory に保存して `memoryId` で参照し、更新を自動同期・手動同期・再読込できるようにした。保存先は Repo の Primary Atlas（無ければ Personal）。
 - 2026-12-20: World Peek をツリー化し、歩荷くんの Bot プレゼンス枠を追加（`world-peek-tree-and-bokka-bot`）— 3 区画（World Agent / Bokka Base / Hub）を「World ツリー（Lead `World Agent` → 子 `Bokka`・World の sub-lane）+ Hub」の 2 区画に組み替え、`Bokka Base` の中身は `Bokka` の子ノードを開いた中へ移した。詳細は §7。
 - 2026-12-26: Board 上部を Visual Kanban に刷新（`board-billboard-visual-kanban`、`mem_1Ci27qcBR66cksL5fdHTua`）。Board アイコンを Twin-Leg Billboard に統一し、横 1 列の棚 ⇔ 全体 Grid を切り替えられるようにした。3 段目のメタ情報ラインは廃止し、`Creorize` / `mem_…` チップと「更新」はヘッダへ、種別はカードの眉へ移した（描画方式の `GPUI` / `WebView` バッジは廃止）。
+- 2026-12-26: `creo-ui` を `89a70196`（PR #296）へ上げ、Inspector の deck に 5 ページ目 `Lane` を追加した（`inspector-lane-page`、`mem_1CiPvesGWoxA8a36wbaYPp`）。`InspectRack` のノブ列数は `2×4` 固定から `Auto`（実幅で `4×2` / `2×4` / `1×8`）へ。`Lane` は他ページと同じ実フィールドを別名の control id（`lane.*`）で指し、`macro.lane_density` は `macro.sidebar_density` と同じ Luau handler を使う（ノブの位置は別々）。共有トークン（文字・角丸・余白）の値とテーマ数（8 → 12）も上流に追従して変わる。`RADIUS_S` が 8px になった分は、composer の器の inset を 1px → 3px にし（上 2 隅の地がデッキの角丸からはみ出さないため）、LRail のボタンは `RADIUS_M` → `RADIUS_S` に替えて 8px を保った。

@@ -2,7 +2,7 @@
 //! - `表示` (`SettingsTab::Display`):
 //!   1. UI 表示 (Shortcut hints ON/OFF)
 //!   2. Chat ユーザーアイコン (8 presets, `vp-app.kdl` の `user-chat-icon`)
-//!   3. Theme (Creo Design System 8 themes)
+//!   3. Theme (Creo Design System 12 themes)
 //!   4. Typography (UI & Monospace system font pickers with OS default fallback)
 //! - `動作` (`SettingsTab::Workspace`):
 //!   5. Default Repo Folder (`settings:pick_repo_root`)
