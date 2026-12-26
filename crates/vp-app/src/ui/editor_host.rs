@@ -1780,7 +1780,7 @@ mod tests {
     }
 
     // mem_1Ci62hwDbuorcAr2GULnyS: 同梱 `vp-app.kdl` + `vp-app.luau` が全 26 フィールド（+ 3 マクロ）を
-    // ROTO 1 Setup（5 ページ = 5 バンク、各 8 席以内）に収め、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
+    // ROTO の 5 バンク（1 ページ = 1 バンク、各 8 席以内。DAW/MIX 投影なので 4 ページの Setup 上限は無い）に載せ、`~/.config/creo/decks/vp-app.kdl` ローカル上書きに対応する
     #[test]
     fn bundled_vp_app_kdl_and_luau_deck_projects_all_26_controls_and_yields_to_local_override() {
         use creo_ui_inspector::{
@@ -1792,11 +1792,7 @@ mod tests {
 
         let spec = DeckSpec::parse_kdl(VP_APP_DECK_KDL).expect("bundled vp-app.kdl must parse");
         assert_eq!(spec.id, VP_APP_DECK_STEM);
-        assert_eq!(
-            spec.pages.len(),
-            5,
-            "bundled deck fits 1 ROTO Setup (5 pages = 5 banks)"
-        );
+        assert_eq!(spec.pages.len(), 5, "bundled deck has 5 pages = 5 banks");
         for page in &spec.pages {
             assert!(
                 !page.controls.is_empty() && page.controls.len() <= 8,
