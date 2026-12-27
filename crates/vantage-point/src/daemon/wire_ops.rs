@@ -1081,11 +1081,11 @@ mod tests {
 
     // direct / relay federation の双方が通る受信 dispatch。
     #[tokio::test]
-    async fn world_federated_envelopes_resolve_both_local_names() {
+    async fn world_federated_envelopes_resolve_all_local_names() {
         let store = mem_store().await;
         let notifier = WireNotifier::new();
         let notify = tokio::sync::Notify::new();
-        for target in ["agent@world", "agent@daemon"] {
+        for target in ["agent@world", "agent@daemon", "agent@machine"] {
             dispatch_wire(
                 &store,
                 &notifier,
@@ -1110,7 +1110,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(received["count"], 2);
+        assert_eq!(received["count"], 3);
         for msg in received["messages"].as_array().unwrap() {
             assert_eq!(msg["to"], json!(["agent@world"]));
             assert_eq!(msg["from"], "agent@peer.local/world");
