@@ -39,7 +39,7 @@ sequenceDiagram
     W-->>M: native delivery（未 ack なら再掲示）
     M->>W: wire_send(reply_to = 依頼の id, body.message)
     W-->>B: 返信（prev.from として bridge に届く）
-    B->>B: 送り主がローカルの agent@world か・root の hub_room.room_id と TTL を確認
+    B->>B: 送り主がローカルの agent@world か・root id が鍵付き hash と一致するか・root の hub_room.room_id と TTL を確認
     B->>Hub: SendMessage { room_id, body, as_machine: node_id }
     Hub-->>H: Machine の返事（senderKind = machine）
 ```
@@ -167,7 +167,7 @@ cursor を**作る**のは初回 snapshot（`start_from_snapshot`）だけで、
   落ちた Event の `ListMessages` での埋め直し、配送失敗で cursor を進めない
 - 実装を壊すと落ちることを確かめた（mutation）: `sender_allowed` を常に true → 2 件、`reply_sender_allowed` を常に true → 2 件、
   `handle_with_backfill` の埋め直しを無効化 → 1 件が失敗（計 5 件、9ea943d5 の作業ツリーで実施）。
-  続けて `root_id_is_ours` を常に true → 2 件、`NodeEntry.owner` を `String` に戻す → `register_reply_carries_owner` が失敗（計 3 件）
+  続けて `root_id_is_ours` を常に true → 2 件、`NodeEntry.owner` を `String` に戻し呼び出し側とテストの比較も合わせる → `register_reply_carries_owner` が実行時に失敗（null を読めない）、の計 3 件
 
 ## 未確認・残り
 
@@ -175,6 +175,10 @@ cursor を**作る**のは初回 snapshot（`start_from_snapshot`）だけで、
   Room で `@<short-host> テスト` → daemon ログに `hub room → Machine Agent に配送` → Machine Agent が返信 → Room に Machine の発言が出る。
   全体宛て（`agent@machine`）は在籍マシンの数だけ返事が並ぶ。
 - Machine Agent が会話中で長く返信しない場合、60 分を過ぎた返信は Room に出ない（ログには残る）。
+- **root id の秘密性に頼る部分**: Machine Agent が依頼 thread への返信に他マシンの宛先を足すと、その envelope で root id が相手に渡る。
+  その相手が relay ラベルを空にして `from: agent@world` を名乗れば、Room に書き込めてしまう。依頼の指示文で「返信の宛先に何も足さない」ことを求めているが、
+  根本対策は federation 側（空ラベルの relay を拒否するか、必ず非ローカルの印で修飾する）。lead に別件で報告済み。
+- cursor ファイルが壊れる等で鍵が作り直されると、それより前の依頼への返信は root id を確かめられず Room に出ない（安全側に倒れる）。
 - 所有者以外のメンバーにも答えるか（許可リスト・Room 単位の許可・権限を絞った別 session など）は mako の判断待ち。現状は所有者本人だけ。
 - 在籍同期は 45 秒ごとに `ListRooms` と、人として所属する全 Room への `GetRoom` を投げる。所属 Room が多いと Hub への問い合わせが増える。
 - Hub 側の表示名解決と `@` 宛先チップは chronista-hub 側のタスク（`mem_1CiRN8bc8K9sTKcW4HMh9X`）。
