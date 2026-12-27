@@ -174,6 +174,9 @@ pub struct NodeEntry {
         skip_serializing_if = "String::is_empty"
     )]
     pub place: String,
+    /// Register 応答の所有者（`vp auth login` した本人の `usr_`）。Room 返信 bridge が「誰の発言を通すか」に使う。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
 }
 
 /// env > config.kdl。launchd 起動の daemon は shell env を持たないので、常設は config 側で ON にする。
@@ -774,9 +777,15 @@ pub async fn federate_discover_lanes(
 async fn start_room_bridge(
     client: &Arc<HubClient>,
     deps: Option<&Arc<super::hub_rooms::RoomBridgeDeps>>,
+    owner: &str,
     cancel: &CancellationToken,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let deps = deps?;
+    if owner.is_empty() {
+        // 所有者が分からないと「誰の発言を Machine Agent に渡すか」を決められない。閉じる側に倒す。
+        tracing::warn!("Register 応答に owner が無い — Room 返信 bridge は起動しない");
+        return None;
+    }
     if client.auth_state() != HubAuthState::Credentialed {
         tracing::info!("chronista-hub に匿名で接続中 — Room 返信 bridge は起動しない");
         return None;
@@ -789,6 +798,7 @@ async fn start_room_bridge(
         Ok(api) => Some(tokio::spawn(super::hub_rooms::run_room_bridge(
             Arc::new(api),
             deps.clone(),
+            owner.to_string(),
             cancel.clone(),
             super::hub_rooms::ROOM_SYNC_INTERVAL,
         ))),
@@ -848,7 +858,8 @@ pub async fn run_hub_federation<F, Fut>(
                     Ok(entry) => {
                         status.set(HubFederationState::Connected);
                         room_bridge =
-                            start_room_bridge(&client, rooms.as_ref(), &rooms_cancel).await;
+                            start_room_bridge(&client, rooms.as_ref(), &entry.owner, &rooms_cancel)
+                                .await;
                         tracing::info!(
                             "chronista-hub 常駐 register 成功: node_id={} endpoints={:?} handle={} registered_at={}",
                             node_id,
@@ -1198,6 +1209,21 @@ mod tests {
         assert_eq!(resolve_handle(Some("mito-mac")), "mito-mac");
         assert_ne!(resolve_handle(Some("   ")), "   ");
         assert!(!resolve_handle(None).is_empty());
+    }
+
+    #[test]
+    fn register_reply_carries_owner() {
+        // chronista-hub の Register 応答（unison_server.rs の nodes.Register）の形。
+        let e: NodeEntry = serde_json::from_value(json!({
+            "node_id": "nd_a", "handle": "mito-mac.local", "registered_at": "t",
+            "endpoints": [], "visibility": "private", "name": "VP", "owner": "usr_me",
+            "audience": {}
+        }))
+        .unwrap();
+        assert_eq!(e.owner, "usr_me");
+        let anon: NodeEntry =
+            serde_json::from_value(json!({ "handle": "h", "owner": null })).unwrap_or_default();
+        assert_eq!(anon.owner, "", "未認証の Register は owner が null");
     }
 
     #[test]
