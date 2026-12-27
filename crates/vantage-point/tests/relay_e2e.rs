@@ -90,6 +90,7 @@ async fn run_hub_federation_resident_relay_target() {
         auth,
         shutdown.clone(),
         |_inbound| async {},
+        None,
     ));
 
     let source_node = "nd_resident-source";

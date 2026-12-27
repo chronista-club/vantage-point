@@ -242,6 +242,10 @@ hub と話すのは **daemon のみ**。CLI / repo は daemon の wire channel �
 - **credentials は `vp auth login`** が保存する access_token（Creo ID の user-jwt）。federation 接続時に提示する（未ログインなら credential なしで graceful degrade、hub は現状 observe mode）。
 - **⚠ 罠（daemon bounce）**: credential は **接続時に一度だけ**読まれ、**live reload の機構が無い**。接続維持中の daemon に新しい `vp auth login` は反映されない。反映させるには **daemon を再起動**（= fresh connect で credentials 再読込）する必要がある。LaunchAgent 常駐下では特に、login 後に daemon bounce を忘れると古い（or 無い）credential のまま。
 
+- **Hub Room の `@` 宛て**: Credentialed で Register できた接続では、同じ接続で自機が在籍する Room を購読し、
+  `@machine` / `@<handle>` 宛ての発言を `hub-room@world` → `agent@world` の wire command にする。
+  Machine Agent が `reply_to` で返すと `body.message` が `rooms.SendMessage(as_machine)` で Room に出る（[design 105](../design/105-hub-room-machine-reply.md)）。
+
 ### 3.3 discover（相手 daemon の lane 列挙）
 
 ```bash

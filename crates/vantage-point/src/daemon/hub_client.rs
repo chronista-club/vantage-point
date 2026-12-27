@@ -487,6 +487,14 @@ impl HubClient {
         serde_json::from_value(nodes).context("Discover レスポンスのパースに失敗")
     }
 
+    /// Register と同じ接続で別 channel を開く（hub の Machine verified は接続単位なので、rooms はここから開く）。
+    pub(crate) async fn open_channel(&self, name: &str) -> Result<UnisonChannel> {
+        self.client
+            .open_channel(name)
+            .await
+            .map_err(|e| anyhow::anyhow!("{name} チャネル open 失敗: {e}"))
+    }
+
     /// club-unison は自動 reconnect しない（caller 責務）ので、この event が再接続のトリガ。
     pub fn subscribe_connection_events(&self) -> ClientConnectionEventReceiver {
         self.client.subscribe_connection_events()
@@ -762,6 +770,35 @@ pub async fn federate_discover_lanes(
     Ok(lanes.as_array().cloned().unwrap_or_default())
 }
 
+/// Room 返信 bridge の起動条件: 依存が渡されていて、user 認証済み（rooms は匿名不可）で、Register 済み。
+async fn start_room_bridge(
+    client: &Arc<HubClient>,
+    deps: Option<&Arc<super::hub_rooms::RoomBridgeDeps>>,
+    cancel: &CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let deps = deps?;
+    if client.auth_state() != HubAuthState::Credentialed {
+        tracing::info!("chronista-hub に匿名で接続中 — Room 返信 bridge は起動しない");
+        return None;
+    }
+    if deps.node_id.is_empty() {
+        tracing::warn!("node_id が空 — Room 返信 bridge は起動しない（as_machine を名乗れない）");
+        return None;
+    }
+    match super::hub_rooms::UnisonRoomsApi::open(client.clone()).await {
+        Ok(api) => Some(tokio::spawn(super::hub_rooms::run_room_bridge(
+            Arc::new(api),
+            deps.clone(),
+            cancel.clone(),
+            super::hub_rooms::ROOM_SYNC_INTERVAL,
+        ))),
+        Err(e) => {
+            tracing::warn!("rooms チャネルを開けない — Room 返信 bridge は次の接続で再試行: {e:#}");
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_hub_federation<F, Fut>(
     addr: String,
@@ -774,6 +811,7 @@ pub async fn run_hub_federation<F, Fut>(
     auth: HubAuthStatus,
     shutdown: CancellationToken,
     on_relay: F,
+    rooms: Option<Arc<super::hub_rooms::RoomBridgeDeps>>,
 ) where
     F: Fn(RelayInbound) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -797,14 +835,20 @@ pub async fn run_hub_federation<F, Fut>(
         };
         match connected {
             Ok(client) => {
+                let client = Arc::new(client);
                 auth.set(client.auth_state());
                 let registered = tokio::select! {
                     _ = shutdown.cancelled() => return,
                     r = client.register(&node_id, &endpoints, &handle, &name) => r,
                 };
+                // Room 購読はこの接続の寿命に従う（切断・再接続・shutdown で止まり、次の接続で張り直す）。
+                let rooms_cancel = shutdown.child_token();
+                let mut room_bridge = None;
                 match registered {
                     Ok(entry) => {
                         status.set(HubFederationState::Connected);
+                        room_bridge =
+                            start_room_bridge(&client, rooms.as_ref(), &rooms_cancel).await;
                         tracing::info!(
                             "chronista-hub 常駐 register 成功: node_id={} endpoints={:?} handle={} registered_at={}",
                             node_id,
@@ -906,6 +950,10 @@ pub async fn run_hub_federation<F, Fut>(
                             }
                         }
                     }
+                }
+                rooms_cancel.cancel();
+                if let Some(bridge) = room_bridge {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), bridge).await;
                 }
                 status.set(HubFederationState::Disconnected);
                 nodes.clear();

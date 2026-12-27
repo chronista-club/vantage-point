@@ -1,0 +1,805 @@
+//! hub_rooms のテスト。Small（純関数）→ Medium（cursor の永続化・返信待ち）→ 往復（fake Hub + 実 wire store）。
+// Action Memory: mem_1CiRN8piALwEriLZNb23fo
+
+use super::*;
+use serde_json::json;
+
+fn me() -> MachineIdentity {
+    MachineIdentity::new("Mito-Mac.local")
+}
+
+fn msg(body: &str, target: Option<&str>) -> RoomMessage {
+    RoomMessage {
+        msg_id: "msg_1".into(),
+        room_id: "rm_1".into(),
+        seq: 1,
+        sender_kind: "human".into(),
+        sender_id: "usr_1".into(),
+        body: Some(body.into()),
+        target: target.map(str::to_string),
+        deleted: false,
+        sender_handle: Some("alice".into()),
+    }
+}
+
+// ── 宛先マッチング ──
+
+#[test]
+fn machine_sender_is_ignored_even_when_addressed() {
+    let mut m = msg("@machine 調子は？", Some("agent@machine"));
+    m.sender_kind = "machine".into();
+    assert_eq!(
+        addressing(&m, &me()),
+        None,
+        "Machine 同士の返信ループを防ぐ"
+    );
+    m.sender_kind = "Machine".into();
+    assert_eq!(addressing(&m, &me()), None, "大文字でも Machine は無視");
+}
+
+#[test]
+fn deleted_message_is_ignored() {
+    let mut m = msg("@machine", Some("agent@machine"));
+    m.deleted = true;
+    assert_eq!(addressing(&m, &me()), None);
+}
+
+#[test]
+fn all_machines_target_is_case_insensitive() {
+    for t in ["agent@machine", "Agent@Machine", "  agent@machine  "] {
+        assert_eq!(
+            addressing(&msg("hi", Some(t)), &me()),
+            Some(Addressing::AllMachines),
+            "target={t:?}"
+        );
+    }
+}
+
+#[test]
+fn this_machine_target_variants_match() {
+    for t in [
+        "agent@mito-mac.local",
+        "@mito-mac.local",
+        "mito-mac.local",
+        "agent@mito-mac",
+        "@MITO-MAC",
+        "mito-mac",
+    ] {
+        assert_eq!(
+            addressing(&msg("hi", Some(t)), &me()),
+            Some(Addressing::ThisMachine),
+            "target={t:?}"
+        );
+    }
+}
+
+#[test]
+fn other_machine_target_is_ignored_without_body_fallback() {
+    // target が他マシンなら、本文が自機を名指ししていても target を優先する。
+    for t in [
+        "agent@other.local",
+        "@other",
+        "agent@mito-mac.localhost",
+        "agent@mito",
+    ] {
+        assert_eq!(
+            addressing(&msg("@mito-mac 見て", Some(t)), &me()),
+            None,
+            "target={t:?}"
+        );
+    }
+}
+
+#[test]
+fn body_prefix_all_machines_when_target_absent_or_blank() {
+    for target in [None, Some(""), Some("   ")] {
+        assert_eq!(
+            addressing(&msg("@machine 状況を教えて", target), &me()),
+            Some(Addressing::AllMachines)
+        );
+    }
+    assert_eq!(
+        addressing(&msg("@machine", None), &me()),
+        Some(Addressing::AllMachines),
+        "直後が終端でも一致"
+    );
+    assert_eq!(
+        addressing(&msg("@Machine\tどう？", None), &me()),
+        Some(Addressing::AllMachines),
+        "タブも空白扱い"
+    );
+}
+
+#[test]
+fn body_prefix_this_machine_handle_and_short_host() {
+    for body in [
+        "@mito-mac.local ビルドして",
+        "@mito-mac ビルドして",
+        "@MITO-MAC",
+        "  @mito-mac 先頭空白は許す",
+        "@mito-mac\nビルドして",
+    ] {
+        assert_eq!(
+            addressing(&msg(body, None), &me()),
+            Some(Addressing::ThisMachine),
+            "body={body:?}"
+        );
+    }
+}
+
+#[test]
+fn body_prefix_partial_match_does_not_fire() {
+    for body in [
+        "@machinery 部分一致",
+        "@mito-macbook こっち",
+        "@mito-mac.localhost 別ホスト",
+        "@mito-mac, カンマ付き",
+        "ねえ @mito-mac 文中は対象外",
+        "@ machine 空白入り",
+        "mito-mac 先頭 @ なし",
+        "",
+    ] {
+        assert_eq!(addressing(&msg(body, None), &me()), None, "body={body:?}");
+    }
+}
+
+#[test]
+fn handle_without_dot_has_no_short_host_variant() {
+    let id = MachineIdentity::new("studio");
+    assert_eq!(
+        addressing(&msg("@studio やあ", None), &id),
+        Some(Addressing::ThisMachine)
+    );
+    assert_eq!(addressing(&msg("@stu やあ", None), &id), None);
+}
+
+#[test]
+fn missing_body_without_target_is_ignored() {
+    let mut m = msg("", None);
+    m.body = None;
+    assert_eq!(addressing(&m, &me()), None);
+}
+
+// ── 返信本文 ──
+
+#[test]
+fn reply_text_prefers_message_then_text_then_body() {
+    assert_eq!(
+        reply_text(&json!({"message": " 終わりました ", "text": "x"})).as_deref(),
+        Some("終わりました")
+    );
+    assert_eq!(
+        reply_text(&json!({"text": "テキスト"})).as_deref(),
+        Some("テキスト")
+    );
+    assert_eq!(
+        reply_text(&json!({"body": "本文"})).as_deref(),
+        Some("本文")
+    );
+}
+
+#[test]
+fn reply_text_skips_ack_and_empty() {
+    assert_eq!(reply_text(&json!({"kind": "ack", "message": "受領"})), None);
+    assert_eq!(reply_text(&json!({"kind": "ACK", "message": "受領"})), None);
+    assert_eq!(reply_text(&json!({"message": "   "})), None);
+    assert_eq!(reply_text(&json!({"message": 3})), None);
+    assert_eq!(reply_text(&json!({})), None);
+}
+
+#[test]
+fn reply_text_is_clamped_to_hub_limit() {
+    let long = "あ".repeat(HUB_BODY_MAX_CHARS + 10);
+    let out = reply_text(&json!({"message": long})).unwrap();
+    assert_eq!(out.chars().count(), HUB_BODY_MAX_CHARS);
+    assert!(out.ends_with('…'));
+}
+
+#[test]
+fn clamp_hub_body_keeps_short_text() {
+    assert_eq!(clamp_hub_body("短い"), "短い");
+    let exact = "a".repeat(HUB_BODY_MAX_CHARS);
+    assert_eq!(clamp_hub_body(&exact), exact);
+}
+
+// ── Hub rooms の request / response（chronista-hub の hub_protocol.kdl と RoomsRequest の
+//    deny_unknown_fields に合わせる。field は snake_case、未知 field を送らない） ──
+
+#[test]
+fn subscribe_request_omits_after_seq_on_first_subscribe() {
+    assert_eq!(subscribe_request("rm_1", None), json!({"room_id": "rm_1"}));
+    assert_eq!(
+        subscribe_request("rm_1", Some(42)),
+        json!({"room_id": "rm_1", "after_seq": 42})
+    );
+}
+
+#[test]
+fn send_message_request_is_snake_case_with_as_machine() {
+    assert_eq!(
+        send_message_request("rm_1", "返事", "nd_me"),
+        json!({"room_id": "rm_1", "body": "返事", "as_machine": "nd_me"})
+    );
+    assert_eq!(get_room_request("rm_1"), json!({"room_id": "rm_1"}));
+}
+
+#[test]
+fn parse_subscribe_reply_snapshot_and_revoked() {
+    let reply = parse_subscribe_reply(json!({
+        "event": "snapshot", "roomId": "rm_1", "lastSeq": 7,
+        "messages": [{
+            "msgId":"msg_7","roomId":"rm_1","seq":7,"senderKind":"human","senderId":"usr_1",
+            "body":"@machine","target":null,"deleted":false,"createdAt":"t","deletedAt":null
+        }]
+    }))
+    .unwrap();
+    match reply {
+        SubscribeReply::Snapshot { last_seq, messages } => {
+            assert_eq!(last_seq, 7);
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].seq, 7);
+        }
+        other => panic!("snapshot のはず: {other:?}"),
+    }
+    assert!(matches!(
+        parse_subscribe_reply(json!({"event": "revoked", "roomId": "rm_1"})).unwrap(),
+        SubscribeReply::Revoked
+    ));
+    let err = parse_subscribe_reply(json!({"error": "forbidden"})).unwrap_err();
+    assert!(err.to_string().contains("forbidden"), "{err}");
+}
+
+#[test]
+fn parse_stream_event_names() {
+    let message = json!({
+        "msgId":"msg_8","roomId":"rm_1","seq":8,"senderKind":"human","senderId":"usr_1",
+        "body":"hi","target":"agent@machine","deleted":false,"createdAt":"t","deletedAt":null,
+        "senderHandle":"alice"
+    });
+    match parse_stream_event("message", message.clone()).unwrap() {
+        RoomStreamEvent::Message(m) => {
+            assert_eq!(m.seq, 8);
+            assert_eq!(m.target.as_deref(), Some("agent@machine"));
+            assert_eq!(m.sender_handle.as_deref(), Some("alice"));
+        }
+        other => panic!("message のはず: {other:?}"),
+    }
+    assert!(matches!(
+        parse_stream_event("message_deleted", message).unwrap(),
+        RoomStreamEvent::Ignored
+    ));
+    assert!(matches!(
+        parse_stream_event("revoked", json!({"roomId": "rm_1"})).unwrap(),
+        RoomStreamEvent::Revoked
+    ));
+    assert!(matches!(
+        parse_stream_event("future_event", json!({})).unwrap(),
+        RoomStreamEvent::Ignored
+    ));
+}
+
+#[test]
+fn parse_room_list_and_machines() {
+    let rooms = parse_room_list(&json!({
+        "rooms": [
+            {"roomId": "rm_1", "name": "開発", "slug": null},
+            {"roomId": "rm_2", "name": "雑談"}
+        ],
+        "invites": []
+    }))
+    .unwrap();
+    assert_eq!(
+        rooms,
+        vec![
+            RoomSummary {
+                room_id: "rm_1".into(),
+                name: "開発".into()
+            },
+            RoomSummary {
+                room_id: "rm_2".into(),
+                name: "雑談".into()
+            },
+        ]
+    );
+    assert_eq!(
+        parse_room_machines(&json!({"roomId": "rm_1", "machines": ["nd_a", "nd_b"]})).unwrap(),
+        vec!["nd_a".to_string(), "nd_b".to_string()]
+    );
+    assert!(parse_room_list(&json!({"error": "user authentication required"})).is_err());
+    assert!(parse_room_machines(&json!({"error": "not found"})).is_err());
+}
+
+// ── wire 配送の形 ──
+
+#[test]
+fn dispatch_wire_id_is_deterministic_uuid_per_room_seq() {
+    let a = dispatch_wire_id("nd_me", "rm_1", 8);
+    assert_eq!(
+        a,
+        dispatch_wire_id("nd_me", "rm_1", 8),
+        "同じ (room, seq) は同じ id"
+    );
+    assert_ne!(a, dispatch_wire_id("nd_me", "rm_1", 9));
+    assert_ne!(a, dispatch_wire_id("nd_me", "rm_2", 8));
+    assert_ne!(a, dispatch_wire_id("nd_other", "rm_1", 8));
+    assert!(
+        uuid::Uuid::parse_str(&a).is_ok(),
+        "wire_send の id は UUID: {a}"
+    );
+}
+
+#[test]
+fn machine_agent_body_carries_room_context_and_reply_hint() {
+    let m = msg("@mito-mac 状況は？", None);
+    let body = machine_agent_body(&m, "開発", Addressing::ThisMachine, "mito-mac.local");
+    assert_eq!(body["category"], "command");
+    assert_eq!(body["kind"], "request");
+    assert_eq!(body["source"], "hub_room");
+    assert_eq!(body["message"], "@mito-mac 状況は？");
+    assert_eq!(body["hub_room"]["room_id"], "rm_1");
+    assert_eq!(body["hub_room"]["room_name"], "開発");
+    assert_eq!(body["hub_room"]["seq"], 1);
+    assert_eq!(body["hub_room"]["sender_id"], "usr_1");
+    assert_eq!(body["hub_room"]["sender_handle"], "alice");
+    assert_eq!(body["hub_room"]["addressing"], "this_machine");
+    let hint = body["reply_hint"].as_str().unwrap();
+    assert!(hint.contains("reply_to"), "{hint}");
+    assert!(hint.contains("開発"), "{hint}");
+}
+
+#[test]
+fn room_target_from_root_requires_bridge_origin_and_freshness() {
+    let body = machine_agent_body(&msg("@machine", None), "開発", Addressing::AllMachines, "h");
+    let now = 10_000_000;
+    assert_eq!(
+        room_target_from_root(BRIDGE_ADDR, &body, now - 1_000, now),
+        Some("rm_1".to_string())
+    );
+    assert_eq!(
+        room_target_from_root("agent@world", &body, now - 1_000, now),
+        None,
+        "bridge 以外が起こした thread には書き戻さない"
+    );
+    let stale = now - (REPLY_TTL.as_millis() as u64) - 1;
+    assert_eq!(
+        room_target_from_root(BRIDGE_ADDR, &body, stale, now),
+        None,
+        "TTL を過ぎた依頼への返信は Room に出さない"
+    );
+    assert_eq!(
+        room_target_from_root(BRIDGE_ADDR, &json!({"message": "x"}), now, now),
+        None,
+        "hub_room 文脈の無い root は対象外"
+    );
+}
+
+// ── cursor（過去ログ多重返信の防止） ──
+
+#[test]
+fn cursor_first_subscribe_starts_from_snapshot_last_seq() {
+    let mut c = RoomCursors::in_memory();
+    assert_eq!(c.get("rm_1"), None, "初回は after_seq を渡さない");
+    c.start_from_snapshot("rm_1", 7);
+    assert_eq!(c.get("rm_1"), Some(7));
+    assert!(!c.should_handle("rm_1", 7), "snapshot 時点までは過去ログ");
+    assert!(c.should_handle("rm_1", 8));
+    c.start_from_snapshot("rm_1", 3);
+    assert_eq!(
+        c.get("rm_1"),
+        Some(7),
+        "既存 cursor を snapshot で巻き戻さない"
+    );
+}
+
+#[test]
+fn cursor_advance_is_monotonic() {
+    let mut c = RoomCursors::in_memory();
+    assert!(c.advance("rm_1", 5));
+    assert!(!c.advance("rm_1", 4));
+    assert!(!c.advance("rm_1", 5));
+    assert_eq!(c.get("rm_1"), Some(5));
+    assert!(c.forget("rm_1"));
+    assert_eq!(c.get("rm_1"), None);
+    assert!(!c.forget("rm_1"));
+}
+
+#[test]
+fn cursor_persists_atomically_and_survives_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state").join("hub-room-cursors.json");
+    let mut c = RoomCursors::load(path.clone());
+    c.advance("rm_1", 9);
+    c.advance("rm_2", 3);
+    c.save().unwrap();
+    let reloaded = RoomCursors::load(path.clone());
+    assert_eq!(reloaded.get("rm_1"), Some(9));
+    assert_eq!(reloaded.get("rm_2"), Some(3));
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name() != "hub-room-cursors.json")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "一時ファイルを残さない: {leftovers:?}"
+    );
+}
+
+#[test]
+fn cursor_load_tolerates_missing_and_corrupt_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub-room-cursors.json");
+    assert_eq!(RoomCursors::load(path.clone()).get("rm_1"), None);
+    std::fs::write(&path, "{ not json").unwrap();
+    assert_eq!(RoomCursors::load(path).get("rm_1"), None);
+}
+
+#[test]
+fn cursor_retain_drops_rooms_we_left() {
+    let mut c = RoomCursors::in_memory();
+    c.advance("rm_1", 1);
+    c.advance("rm_2", 2);
+    let keep: std::collections::BTreeSet<String> = ["rm_2".to_string()].into();
+    assert!(c.retain_rooms(&keep));
+    assert_eq!(c.get("rm_1"), None);
+    assert_eq!(c.get("rm_2"), Some(2));
+    assert!(!c.retain_rooms(&keep));
+}
+
+// ── 往復: fake Hub × 実 wire store ──
+
+mod roundtrip {
+    use super::*;
+    use std::collections::HashMap as Map;
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::mpsc;
+
+    #[derive(Default)]
+    struct FakeState {
+        rooms: Vec<RoomSummary>,
+        machines: Map<String, Vec<String>>,
+        last_seq: Map<String, u64>,
+        subscribes: Vec<(String, Option<u64>)>,
+        streams: Map<String, mpsc::UnboundedSender<RoomStreamEvent>>,
+        sent: Vec<(String, String, String)>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeHub(Arc<StdMutex<FakeState>>);
+
+    struct FakeStream(mpsc::UnboundedReceiver<RoomStreamEvent>);
+
+    #[async_trait::async_trait]
+    impl RoomStream for FakeStream {
+        async fn next_event(&mut self) -> anyhow::Result<Option<RoomStreamEvent>> {
+            Ok(self.0.recv().await)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RoomsApi for FakeHub {
+        async fn list_rooms(&self) -> anyhow::Result<Vec<RoomSummary>> {
+            Ok(self.0.lock().unwrap().rooms.clone())
+        }
+        async fn room_machines(&self, room_id: &str) -> anyhow::Result<Vec<String>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .machines
+                .get(room_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn subscribe(
+            &self,
+            room_id: &str,
+            after_seq: Option<u64>,
+        ) -> anyhow::Result<(SubscribeReply, Box<dyn RoomStream>)> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut st = self.0.lock().unwrap();
+            st.subscribes.push((room_id.to_string(), after_seq));
+            st.streams.insert(room_id.to_string(), tx);
+            let last_seq = st.last_seq.get(room_id).copied().unwrap_or(0);
+            Ok((
+                SubscribeReply::Snapshot {
+                    last_seq,
+                    messages: Vec::new(),
+                },
+                Box::new(FakeStream(rx)),
+            ))
+        }
+        async fn send_message(
+            &self,
+            room_id: &str,
+            body: &str,
+            as_machine: &str,
+        ) -> anyhow::Result<()> {
+            self.0.lock().unwrap().sent.push((
+                room_id.to_string(),
+                body.to_string(),
+                as_machine.to_string(),
+            ));
+            Ok(())
+        }
+    }
+
+    impl FakeHub {
+        fn push(&self, room_id: &str, event: RoomStreamEvent) {
+            let st = self.0.lock().unwrap();
+            st.streams
+                .get(room_id)
+                .expect("購読されている")
+                .send(event)
+                .unwrap();
+        }
+        fn state<R>(&self, f: impl FnOnce(&FakeState) -> R) -> R {
+            f(&self.0.lock().unwrap())
+        }
+    }
+
+    fn room_msg(seq: u64, kind: &str, body: &str) -> RoomStreamEvent {
+        RoomStreamEvent::Message(RoomMessage {
+            msg_id: format!("msg_{seq}"),
+            room_id: "rm_1".into(),
+            seq,
+            sender_kind: kind.into(),
+            sender_id: if kind == "machine" {
+                "nd_x".into()
+            } else {
+                "usr_1".into()
+            },
+            body: Some(body.into()),
+            target: None,
+            deleted: false,
+            sender_handle: None,
+        })
+    }
+
+    async fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..100 {
+            if let Some(v) = f() {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("待っても起きなかった: {what}");
+    }
+
+    async fn make_deps(cursor_path: PathBuf) -> Arc<RoomBridgeDeps> {
+        let db = crate::db::VpDb::connect_mem().await.expect("connect_mem");
+        db.define_schema().await.expect("define_schema");
+        let store = WiremsgStore::new(Arc::new(db.inner().clone()))
+            .await
+            .expect("store");
+        Arc::new(RoomBridgeDeps::new(
+            "nd_me".into(),
+            "mito-mac.local",
+            store,
+            WireNotifier::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            cursor_path,
+        ))
+    }
+
+    fn fake_with_rooms() -> FakeHub {
+        let hub = FakeHub::default();
+        {
+            let mut st = hub.0.lock().unwrap();
+            st.rooms = vec![
+                RoomSummary {
+                    room_id: "rm_1".into(),
+                    name: "開発".into(),
+                },
+                RoomSummary {
+                    room_id: "rm_2".into(),
+                    name: "個人".into(),
+                },
+            ];
+            st.machines
+                .insert("rm_1".into(), vec!["nd_me".into(), "nd_other".into()]);
+            st.machines.insert("rm_2".into(), vec!["nd_other".into()]);
+            st.last_seq.insert("rm_1".into(), 7);
+        }
+        hub
+    }
+
+    #[tokio::test]
+    async fn room_message_reaches_machine_agent_and_reply_is_posted_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_path = dir.path().join("hub-room-cursors.json");
+        let deps = make_deps(cursor_path.clone()).await;
+        let hub = fake_with_rooms();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_room_bridge(
+            Arc::new(hub.clone()),
+            deps.clone(),
+            cancel.clone(),
+            Duration::from_millis(50),
+        ));
+
+        eventually("rm_1 を初回購読", || {
+            hub.state(|s| s.subscribes.first().cloned())
+        })
+        .await;
+        hub.state(|s| {
+            assert_eq!(
+                s.subscribes,
+                vec![("rm_1".to_string(), None)],
+                "在籍 Room だけ・初回は after_seq なし"
+            );
+        });
+        eventually("初期 cursor を snapshot.lastSeq で保存", || {
+            (RoomCursors::load(cursor_path.clone()).get("rm_1") == Some(7)).then_some(())
+        })
+        .await;
+
+        hub.push("rm_1", room_msg(8, "human", "@mito-mac 状況は？"));
+        let request = {
+            let mut got = None;
+            for _ in 0..100 {
+                let msgs = deps.store.recv(MACHINE_AGENT_ADDR).await.unwrap();
+                if let Some(m) = msgs.into_iter().next() {
+                    got = Some(m);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            got.expect("Machine Agent に依頼が届く")
+        };
+        assert_eq!(request.from, BRIDGE_ADDR);
+        assert_eq!(request.id, dispatch_wire_id("nd_me", "rm_1", 8));
+        assert_eq!(request.body["hub_room"]["room_id"], "rm_1");
+        assert_eq!(request.body["message"], "@mito-mac 状況は？");
+
+        // Machine Agent が reply_to で返信 → bridge が Room へ書き戻す。
+        crate::daemon::wire_ops::dispatch_wire(
+            &deps.store,
+            &deps.notifier,
+            &deps.delivery_notify,
+            "send",
+            json!({
+                "from": MACHINE_AGENT_ADDR, "to": [], "reply_to": request.id,
+                "body": {"kind": "complete", "message": "全部グリーンです"}
+            }),
+        )
+        .await
+        .unwrap();
+        eventually("Room に返信が投稿される", || {
+            hub.state(|s| s.sent.first().cloned())
+        })
+        .await;
+        hub.state(|s| {
+            assert_eq!(
+                s.sent,
+                vec![(
+                    "rm_1".to_string(),
+                    "全部グリーンです".to_string(),
+                    "nd_me".to_string()
+                )]
+            );
+        });
+
+        // Machine の発言（他マシンの返事など）には反応しないが cursor は進む。
+        hub.push("rm_1", room_msg(9, "machine", "@machine 返事です"));
+        eventually("cursor が 9 まで進む", || {
+            (RoomCursors::load(cursor_path.clone()).get("rm_1") == Some(9)).then_some(())
+        })
+        .await;
+        assert!(
+            deps.store
+                .recv(MACHINE_AGENT_ADDR)
+                .await
+                .unwrap()
+                .is_empty(),
+            "Machine 発言は Machine Agent に回さない"
+        );
+
+        // 切断 → 再接続: 保存済み cursor から追従する。
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let cancel2 = CancellationToken::new();
+        let task2 = tokio::spawn(run_room_bridge(
+            Arc::new(hub.clone()),
+            deps.clone(),
+            cancel2.clone(),
+            Duration::from_millis(50),
+        ));
+        eventually("再購読", || {
+            hub.state(|s| (s.subscribes.len() >= 2).then(|| s.subscribes[1].clone()))
+        })
+        .await;
+        hub.state(|s| assert_eq!(s.subscribes[1], ("rm_1".to_string(), Some(9))));
+        cancel2.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task2).await;
+    }
+
+    #[tokio::test]
+    async fn same_room_seq_is_dispatched_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = make_deps(dir.path().join("c.json")).await;
+        deps.cursors.lock().await.start_from_snapshot("rm_1", 7);
+        let m = match room_msg(8, "human", "@machine どう？") {
+            RoomStreamEvent::Message(m) => m,
+            _ => unreachable!(),
+        };
+        handle_room_message(&deps, "開発", &m).await;
+        handle_room_message(&deps, "開発", &m).await;
+        let got = deps.store.recv(MACHINE_AGENT_ADDR).await.unwrap();
+        assert_eq!(got.len(), 1, "同じ room_id + seq は 1 回だけ配送");
+        assert_eq!(got[0].body["hub_room"]["addressing"], "all_machines");
+    }
+
+    #[tokio::test]
+    async fn revoked_closes_subscription_and_forgets_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_path = dir.path().join("c.json");
+        let deps = make_deps(cursor_path.clone()).await;
+        let hub = fake_with_rooms();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_room_bridge(
+            Arc::new(hub.clone()),
+            deps.clone(),
+            cancel.clone(),
+            Duration::from_secs(60),
+        ));
+        eventually("初回購読", || {
+            hub.state(|s| s.subscribes.first().cloned())
+        })
+        .await;
+        eventually("初期 cursor", || {
+            (RoomCursors::load(cursor_path.clone()).get("rm_1") == Some(7)).then_some(())
+        })
+        .await;
+        hub.push("rm_1", RoomStreamEvent::Revoked);
+        eventually("revoked で cursor を捨てる", || {
+            RoomCursors::load(cursor_path.clone())
+                .get("rm_1")
+                .is_none()
+                .then_some(())
+        })
+        .await;
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn reply_to_expired_or_foreign_thread_is_not_posted_but_acked() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = make_deps(dir.path().join("c.json")).await;
+        let hub = FakeHub::default();
+        // bridge 以外が起こした thread に bridge 宛ての返信が付いても Room には出さない。
+        let root = crate::daemon::wire_ops::dispatch_wire(
+            &deps.store,
+            &deps.notifier,
+            &deps.delivery_notify,
+            "send",
+            json!({"from": "agent@world", "to": [BRIDGE_ADDR], "body": {"message": "?"}}),
+        )
+        .await
+        .unwrap();
+        // 上の root 自体も bridge の inbox に入る。返信も入れる。
+        crate::daemon::wire_ops::dispatch_wire(
+            &deps.store,
+            &deps.notifier,
+            &deps.delivery_notify,
+            "send",
+            json!({
+                "from": "agent@world", "to": [BRIDGE_ADDR],
+                "reply_to": root["id"], "body": {"category": "command", "message": "これは出ない"}
+            }),
+        )
+        .await
+        .unwrap();
+        let handled = pump_replies_once(&hub, &deps).await.unwrap();
+        assert_eq!(handled, 2);
+        hub.state(|s| assert!(s.sent.is_empty(), "{:?}", s.sent));
+        let pending = deps.store.unacked_commands().await.unwrap();
+        assert!(
+            pending
+                .iter()
+                .all(|(_, who)| !who.iter().any(|w| w == BRIDGE_ADDR)),
+            "読んだ command は ack して再掲示を止める: {pending:?}"
+        );
+    }
+}
