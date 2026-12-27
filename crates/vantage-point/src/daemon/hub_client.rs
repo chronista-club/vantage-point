@@ -175,8 +175,9 @@ pub struct NodeEntry {
     )]
     pub place: String,
     /// Register 応答の所有者（`vp auth login` した本人の `usr_`）。Room 返信 bridge が「誰の発言を通すか」に使う。
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub owner: String,
+    /// 未認証の Register では Hub が `null` を返すので Option（`String` + default は null を読めない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// env > config.kdl。launchd 起動の daemon は shell env を持たないので、常設は config 側で ON にする。
@@ -857,9 +858,13 @@ pub async fn run_hub_federation<F, Fut>(
                 match registered {
                     Ok(entry) => {
                         status.set(HubFederationState::Connected);
-                        room_bridge =
-                            start_room_bridge(&client, rooms.as_ref(), &entry.owner, &rooms_cancel)
-                                .await;
+                        room_bridge = start_room_bridge(
+                            &client,
+                            rooms.as_ref(),
+                            entry.owner.as_deref().unwrap_or(""),
+                            &rooms_cancel,
+                        )
+                        .await;
                         tracing::info!(
                             "chronista-hub 常駐 register 成功: node_id={} endpoints={:?} handle={} registered_at={}",
                             node_id,
@@ -1220,10 +1225,14 @@ mod tests {
             "audience": {}
         }))
         .unwrap();
-        assert_eq!(e.owner, "usr_me");
-        let anon: NodeEntry =
-            serde_json::from_value(json!({ "handle": "h", "owner": null })).unwrap_or_default();
-        assert_eq!(anon.owner, "", "未認証の Register は owner が null");
+        assert_eq!(e.owner.as_deref(), Some("usr_me"));
+        // 未認証の Register 応答（owner: null）でも Register 自体のパースは成功する（匿名 daemon の回帰防止）。
+        let anon: NodeEntry = serde_json::from_value(json!({
+            "node_id": "nd_a", "handle": "h", "registered_at": "t", "endpoints": [],
+            "visibility": "public", "name": "h", "owner": null, "audience": {}
+        }))
+        .unwrap();
+        assert_eq!(anon.owner, None);
     }
 
     #[test]

@@ -385,6 +385,21 @@ pub fn room_target_from_root(
         .map(str::to_string)
 }
 
+/// root の id が、body の `(room_id, seq)` と自分の鍵から作った id と一致するか。
+/// relay の送信元ラベルが空だと他 peer の envelope も `from` が未修飾のまま保存されうるので、
+/// `from == hub-room@world` だけでは本物の依頼と言えない。鍵はこのマシンにしか無く、本物の root の id は
+/// Hub にも federation にも出ないので、この一致で「bridge 自身が作った依頼」を確かめる。
+pub fn root_id_is_ours(root_id: &str, root_body: &Value, key: &str, node_id: &str) -> bool {
+    let room_id = root_body
+        .pointer("/hub_room/room_id")
+        .and_then(Value::as_str);
+    let seq = root_body.pointer("/hub_room/seq").and_then(Value::as_u64);
+    match (room_id, seq) {
+        (Some(room_id), Some(seq)) => dispatch_wire_id(key, node_id, room_id, seq) == root_id,
+        _ => false,
+    }
+}
+
 // ───────────────────────────── cursor（state file） ─────────────────────────────
 
 /// Room ごとの最終処理済み seq。daemon 再起動・再接続をまたいで過去ログへの多重返信を防ぐ。
@@ -987,6 +1002,7 @@ async fn run_reply_pump(
 /// bridge 宛ての未読を読み、Hub の依頼 thread への返信なら Room に書き戻す。読んだものは全部 ack する。
 pub(crate) async fn pump_replies_once(api: &dyn RoomsApi, deps: &RoomBridgeDeps) -> Result<usize> {
     let messages = deps.store.recv(BRIDGE_ADDR).await?;
+    let key = deps.cursors.lock().await.id_key().to_string();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -998,7 +1014,9 @@ pub(crate) async fn pump_replies_once(api: &dyn RoomsApi, deps: &RoomBridgeDeps)
         } else {
             match deps.store.walk_to_root(&msg.id).await {
                 Ok(root_id) if root_id != msg.id => match deps.store.get_message(&root_id).await {
-                    Ok(Some(root)) => {
+                    Ok(Some(root))
+                        if root_id_is_ours(&root.id, &root.body, &key, &deps.node_id) =>
+                    {
                         room_target_from_root(&root.from, &root.body, root.created_at, now)
                     }
                     _ => None,

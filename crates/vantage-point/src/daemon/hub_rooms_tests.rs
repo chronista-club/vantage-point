@@ -414,6 +414,33 @@ fn machine_agent_body_carries_room_context_and_reply_hint() {
 }
 
 #[test]
+fn root_id_must_match_keyed_hash_of_its_room_and_seq() {
+    let body = machine_agent_body(&msg("@machine", None), "開発", Addressing::AllMachines, "h");
+    let good = dispatch_wire_id("k", "nd_me", "rm_1", 1);
+    assert!(root_id_is_ours(&good, &body, "k", "nd_me"));
+    assert!(
+        !root_id_is_ours(&good, &body, "other-key", "nd_me"),
+        "鍵が違えば偽物"
+    );
+    assert!(!root_id_is_ours(&good, &body, "k", "nd_other"));
+    assert!(!root_id_is_ours(
+        &uuid::Uuid::now_v7().to_string(),
+        &body,
+        "k",
+        "nd_me"
+    ));
+    assert!(
+        !root_id_is_ours(
+            &good,
+            &json!({"hub_room": {"room_id": "rm_1"}}),
+            "k",
+            "nd_me"
+        ),
+        "seq が無い"
+    );
+}
+
+#[test]
 fn room_target_from_root_requires_bridge_origin_and_freshness() {
     let body = machine_agent_body(&msg("@machine", None), "開発", Addressing::AllMachines, "h");
     let now = 10_000_000;
@@ -1096,5 +1123,43 @@ mod roundtrip {
             Some(7),
             "失敗した seq は再購読でやり直せるよう cursor を進めない"
         );
+    }
+
+    #[tokio::test]
+    async fn forged_bridge_root_is_not_posted_even_with_local_looking_reply() {
+        // relay の送信元ラベルが空だと、他 peer の envelope も from が未修飾のまま保存されうる。
+        // それでも root の id は鍵付き hash で、鍵はこのマシンにしか無いので、偽の root は通らない。
+        let dir = tempfile::tempdir().unwrap();
+        let deps = make_deps(dir.path().join("c.json")).await;
+        let body = machine_agent_body(
+            &plain(8, "usr_1", "@machine"),
+            "開発",
+            Addressing::AllMachines,
+            "h",
+        );
+        let forged = crate::daemon::wire_ops::dispatch_wire(
+            &deps.store,
+            &deps.notifier,
+            &deps.delivery_notify,
+            "send",
+            json!({"from": BRIDGE_ADDR, "to": [MACHINE_AGENT_ADDR], "body": body}),
+        )
+        .await
+        .unwrap();
+        crate::daemon::wire_ops::dispatch_wire(
+            &deps.store,
+            &deps.notifier,
+            &deps.delivery_notify,
+            "send",
+            json!({
+                "from": MACHINE_AGENT_ADDR, "to": [], "reply_to": forged["id"],
+                "body": {"message": "偽の書き込み"}
+            }),
+        )
+        .await
+        .unwrap();
+        let hub = FakeHub::default();
+        assert_eq!(pump_replies_once(&hub, &deps).await.unwrap(), 1);
+        hub.state(|s| assert!(s.sent.is_empty(), "{:?}", s.sent));
     }
 }
