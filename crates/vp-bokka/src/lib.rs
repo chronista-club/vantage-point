@@ -34,7 +34,10 @@ pub use config::{
 pub use error::{BokkaError, Result};
 pub use hf::{DownloadedFile, HfClient, RemoteFileSpec, RemoteModelMeta};
 pub use repo_id::{DEFAULT_REVISION, RepoId, format_bytes, validate_revision};
-pub use roles::{BokkaRole, RoleEntry, RoleStates, load_role_states, set_role_enabled};
+pub use roles::{
+    BokkaRole, RoleEntry, RoleStates, SessionNamingBrain, load_role_states, set_role_enabled,
+    set_session_naming_brain,
+};
 pub use store::{
     LEDGER_FILE_NAME, LEDGER_SCHEMA_VERSION, LedgerFile, LocalModelEntry, ModelLedger, RmResult,
 };

@@ -10,7 +10,7 @@
 
 1. **直置き荷揚げと台帳管理**: ローカル推論用の SLM / Embedding モデル（国産 **PLaMo-3** 世代・`pfnet/plamo-embedding-1b`・`pfnet/Qwen3-1.7B-pfn-qfin` 等）を Hugging Face Hub から `Bokka Base`（`~/.cache/vpcode/models/`）へ直置き荷揚げし、台帳（`.bokka.json`）で整合・更新を管理する。
 2. **常駐ローカル推論（`bokka-resident`）と役割（`role`）**: `vp-daemon` 管理下（または単体 `vp bokka serve`）で loopback 専用の軽量ローカル推論サービスをウォーム待機させ、生モデル名ではなく「役割」（`セッションの命名`・`話題の変化を検知`）の ON/OFF で制御する。
-3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の会話をクラウドへ一切出さずに 15 文字以内・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。
+3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の既定では会話をクラウドへ一切出さずに（[命名の頭脳](#命名の頭脳brain)でクラウドを選んだ時を除く）15 文字以内・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。
 
 `vpcode` 側は「`~/.cache/vpcode/models/` を mmap で読むだけ・ダウンロード機構を持たない」境界を守り、ネットワーク取得・認証・HTTP Range レジューム・SHA-256 検証・更新判定はすべて VP 側（`vp-bokka`）に隔離する。
 
@@ -68,6 +68,26 @@ role "topic-shift" enabled=#true
   - `session-naming`（表示名: **`セッションの命名`**）: 会話から 15 文字以内・体言止めの日本語セッション名を付ける。
   - `topic-shift`（表示名: **`話題の変化を検知`**）: ブランチ段の遷移や会話トピックの変化を検知して自動改名する（`session-naming` が ON のときのみ実効 ON）。
   - `role` ノードが未記載の場合は既定で両方 ON。`vp bokka init` は既存の `role` 設定を失わずに既定 pin を補完する。
+
+#### 命名の頭脳（`brain`）
+
+```kdl
+role "session-naming" enabled=#true brain="haiku"   // "local"（既定） | "haiku" | "hydrogen"
+```
+
+| `brain` | 呼び先 | 会話の行き先 |
+|---|---|---|
+| `local`（省略・未知の値・壊れたファイルも同じ） | 常駐ローカル推論（loopback のみ） | machine の外へ出ない |
+| `haiku` | `claude --model haiku` | Anthropic へ送る |
+| `hydrogen` | `agy --model gemini-4-hydrogen-low` | Google へ送る |
+
+- クラウドは明示した時だけ。`vp bokka role session-naming --brain <値>` か World の `Session Title` 画面で選ぶ。`local` はファイルに書かない。
+- 呼び出しは `vp_bokka::frontier::run_frontier_turn`（[育つ常駐 Bokka](#育つ常駐-bokkaphase-1) と同じ、空の cwd・ツール遮断の 1 ターン）。上限は 30 秒。
+- 送る会話は命名窓（直近ターンの切り抜き。`flow handoff` では `task_spec` の先頭部分）だけ。現在のタイトルは送らない。
+- 失敗・期限切れ・未ログインではその回の命名を見送る。同じ会話の再送も、ローカルへの切り替えもしない。
+- 日本語を含まない応答の 1 回だけの再試行は、クラウドでも行う（会話は 2 回送られる）。
+- 設定は呼び出しのたびに読むので、切り替えは次の命名から効く。話題の検知（embedding）は頭脳に依らずローカル。
+- 航跡の phase 名は頭脳に依らず `Local SLM (JA)`。送信先は各 Run の step の本文に出る。
 
 - `vp bokka init` は既定の 4 モデルを書き出す。既存ファイルがある場合は `--force` 無しで上書きしない。
 - `vp bokka check --all` は `PFNET_CATALOG`（既定 4 モデル + `pfnet/plamo-2-translate`）と pin 済みモデルの和集合を重複なく確認する。
@@ -132,7 +152,7 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
 | `vp bokka rm <REPO_ID> [--force] [--json]` | モデルディレクトリ削除（非管理は `--force` 必須） |
 | `vp bokka status [--json]` | 常駐ローカル推論の状態・レイテンシ・ロード済みモデル・役割・モデル一覧と「次の一手」を診断 |
 | `vp bokka serve` | daemon 不在時に手元で常駐ローカル推論 supervisor を回す（他 supervisor 稼働時は二重起動を拒否） |
-| `vp bokka role [<ID>] [on\|off] [--json]` | 役割（`session-naming` / `topic-shift`）の一覧・切り替え |
+| `vp bokka role [<ID>] [on\|off] [--brain local\|haiku\|hydrogen] [--json]` | 役割（`session-naming` / `topic-shift`）の一覧・切り替えと、命名の[頭脳](#命名の頭脳brain) |
 
 ## 常駐ローカル推論（`bokka-resident`）
 

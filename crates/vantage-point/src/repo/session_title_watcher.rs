@@ -1,7 +1,8 @@
 //! ローカル SLM / Embedding を使ったセッションタイトルの裏監視・自動命名・フェーズ追従更新。
 //!
-//! - 完全ローカル保証: 接続先は loopback（`127.0.0.1` / `localhost` / `::1`）のみ許可し、
-//!   プロキシと HTTP リダイレクトも無効化してクラウドへの会話漏洩を構造的に防ぐ。
+//! - 既定は完全ローカル: 推論の接続先は loopback（`127.0.0.1` / `localhost` / `::1`）のみ許可し、
+//!   プロキシと HTTP リダイレクトも無効化する。会話が外へ出るのは、`bokka.kdl` で命名の頭脳に
+//!   クラウドを選んだ時だけ（[`brain`]）。
 //! - Manual 保護: `TitleOrigin::Manual`（および `title_origin: None` の旧 JSON タイトル）は
 //!   推論前チェックと `session_registry::set_auto_title_in` のロック内再確認の二重防壁で保護する。
 
@@ -17,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::conversation::{ClaudeConfigHandle, ConversationEvent};
 use crate::lane::session_registry::{self, SessionKey, TitleOrigin};
+
+mod brain;
 
 pub(crate) const DEFAULT_INFER_BASE_URL: &str = "http://127.0.0.1:1234";
 /// 自動タイトルの表示幅上限（ASCII = 1、非 ASCII = 2。日本語のみ 18 文字相当、英単語混じりでも途中で切れにくくする）。
@@ -177,6 +180,10 @@ pub(crate) trait LocalTitleInfer: Send + Sync {
             .ok_or_else(|| "推論先から使えるタイトルが返りませんでした".to_string())
     }
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>>;
+    /// 次の命名に使う頭脳。クラウドは失敗を再送せず、航跡にも送信先を出す。
+    fn brain(&self) -> vp_bokka::SessionNamingBrain {
+        vp_bokka::SessionNamingBrain::Local
+    }
 }
 
 struct ValidatedHttpEndpoint {
@@ -594,6 +601,8 @@ pub(crate) async fn generate_japanese_title_diag(
     {
         Ok(first) if contains_japanese(&first) => return Ok(first),
         Ok(first) => format!("日本語を含まない応答: {}", truncate_for_log(&first, 80)),
+        // クラウドの失敗（未ログイン・期限切れ等）は、同じ会話を送り直さない。
+        Err(e) if infer.brain().is_cloud() => return Err(e),
         Err(e) => e,
     };
     match infer
@@ -1398,8 +1407,11 @@ impl SessionTitleHandle {
         let config = WatcherConfig::from_env();
         let enabled = config.enabled
             && (config.follow_resident || validate_loopback_base_url(&config.base_url).is_some());
-        let infer: Arc<dyn LocalTitleInfer> = Arc::new(LocalHttpInferClient::new(config));
         let roles_path = vp_bokka::BokkaEnv::from_env().ok().map(|e| e.config_path);
+        let infer: Arc<dyn LocalTitleInfer> = Arc::new(brain::BrainSwitchingInfer::new(
+            Arc::new(LocalHttpInferClient::new(config)),
+            roles_path.clone(),
+        ));
         Self::with_components(target, WatcherPolicy::default(), infer, on_updated, enabled)
             .with_roles_path(roles_path)
             .with_chain_store(Some(vp_chains::ChainStore::from_env()))
@@ -1500,7 +1512,15 @@ impl SessionTitleHandle {
         current_title: Option<&str>,
     ) -> Result<String, String> {
         if let Some(t) = trace {
-            t.step("ローカル SLM に日本語タイトルを問い合わせます");
+            let brain = self.infer.brain();
+            if brain.is_cloud() {
+                t.step(&format!(
+                    "クラウドの {} に会話の断片を送って日本語タイトルを問い合わせます（外部送信あり）",
+                    brain.label()
+                ));
+            } else {
+                t.step("ローカル SLM に日本語タイトルを問い合わせます");
+            }
         }
         generate_japanese_title_diag(self.infer.as_ref(), &snapshot.window_text, current_title)
             .await
@@ -1722,7 +1742,7 @@ impl SessionTitleHandle {
             Ok(title) => title,
             Err(why) => {
                 let reason = format!(
-                    "ローカル SLM から日本語タイトルを得られません: {why}（vp bokka status で推論先を確認）"
+                    "日本語タイトルを得られません: {why}（vp bokka status で推論先と頭脳を確認）"
                 );
                 if quiet_on_infer_failure {
                     self.skip_quietly(trace, &why);
