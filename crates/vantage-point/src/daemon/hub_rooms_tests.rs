@@ -376,11 +376,18 @@ fn only_the_machine_owner_human_may_address_the_agent() {
 
 #[test]
 fn only_local_machine_agent_replies_are_posted() {
-    for from in ["agent@world", "agent@daemon", "agent@world/lead"] {
+    for from in [
+        "agent@world",
+        "agent@daemon",
+        "agent@machine",
+        "agent@world/lead",
+    ] {
         assert!(reply_sender_allowed(from), "from={from}");
     }
     for from in [
         "agent@peer.local/world",
+        "agent@peer.local/machine",
+        "agent@machine/worker",
         "agent@vantage-point",
         "hub-room@world",
         "claude@world",

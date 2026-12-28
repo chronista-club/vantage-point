@@ -140,7 +140,7 @@ impl WireMessage {
                 return format!("{actor}@{host}/{local}");
             }
         }
-        // daemon は World の代表だけの別名。sub の daemon/worker や他 actor は触らない。
+        // World の別名は代表だけ。daemon/worker、machine/worker 等の sub や他 actor は触らない。
         if !trimmed.chars().any(char::is_whitespace) {
             let rest = trimmed.strip_prefix("agent@").unwrap_or(trimmed);
             if !rest.contains('@') {
@@ -150,7 +150,9 @@ impl WireMessage {
                 } else {
                     (None, parts.as_slice())
                 };
-                if let Some(("daemon", suffix)) = local.split_first().map(|(r, s)| (*r, s)) {
+                if let Some((repo, suffix)) = local.split_first()
+                    && crate::resolve::WORLD_REPO_ALIASES.contains(repo)
+                {
                     let root = match suffix {
                         [] => true,
                         [lane] => is_lead_alias(lane),
@@ -225,7 +227,9 @@ impl WireMessage {
             }
         });
         if let Some(host) = world_host {
-            for repo in ["world", "daemon"] {
+            for repo in std::iter::once(crate::resolve::WORLD_REPO_NAME)
+                .chain(crate::resolve::WORLD_REPO_ALIASES.iter().copied())
+            {
                 let location = if host.is_empty() {
                     repo.to_string()
                 } else {
@@ -2130,6 +2134,63 @@ mod tests {
         assert_eq!(
             WireMessage::canonicalize_query_agent("agent@daemon/worker"),
             "agent@daemon/worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn world_machine_share_inbox_thread_and_ack_ledger() {
+        let store = make_test_store().await;
+        let msg = store
+            .send_root("agent@repo", &["agent@machine".into()], body("world task"))
+            .await
+            .unwrap();
+        let received = store.recv("agent@world").await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].id, msg.id);
+        assert!(store.recv("machine/lane/lead").await.unwrap().is_empty());
+        assert!(store.ack(&msg.id, "agent@machine").await.unwrap());
+        assert!(!store.ack(&msg.id, "agent@world").await.unwrap());
+        assert!(!store.ack(&msg.id, "agent@daemon").await.unwrap());
+        let reply = store
+            .send_reply("agent@machine", &[], body("done"), &msg.id)
+            .await
+            .unwrap();
+        assert_eq!(reply.from, "agent@world");
+        assert_eq!(reply.prev.as_deref(), Some(msg.id.as_str()));
+        assert_eq!(reply.to, vec!["agent@repo"]);
+    }
+
+    #[test]
+    fn world_machine_addresses_share_canonical_identity() {
+        for alias in [
+            "machine",
+            "machine/lead",
+            "machine/lane/main",
+            "agent@machine",
+            "agent@machine/root",
+            "agent@machine/lane/conductor",
+        ] {
+            assert_eq!(
+                WireMessage::canonicalize_query_agent(alias),
+                "agent@world",
+                "{alias}"
+            );
+        }
+        for alias in [
+            "agent@host.local/machine",
+            "agent@host.local/machine/lane/lead",
+        ] {
+            assert_eq!(
+                WireMessage::normalize_wire_addr(alias),
+                "agent@host.local/world"
+            );
+        }
+        let (_, aliases) = WireMessage::wire_addr_aliases("agent@world");
+        assert!(aliases.contains(&"agent@machine".to_string()));
+        assert!(aliases.contains(&"machine/lane/root".to_string()));
+        assert_eq!(
+            WireMessage::canonicalize_query_agent("agent@machine/worker"),
+            "agent@machine/worker"
         );
     }
 

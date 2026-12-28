@@ -373,7 +373,7 @@ _この doc に古い記述を見つけたら、コード（上表の一次資�
 
 ## Machine Agent とマシン間連絡
 
-マシン固有の番頭 agent は、UI では **`Machine Agent`** と表示する（旧称 World Agent）。変わったのは表示名だけで、内部アドレスの正本は今も `agent@world`（別名 `agent@daemon`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。両アドレスは同じ inbox / cursor / ack 台帳を使う。
+マシン固有の番頭 agent は、UI では **`Machine Agent`** と表示する（旧称 World Agent）。変わったのは表示名だけで、内部アドレスの正本は今も `agent@world`（別名 `agent@daemon` / `agent@machine`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。これらのアドレスは同じ inbox / cursor / thread / ack 台帳を使う。Hub Room の target `agent@machine` は在籍マシン全体宛てを意味し、wire のローカル別名とは区別する。
 
 ```bash
 vp wire send --to agent@world --body '各 repo の状況を確認してください'

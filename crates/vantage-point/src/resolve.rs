@@ -20,6 +20,9 @@ pub enum ResolvedTarget {
 
 pub const WORLD_REPO_NAME: &str = "world";
 
+/// Wire の Machine Agent 代表アドレスだけに適用する別名。
+pub(crate) const WORLD_REPO_ALIASES: &[&str] = &["daemon", "machine"];
+
 pub fn world_dir() -> String {
     Config::normalize_path(&vp_paths::vp_config_dir())
 }
@@ -29,7 +32,10 @@ pub fn is_world_dir(path: &str) -> bool {
 }
 
 pub fn resolve_target(target: Option<&str>, config: &Config) -> Result<ResolvedTarget> {
-    if target == Some(WORLD_REPO_NAME) {
+    // machine は登録 repo を優先する。daemon の CLI target は従来通り登録名として扱う。
+    if target == Some(WORLD_REPO_NAME)
+        || (target == Some("machine") && !config.repos.iter().any(|repo| repo.name == "machine"))
+    {
         return Ok(ResolvedTarget::Cwd { path: world_dir() });
     }
     match target {
@@ -206,6 +212,35 @@ mod tests {
         let actual =
             crate::commands::lane_ctl::repo_path_for_lane("world/lane/lead", &cfg_with(&[]));
         assert_eq!(actual.ok().as_deref(), Some(path.as_str()));
+    }
+
+    #[test]
+    fn machine_target_falls_back_to_world_without_registration() {
+        for name in ["world", "machine"] {
+            let path = crate::commands::process_client::resolve_repo_path_from_target(
+                Some(name),
+                &cfg_with(&[]),
+            )
+            .unwrap();
+            assert_eq!(path, world_dir());
+        }
+        // daemon の CLI target は従来通り、未登録ならエラー。
+        assert!(resolve_target(Some("daemon"), &cfg_with(&[])).is_err());
+    }
+
+    #[test]
+    fn registered_machine_target_keeps_its_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let config = cfg_with(&[("machine", path), ("daemon", path), ("world", path)]);
+        for name in ["machine", "daemon"] {
+            let actual =
+                crate::commands::process_client::resolve_repo_path_from_target(Some(name), &config)
+                    .unwrap();
+            assert_eq!(actual, Config::normalize_path(dir.path()));
+        }
+        assert!(matches!(resolve_target(Some("world"), &config).unwrap(),
+            ResolvedTarget::Cwd { path } if path == world_dir()));
     }
 
     fn cfg_with(repos: &[(&str, &str)]) -> Config {
