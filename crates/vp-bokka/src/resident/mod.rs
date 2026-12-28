@@ -11,6 +11,7 @@
 
 pub mod supervisor;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -173,7 +174,7 @@ fn strip_quant_suffix(name_norm: &str) -> &str {
     const SUFFIXES: &[&str] = &[
         "q4_k_m", "q4_k_s", "q4_0", "q4_1", "q5_k_m", "q5_k_s", "q5_0", "q5_1", "q6_k", "q8_0",
         "iq4_xs", "iq4_nl", "iq3_xxs", "iq3_xs", "iq3_m", "iq2_xxs", "iq2_xs", "f16", "f32",
-        "bf16", "fp16", "mlx", "4bit", "8bit",
+        "bf16", "fp16", "mlx", "4bit", "8bit", "q3_k_l", "q3_k_m", "q3_k_s", "q2_k",
     ];
     let mut cur = name_norm;
     for _ in 0..2 {
@@ -333,7 +334,7 @@ fn gguf_rank_for_overview(name: &str) -> Option<u8> {
     None
 }
 
-/// root 以下の汎用チャット用 `.gguf` を探し、チャット順位（PLaMo 第一）→ 小さい順に並べる。
+/// root 以下の汎用チャット用 `.gguf` を探し、[`sort_gguf_candidates`] のモデル・量子化順位に並べる。
 /// `mmproj`（画像の投影器）・embedding / rerank・翻訳専用モデル（`translate`）は除く。symlink は辿らない。
 #[must_use]
 pub fn discover_gguf(roots: &[PathBuf]) -> Vec<GgufCandidate> {
@@ -346,7 +347,7 @@ pub fn discover_gguf(roots: &[PathBuf]) -> Vec<GgufCandidate> {
     out
 }
 
-/// root 以下の `.gguf` を一覧表示（`overview`）向けに探し、チャット順位 → 翻訳専用（末尾）→ 小さい順に並べる。
+/// root 以下の `.gguf` を一覧表示（`overview`）向けに探し、翻訳専用を末尾にしてモデル・量子化順位に並べる。
 /// `mmproj`（画像の投影器）と embedding / rerank のみ除く。symlink は辿らない。
 #[must_use]
 pub fn discover_gguf_for_overview(roots: &[PathBuf]) -> Vec<GgufCandidate> {
@@ -437,14 +438,72 @@ fn walk_gguf(
     }
 }
 
-/// 順位（汎用チャット `0..=3` → 翻訳専用 `4`）→ サイズの小さい順 → 名前。
+fn gguf_model_key(candidate: &GgufCandidate) -> (PathBuf, String) {
+    let stem = candidate.alias().to_ascii_lowercase();
+    (
+        candidate
+            .path
+            .parent()
+            .unwrap_or(Path::new(""))
+            .to_path_buf(),
+        strip_quant_suffix(&stem).to_string(),
+    )
+}
+
+/// 候補ファイルが 2 GiB 以下なら品質、大きければメモリとのバランスを優先する。
+fn gguf_quant_rank(candidate: &GgufCandidate) -> usize {
+    const SMALL: &[&str] = &[
+        "q8_0", "q6_k", "q5_k_m", "q5_k_s", "q4_k_m", "q4_k_s", "iq4_xs", "q3_k_l", "q3_k_m",
+        "q3_k_s", "q2_k",
+    ];
+    const LARGE: &[&str] = &[
+        "q4_k_m", "q5_k_m", "q6_k", "q5_k_s", "q4_k_s", "iq4_xs", "q8_0", "q3_k_l", "q3_k_m",
+        "q3_k_s", "q2_k",
+    ];
+    let stem = candidate.alias().to_ascii_lowercase();
+    let quant = stem[strip_quant_suffix(&stem).len()..].trim_start_matches(['.', '-', '_']);
+    let order = if candidate.bytes <= 2 * 1024 * 1024 * 1024 {
+        SMALL
+    } else {
+        LARGE
+    };
+    // 未知の量子化は既知候補の後、非量子化形式は最後。サイズ・名前が同順位を決める。
+    order.iter().position(|q| *q == quant).unwrap_or({
+        if matches!(quant, "f16" | "bf16" | "f32" | "fp16") {
+            12
+        } else {
+            11
+        }
+    })
+}
+
+/// モデルのチャット順位 → 代表サイズ（最小 bytes）→ 名前。同一親パス・base 内では量子化順位を優先。
 pub fn sort_gguf_candidates(list: &mut [GgufCandidate]) {
-    list.sort_by(|a, b| {
-        let ra = gguf_rank_for_overview(&a.name).unwrap_or(u8::MAX);
-        let rb = gguf_rank_for_overview(&b.name).unwrap_or(u8::MAX);
-        ra.cmp(&rb)
-            .then(a.bytes.cmp(&b.bytes))
-            .then(a.name.cmp(&b.name))
+    // モデル間とモデル内の比較を混ぜると推移律が崩れるため、先にモデルごとの順序を固定する。
+    let mut models = BTreeMap::new();
+    for candidate in list.iter() {
+        let order = (
+            gguf_rank_for_overview(&candidate.name).unwrap_or(u8::MAX),
+            candidate.bytes,
+            candidate.name.clone(),
+        );
+        let best = models
+            .entry(gguf_model_key(candidate))
+            .or_insert(order.clone());
+        if order < *best {
+            *best = order;
+        }
+    }
+    list.sort_by_cached_key(|candidate| {
+        let key = gguf_model_key(candidate);
+        (
+            models[&key].clone(),
+            key,
+            gguf_quant_rank(candidate),
+            candidate.bytes,
+            candidate.name.clone(),
+            candidate.path.clone(),
+        )
     });
 }
 
@@ -1239,6 +1298,64 @@ mod tests {
                 "Way-sft-plamo-3-8b-chat-GGUF/Way-plamo3-Q4_K_M",
                 "Qwen3-4B-GGUF/Qwen3-4B-Q4_K_M",
                 "plamo-2-translate-gguf/plamo-2-translate-Q6_K",
+            ]
+        );
+    }
+
+    fn assert_preferred_quant(size: u64, expected: &str) {
+        let quants = ["Q2_K", "Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0", "f16"];
+        let mut candidates: Vec<_> = quants
+            .iter()
+            .enumerate()
+            .map(|(i, quant)| {
+                let stem = format!("plamo-3-0.8b-fin-instruct.{quant}");
+                GgufCandidate {
+                    path: PathBuf::from(format!("/models/plamo/{stem}.gguf")),
+                    name: stem,
+                    bytes: size + i as u64,
+                }
+            })
+            .collect();
+        sort_gguf_candidates(&mut candidates);
+        assert!(candidates[0].name.ends_with(expected), "{candidates:?}");
+    }
+
+    #[test]
+    fn sort_gguf_prefers_quality_for_small_models() {
+        assert_preferred_quant(2 * 1024 * 1024 * 1024 - 5, "Q8_0");
+    }
+
+    #[test]
+    fn sort_gguf_prefers_balanced_quant_for_large_models() {
+        assert_preferred_quant(2 * 1024 * 1024 * 1024 + 1, "Q4_K_M");
+    }
+
+    #[test]
+    fn sort_gguf_keeps_models_ordered_by_rank_then_representative_size() {
+        let candidate = |dir: &str, stem: &str, bytes| GgufCandidate {
+            path: PathBuf::from(format!("/{dir}/{stem}.gguf")),
+            name: format!("{dir}/{stem}"),
+            bytes,
+        };
+        let mut candidates = vec![
+            candidate("a", "plamo-instruct.Q2_K", 10),
+            candidate("a", "plamo-instruct.Q8_0", 50),
+            candidate("b", "plamo-instruct.Q4_K_M", 20),
+            candidate("a", "plamo-other.Q4_K_M", 30),
+            candidate("c", "Qwen3-Q8_0", 1),
+        ];
+        sort_gguf_candidates(&mut candidates);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "a/plamo-instruct.Q8_0",
+                "a/plamo-instruct.Q2_K",
+                "b/plamo-instruct.Q4_K_M",
+                "a/plamo-other.Q4_K_M",
+                "c/Qwen3-Q8_0",
             ]
         );
     }

@@ -22,8 +22,8 @@ use crate::lane::session_registry::{self, SessionKey, TitleOrigin};
 mod brain;
 
 pub(crate) const DEFAULT_INFER_BASE_URL: &str = "http://127.0.0.1:1234";
-/// 自動タイトルの表示幅上限（ASCII = 1、非 ASCII = 2。日本語のみ 18 文字相当、英単語混じりでも途中で切れにくくする）。
-pub(crate) const MAX_AUTO_TITLE_DISPLAY_WIDTH: usize = 36;
+/// 自動タイトルの表示幅上限（ASCII = 1、非 ASCII = 2。日本語のみ 22 文字相当、英単語混じりでも途中で切れにくくする）。
+pub(crate) const MAX_AUTO_TITLE_DISPLAY_WIDTH: usize = 44;
 
 pub(crate) const MODELS_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) const EMBEDDINGS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -36,9 +36,12 @@ const MAX_PENDING_ASSISTANT_CHARS: usize = 1600;
 const MAX_PENDING_USER_ITEMS: usize = 4;
 
 const SYSTEM_PROMPT: &str = "\
-あなたは開発セッションのタイトルを付けるアシスタントです。\
-与えられた会話内容から、現在の作業テーマを表す15文字前後・体言止めの自然な日本語タイトルを1行だけ出力してください。\
-括弧・引用符・バッククォート・Markdown装飾・句点・説明文・思考過程は出力せず、タイトル文字列のみを返してください。";
+会話の作業対象と作業内容を、簡潔な日本語の体言止めで表してください。\n\
+タイトル本文を1行だけ出力してください。\n\
+例:\n\
+右レールのショートカット追加\n\
+Codex 起動時エラーの調査\n\
+agent@machine 別名受理の実装\n";
 
 /// 1 回目が英語だけだった時の補強指示（日本語必須ガード）。
 const JAPANESE_REINFORCEMENT: &str = "\
@@ -554,9 +557,9 @@ pub(crate) fn build_title_user_prompt(
     strict_japanese: bool,
 ) -> String {
     let ask = if strict_japanese {
-        "15文字以内・体言止めの日本語タイトル（必ず日本語を含める）:"
+        "作業対象と作業内容が伝わる簡潔な体言止めのタイトル（必ず日本語を含める）:"
     } else {
-        "15文字以内・体言止めの日本語タイトル:"
+        "作業対象と作業内容が伝わる簡潔な体言止めの日本語タイトル:"
     };
     match current_title {
         Some(cur) if !cur.trim().is_empty() => {
@@ -781,6 +784,26 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
         if s == before {
             break;
         }
+    }
+
+    // クランプで隠れる前に自己紹介文と壊れた接頭辞を除外する。
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.to_ascii_lowercase();
+    if ["aiアシスタント", "このai", "アシスタントです"]
+        .iter()
+        .any(|phrase| compact.contains(phrase))
+    {
+        return None;
+    }
+    // 英単語・識別子・ファイル名は残し、短い ASCII トークン中の comma / semicolon に限定する。
+    if let Some((prefix, _)) = s.split_once(':')
+        && (3..=16).contains(&prefix.len())
+        && prefix.contains([',', ';'])
+        && prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b",.;_-".contains(&c))
+    {
+        return None;
     }
 
     let normalized = session_registry::normalize_session_title(Some(&s))?;
@@ -1101,7 +1124,7 @@ fn is_spec_meta_line(line: &str) -> bool {
 }
 
 /// SLM を待たずに付ける種タイトル（calculation）。task_spec の最初の「日本語を含む本文の行」を
-/// 15 文字に詰める。`## 目的` のような見出しや、メタ行・コードは飛ばす。日本語が無ければ `None`。
+/// `MAX_AUTO_TITLE_DISPLAY_WIDTH` に詰める。`## 目的` のような見出しや、メタ行・コードは飛ばす。日本語が無ければ `None`。
 pub(crate) fn heuristic_seed_title(seed: &str) -> Option<String> {
     let mut in_code = false;
     for raw in seed.lines() {
@@ -2278,7 +2301,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_generated_title_strips_think_quotes_punctuation_and_clamps_to_15_chars() {
+    fn sanitize_generated_title_strips_think_quotes_punctuation_and_clamps_to_display_width() {
         assert_eq!(
             sanitize_generated_title(
                 "<think>まず考える\n長い思考</think>\n「セッション自動命名の実装。」"
@@ -2901,6 +2924,76 @@ mod tests {
     }
 
     #[test]
+    fn title_quality_preserves_development_titles() {
+        for title in [
+            "creo-ui PR #298 追従",
+            "Codex: 起動時エラー調査",
+            "PR #1526 レビュー",
+            "debug.log ローテ化",
+            "agent@machine 別名受理",
+        ] {
+            assert_eq!(sanitize_generated_title(title).as_deref(), Some(title));
+        }
+    }
+
+    #[test]
+    fn title_quality_rejects_meta_sentences() {
+        for title in [
+            "rccn,n0m: このAIはAIアシスタント",
+            "AIアシスタントです",
+            "このAIは作業を支援します",
+            "開発を手伝うアシスタントです",
+            "AI アシスタントです",
+        ] {
+            assert_eq!(sanitize_generated_title(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn title_quality_rejects_corrupt_prefixes() {
+        for title in ["rccn,n0m: 起動時エラー調査", "abc;123: 起動時エラー調査"] {
+            assert_eq!(sanitize_generated_title(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn title_quality_allows_44_columns_and_clamps_overflow() {
+        let title = "あ".repeat(22);
+        assert_eq!(
+            sanitize_generated_title(&title).as_deref(),
+            Some(title.as_str())
+        );
+        assert_eq!(
+            sanitize_generated_title(&"あ".repeat(23)).as_deref(),
+            Some(title.as_str())
+        );
+        let mixed = format!("Codex {}", "あ".repeat(19));
+        assert_eq!(
+            sanitize_generated_title(&mixed).as_deref(),
+            Some(mixed.as_str())
+        );
+    }
+
+    #[test]
+    fn title_quality_prompt_uses_examples_without_15_character_limit() {
+        for prompt in [
+            SYSTEM_PROMPT.to_string(),
+            build_title_user_prompt("会話", None, false),
+            build_title_user_prompt("会話", None, true),
+        ] {
+            assert!(!prompt.contains("15文字"), "{prompt}");
+        }
+        for example in [
+            "右レールのショートカット追加",
+            "Codex 起動時エラーの調査",
+            "agent@machine 別名受理の実装",
+        ] {
+            assert!(SYSTEM_PROMPT.contains(example));
+        }
+        assert!(!SYSTEM_PROMPT.contains("アシスタント"));
+    }
+
+    #[test]
     fn strict_prompt_asks_for_japanese_explicitly() {
         let normal = build_title_user_prompt("会話", Some("旧名"), false);
         let strict = build_title_user_prompt("会話", None, true);
@@ -3075,7 +3168,7 @@ mod tests {
             sanitize_generated_title("`World Agent` と **Bokka Base** の画面設計").as_deref(),
             Some("World Agent と Bokka Base の画面設計")
         );
-        // 表示幅上限（36）を超える場合は助詞・空白の手前で自然に切る。
+        // 表示幅上限を超える場合は助詞・空白の手前で自然に切る。
         assert_eq!(
             sanitize_generated_title(
                 "`World Agent` と `Bokka Base` のセッション切り替え機能の設計と実装"
