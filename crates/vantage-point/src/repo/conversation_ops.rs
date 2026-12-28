@@ -22,14 +22,13 @@ pub(crate) async fn handle_conversation_codex_input(
     )
     .await?;
     let action = &payload["action"];
-    if matches!(action["kind"].as_str(), Some("add" | "steer"))
-        && !state
-            .lane_pool
-            .read()
-            .await
-            .chat_engine_sessions(&addr)
-            .contains(&session)
-    {
+    let asleep = !state
+        .lane_pool
+        .read()
+        .await
+        .chat_engine_sessions(&addr)
+        .contains(&session);
+    if asleep && matches!(action["kind"].as_str(), Some("add" | "steer")) {
         let text = action["text"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
@@ -51,13 +50,29 @@ pub(crate) async fn handle_conversation_codex_input(
         .await?;
         return Ok(serde_json::json!({"status":"ok"}));
     }
-    state
+    // 権限の読取り・変更も寝た engine を起こす。thread の再開は host が待つ。
+    if asleep
+        && matches!(
+            action["kind"].as_str(),
+            Some("permission_options" | "permissions")
+        )
+    {
+        state
+            .lane_pool
+            .write()
+            .await
+            .ensure_chat_engine_reported(&addr, Some(session), &state.topic_router)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    // lock はこの文で放す。engine の応答は lock の外で待つ。
+    let input = state
         .lane_pool
         .read()
         .await
         .codex_input(&addr, session, thread, &payload["action"])
-        .await
         .map_err(|error| error.to_string())?;
+    input.await.map_err(|error| error.to_string())?;
     Ok(serde_json::json!({"status":"ok"}))
 }
 
@@ -2469,7 +2484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_input_wakes_sleeping_engine_for_add_and_steer() {
+    async fn codex_input_wakes_sleeping_engine_for_input_and_permissions() {
         use crate::lane::session_registry::{self, SessionMode};
         use crate::repo::state::{build_test_app_state, insert_test_lane};
         use crate::repo::unison_server::dispatch_repo_method;
@@ -2499,6 +2514,8 @@ mod tests {
         for action in [
             serde_json::json!({"kind":"add","text":"動いてる？","client_id":"c1"}),
             serde_json::json!({"kind":"steer","text":"動いてる？","client_id":"c2","turn_id":"gone"}),
+            serde_json::json!({"kind":"permission_options"}),
+            serde_json::json!({"kind":"permissions","choice":"standard"}),
         ] {
             let err = dispatch_repo_method(
                 &state,

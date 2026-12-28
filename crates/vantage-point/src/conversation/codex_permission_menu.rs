@@ -79,6 +79,7 @@ fn allowed(requirements: &Value, key: &str, value: &str) -> bool {
 }
 
 async fn choices(inner: &RpcInner, deadline: tokio::time::Instant) -> anyhow::Result<Vec<Choice>> {
+    // 通知に cwd が無い・直前の変更が失敗した時は、host を起こした作業場所を使う。
     let cwd = inner
         .state
         .lock()
@@ -87,9 +88,7 @@ async fn choices(inner: &RpcInner, deadline: tokio::time::Instant) -> anyhow::Re
         .runtime
         .as_ref()
         .and_then(|runtime| runtime.cwd.clone())
-        .ok_or_else(|| {
-            anyhow::anyhow!("会話の作業場所を確認できません。再接続してから変更してください。")
-        })?;
+        .unwrap_or_else(|| inner.cwd.clone());
     let requirements =
         native_queue::rpc_until(inner, "configRequirements/read", json!({}), deadline).await?;
     anyhow::ensure!(
@@ -193,6 +192,48 @@ async fn choices(inner: &RpcInner, deadline: tokio::time::Instant) -> anyhow::Re
     Ok(result)
 }
 
+/// 起こした直後の host は thread を再開し終えていない。変更の場合は待機一覧の初回読込も待つ。
+/// 起動に失敗した時はその理由を返す。
+async fn wait_for_resume(
+    inner: &RpcInner,
+    change: bool,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    let mut events = inner.event_tx.subscribe();
+    if inner
+        .state
+        .lock()
+        .expect("rpc state lock")
+        .thread_id
+        .is_some()
+    {
+        return Ok(());
+    }
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            {
+                let state = inner.state.lock().expect("rpc state lock");
+                if let Some(message) = &state.startup_error {
+                    anyhow::bail!("{message}");
+                }
+                anyhow::ensure!(!state.dead, "Codex host は終了しています");
+                if state.thread_id.is_some()
+                    && (!change || !(state.queue_dirty || state.queue_refreshing))
+                {
+                    return Ok(());
+                }
+            }
+            if let Err(tokio::sync::broadcast::error::RecvError::Closed) = events.recv().await {
+                anyhow::bail!("Codex の会話の再開を確認できません。");
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!("Codex の会話の再開が完了していません。もう一度操作してください。")
+    })?
+}
+
 pub(super) async fn control(
     inner: Arc<RpcInner>,
     thread: String,
@@ -207,30 +248,30 @@ pub(super) async fn control(
                 "フルアクセスの適用範囲を確認してください。"
             );
         }
+        wait_for_resume(&inner, change, deadline).await?;
         {
             let mut state = inner.state.lock().expect("rpc state lock");
             anyhow::ensure!(
                 !state.dead && state.thread_id.as_deref() == Some(&thread),
                 "会話が切り替わっています。"
             );
+            // 読むだけなら、応答や待機入力の途中でも通す。排他を取るのは変更だけ。
             anyhow::ensure!(
-                !state.turn_active
-                    && state.queue.is_empty()
-                    && state.native_queue.items.is_empty()
-                    && !state.queue_busy
-                    && !state.queue_dirty
-                    && !state.queue_refreshing
-                    && state.native_queue.ready,
-                "応答と待機入力の完了後に権限を変更してください。"
+                !state.queue_busy,
+                "実行中の操作の完了後にやり直してください。"
             );
-            anyhow::ensure!(
-                state.config.runtime.is_some(),
-                "実効権限の取得完了後に変更してください。"
-            );
-            state.queue_busy = true;
-            state.config.permission_choices = None;
-            let event = RpcInner::config_event(&state);
-            inner.emit_locked(&mut state, event);
+            if change {
+                anyhow::ensure!(
+                    !state.turn_active
+                        && state.queue.is_empty()
+                        && state.native_queue.items.is_empty()
+                        && !state.queue_dirty
+                        && !state.queue_refreshing
+                        && state.native_queue.ready,
+                    "応答と待機入力の完了後に権限を変更してください。"
+                );
+                state.queue_busy = true;
+            }
         }
         let mut update_attempted = false;
         let result = async {
@@ -265,7 +306,7 @@ pub(super) async fn control(
                     .as_deref()
                     .unwrap_or("選択できません。")
             );
-            let (approval, reviewer) = {
+            {
                 let state = inner.state.lock().expect("rpc state lock");
                 anyhow::ensure!(
                     !state.dead
@@ -278,28 +319,15 @@ pub(super) async fn control(
                         && state.native_queue.ready,
                     "候補の確認中に会話が更新されました。応答と待機入力の完了後に変更してください。"
                 );
-                let runtime = state
-                    .config
-                    .runtime
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("実効権限が未確認です。"))?;
-                if runtime.preset.as_deref() == Some(choice.view.id.as_str())
-                    || (choice.approval.is_none()
-                        && runtime.profile.as_deref() == Some(choice.profile.as_str()))
-                {
+                // 実効権限が未確認（直前の変更が失敗）なら、省略せず送り直す。
+                if state.config.runtime.as_ref().is_some_and(|runtime| {
+                    runtime.preset.as_deref() == Some(choice.view.id.as_str())
+                        || (choice.approval.is_none()
+                            && runtime.profile.as_deref() == Some(choice.profile.as_str()))
+                }) {
                     return Ok(());
                 }
-                (
-                    choice
-                        .approval
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| runtime.approval.clone()),
-                    choice
-                        .reviewer
-                        .map(str::to_owned)
-                        .or_else(|| runtime.reviewer.clone()),
-                )
-            };
+            }
             let mut params = json!({"threadId":thread,"permissions":choice.profile});
             if let Some(approval) = choice.approval {
                 params["approvalPolicy"] = json!(approval);
@@ -328,8 +356,11 @@ pub(super) async fn control(
                     } = event
                         && let Some(runtime) = config.runtime
                         && runtime.profile.as_deref() == Some(&choice.profile)
-                        && runtime.approval == approval
-                        && runtime.reviewer == reviewer
+                        // 名前付きプロファイルは承認方法と承認先を送らないので、指定した値だけ照合する。
+                        && choice.approval.is_none_or(|value| runtime.approval == value)
+                        && choice
+                            .reviewer
+                            .is_none_or(|value| runtime.reviewer.as_deref() == Some(value))
                     {
                         return Ok(());
                     }
@@ -342,8 +373,13 @@ pub(super) async fn control(
         }
         .await;
         let mut state = inner.state.lock().expect("rpc state lock");
-        state.queue_busy = false;
-        if result.is_err() && update_attempted {
+        if change {
+            state.queue_busy = false;
+        }
+        let unconfirmed = result
+            .as_ref()
+            .is_err_and(|error| !error.is::<native_queue::Rejected>());
+        if unconfirmed && update_attempted {
             // 遅れて反映される可能性があるため、以前の権限を現在値として残さない。
             state.config.runtime = None;
             let event = RpcInner::config_event(&state);

@@ -382,27 +382,25 @@ pub struct CodexAgentHost {
 }
 
 impl CodexAgentHost {
-    pub async fn codex_input(
+    /// 返す future は host を借りない。呼び手は lane の lock を放してから待てる。
+    pub fn codex_input(
         &self,
         thread: &str,
         action: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        if matches!(
-            action["kind"].as_str(),
-            Some("permissions" | "permission_options")
-        ) {
-            return permissions::control(self.inner.clone(), thread.to_owned(), action.clone())
-                .await;
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static {
+        let (inner, thread, action) = (self.inner.clone(), thread.to_owned(), action.clone());
+        async move {
+            match action["kind"].as_str() {
+                Some("permissions" | "permission_options") => {
+                    permissions::control(inner, thread, action).await
+                }
+                Some("mode") => {
+                    let mode = action["mode"].as_str().unwrap_or("").to_owned();
+                    runtime::change_mode(inner, thread, mode).await
+                }
+                _ => native_queue::control(inner, thread, action).await,
+            }
         }
-        if action["kind"] == "mode" {
-            return runtime::change_mode(
-                self.inner.clone(),
-                thread.to_owned(),
-                action["mode"].as_str().unwrap_or("").to_owned(),
-            )
-            .await;
-        }
-        native_queue::control(self.inner.clone(), thread.to_owned(), action.clone()).await
     }
     pub async fn respond_permission(
         &self,
@@ -2625,11 +2623,266 @@ for line in sys.stdin:
         );
         {
             let state = host.inner.state.lock().unwrap();
-            assert!(state.config.runtime.is_none());
+            assert_eq!(
+                state.config.runtime.as_ref().unwrap().profile.as_deref(),
+                Some("team")
+            );
             assert!(!state.queue_busy && !state.dead);
         }
         reader.abort();
         child.kill().await.unwrap();
+    }
+
+    /// 権限の試験用 app-server。`on_update` は `thread/settings/update` を受けた時の python。
+    #[cfg(unix)]
+    async fn permission_fixture(
+        host: &CodexAgentHost,
+        list_ok: bool,
+        on_update: &str,
+    ) -> (tokio::process::Child, tokio::task::JoinHandle<()>) {
+        let script = r#"import json,sys
+updates=0
+current=(':read-only','on-request','user')
+def send(v): print(json.dumps(v),flush=True)
+def applied(profile,approval,reviewer):
+    global current
+    # 実物の app-server は、値が変わった時だけ通知する。
+    if (profile,approval,reviewer)!=current:
+        current=(profile,approval,reviewer)
+        send({'method':'thread/settings/updated','params':{'threadId':'thread','threadSettings':{'approvalPolicy':approval,'approvalsReviewer':reviewer,'sandboxPolicy':{'type':'workspaceWrite','networkAccess':False,'writableRoots':[],'excludeTmpdirEnvVar':False,'excludeSlashTmp':False},'activePermissionProfile':{'id':profile}}}})
+    send({'id':r['id'],'result':{}})
+for line in sys.stdin:
+    r=json.loads(line)
+    if r.get('method')=='configRequirements/read':
+        send({'id':r['id'],'result':{'requirements':None}})
+    elif r.get('method')=='permissionProfile/list':
+        assert r['params']['cwd']=='/workspace', r
+        if LIST_OK:
+            send({'id':r['id'],'result':{'data':[{'id':':workspace','allowed':True},{'id':':read-only','allowed':True},{'id':'team','allowed':True}],'nextCursor':None}})
+        else:
+            send({'id':r['id'],'error':{'code':-32600,'message':'fixture list failed'}})
+    elif r.get('method')=='thread/queue/list':
+        send({'id':r['id'],'result':{'data':[],'nextCursor':None}})
+    elif r.get('method')=='thread/settings/update':
+        updates+=1
+ON_UPDATE
+"#
+        .replace("LIST_OK", if list_ok { "True" } else { "False" })
+        .replace("ON_UPDATE", on_update);
+        let mut child = tokio::process::Command::new(if cfg!(target_os = "macos") {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        })
+        .args(["-u", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        *host.inner.stdin.lock().await = child.stdin.take();
+        let reader = tokio::spawn(run_reader(
+            host.inner.clone(),
+            child.stdout.take().unwrap(),
+            None,
+        ));
+        (child, reader)
+    }
+
+    #[cfg(unix)]
+    fn permission_test_host() -> CodexAgentHost {
+        let host = response_test_host();
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.thread_id = Some("thread".into());
+            st.native_queue.ready = true;
+        }
+        host
+    }
+
+    #[cfg(unix)]
+    async fn permission_action(host: &CodexAgentHost, choice: Option<&str>) -> anyhow::Result<()> {
+        let action = match choice {
+            Some(choice) => serde_json::json!({"kind":"permissions","choice":choice}),
+            None => serde_json::json!({"kind":"permission_options"}),
+        };
+        host.codex_input("thread", &action).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_read_does_not_wait_for_the_turn_or_queue() {
+        let host = permission_test_host();
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.turn_active = true;
+            st.queue_dirty = true;
+            st.queue_refreshing = true;
+            st.native_queue.ready = false;
+        }
+        let _fixture = permission_fixture(&host, true, "        pass").await;
+        permission_action(&host, None)
+            .await
+            .expect("読取りは応答中でも通る");
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            assert!(st.config.permission_choices.is_some());
+            assert!(!st.queue_busy);
+            st.queue_busy = true;
+        }
+        assert!(permission_action(&host, None).await.is_err());
+        assert!(
+            host.inner.state.lock().unwrap().queue_busy,
+            "他の操作の排他を解除しない"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_failed_read_keeps_the_previous_choices() {
+        let host = permission_test_host();
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.config.permission_choices = Some(Vec::new());
+            st.config.runtime = Some(Box::new(runtime::parse(
+                &serde_json::json!({"cwd":"/workspace"}),
+            )));
+        }
+        let _fixture = permission_fixture(&host, false, "        pass").await;
+        assert!(permission_action(&host, None).await.is_err());
+        assert!(
+            host.inner
+                .state
+                .lock()
+                .unwrap()
+                .config
+                .permission_choices
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    fn read_only_permissions_host() -> CodexAgentHost {
+        let host = permission_test_host();
+        host.inner.state.lock().unwrap().config.runtime =
+            Some(Box::new(runtime::parse(&serde_json::json!({
+                "approvalPolicy":"on-request","approvalsReviewer":"user",
+                "sandboxPolicy":{"type":"readOnly","networkAccess":false},
+                "activePermissionProfile":{"id":":read-only"}
+            }))));
+        host
+    }
+
+    #[cfg(unix)]
+    fn current_preset(host: &CodexAgentHost) -> Option<String> {
+        let st = host.inner.state.lock().unwrap();
+        st.config.runtime.as_ref().and_then(|r| r.preset.clone())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_rejected_update_keeps_the_confirmed_value() {
+        let host = read_only_permissions_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        assert updates==1, 'confirmed value must not be resent'\n        send({'id':r['id'],'error':{'code':-32600,'message':'fixture rejected'}})",
+        )
+        .await;
+        assert!(
+            permission_action(&host, Some("profile:team"))
+                .await
+                .is_err()
+        );
+        assert_eq!(current_preset(&host).as_deref(), Some("read-only"));
+        permission_action(&host, None)
+            .await
+            .expect("候補は読み直せる");
+        permission_action(&host, Some("read-only"))
+            .await
+            .expect("拒否の後に元の権限を選び直せる");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_unconfirmed_update_is_not_trusted_and_can_be_retried() {
+        let host = read_only_permissions_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        if updates==1: send({'id':r['id'],'result':{}})\n        else: applied(':workspace','on-request','user')",
+        )
+        .await;
+        // 受理されても通知が無ければ成功にせず、古い値も現在値として残さない。
+        assert!(permission_action(&host, Some("auto-review")).await.is_err());
+        assert!(host.inner.state.lock().unwrap().config.runtime.is_none());
+        permission_action(&host, Some("standard"))
+            .await
+            .expect("再試行できる");
+        assert_eq!(current_preset(&host).as_deref(), Some("standard"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_named_profile_is_confirmed_by_its_id() {
+        let host = permission_test_host();
+        host.inner.state.lock().unwrap().config.runtime =
+            Some(Box::new(runtime::parse(&serde_json::json!({
+                "approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/workspace",
+                "activePermissionProfile":{"id":":workspace"}
+            }))));
+        let _fixture =
+            permission_fixture(&host, true, "        applied('team','never','auto_review')").await;
+        permission_action(&host, Some("profile:team"))
+            .await
+            .expect("profile が切り替われば成功");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_wait_for_a_waking_host_to_resume_its_thread() {
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(200));
+        let host = response_test_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        applied(':workspace','on-request','user')",
+        )
+        .await;
+        let read = permission_action(&host, None);
+        let change = permission_action(&host, Some("standard"));
+        let resume = async {
+            pause().await;
+            {
+                let mut st = host.inner.state.lock().unwrap();
+                st.thread_id = Some("thread".into());
+                st.queue_dirty = true;
+            }
+            host.inner.request_history();
+            pause().await;
+            {
+                let mut st = host.inner.state.lock().unwrap();
+                st.queue_dirty = false;
+                st.native_queue.ready = true;
+            }
+            host.inner.request_history();
+        };
+        let (read, change, ()) = tokio::join!(read, change, resume);
+        read.expect("再開を待って読む");
+        change.expect("待機一覧の初回読込を待って変更する");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_report_why_a_waking_host_failed_to_start() {
+        let host = response_test_host();
+        let fail = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            host.inner.fail_startup("fixture startup failed".into());
+        };
+        let (result, ()) = tokio::join!(permission_action(&host, None), fail);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("fixture startup failed"), "{error}");
     }
 
     #[tokio::test]
