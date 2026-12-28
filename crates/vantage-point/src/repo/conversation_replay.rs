@@ -144,6 +144,8 @@ async fn replay_once(
             .await
             .request_codex_history(addr, resolved.key);
         if let Err(error) = result {
+            tracing::warn!(lane, session = resolved.key, thread_id = ?resolved.conversation,
+                spawn_failed = spawn_error.is_some(), "Codex history replay unavailable");
             let message = match spawn_error {
                 Some(spawn_error) => format!("Codex を起動できません: {spawn_error}"),
                 None => format!("Codex の履歴を復元できません: {error}"),

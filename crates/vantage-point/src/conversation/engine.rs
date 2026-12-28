@@ -350,7 +350,8 @@ impl ChatHost {
             | ChatHost::Agy(h)
             | ChatHost::Muse(h)
             | ChatHost::Bokka(h) => h.exited(),
-            ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => false,
+            ChatHost::Codex(h) => h.exited(),
+            ChatHost::Claude(_) | ChatHost::Vpcode(_) => false,
         }
     }
 
