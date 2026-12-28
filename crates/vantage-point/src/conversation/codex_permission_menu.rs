@@ -338,7 +338,7 @@ pub(super) async fn control(
             let mut events = inner.event_tx.subscribe();
             update_attempted = true;
             native_queue::rpc_until(&inner, "thread/settings/update", params, deadline).await?;
-            // 値が変わる更新は、キャッシュではなく購読開始後に届いた native 通知で確定する。
+            // キャッシュ一致では成功にしない。購読開始後に届いた native 通知が必要。
             tokio::time::timeout_at(deadline, async {
                 loop {
                     let event = events

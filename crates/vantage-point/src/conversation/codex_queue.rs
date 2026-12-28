@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use super::super::event::{CodexQueuedInput, ConversationEvent};
 use super::{ReqKind, RpcInner};
 
-/// app-server が error を返した = 要求は適用されていない。timeout などの結果不明とは区別する。
+/// app-server が error を返した要求。timeout などの結果不明とは区別する。
+/// 権限の更新では、拒否されたものは適用されていないとみなす（VP が送る項目の範囲で）。
 #[derive(Debug)]
 pub(super) struct Rejected(String);
 impl std::fmt::Display for Rejected {
