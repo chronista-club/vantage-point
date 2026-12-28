@@ -10,7 +10,7 @@
 
 1. **直置き荷揚げと台帳管理**: ローカル推論用の SLM / Embedding モデル（国産 **PLaMo-3** 世代・`pfnet/plamo-embedding-1b`・`pfnet/Qwen3-1.7B-pfn-qfin` 等）を Hugging Face Hub から `Bokka Base`（`~/.cache/vpcode/models/`）へ直置き荷揚げし、台帳（`.bokka.json`）で整合・更新を管理する。
 2. **常駐ローカル推論（`bokka-resident`）と役割（`role`）**: `vp-daemon` 管理下（または単体 `vp bokka serve`）で loopback 専用の軽量ローカル推論サービスをウォーム待機させ、生モデル名ではなく「役割」（`セッションの命名`・`話題の変化を検知`）の ON/OFF で制御する。
-3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の会話を 15 文字以内・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。会話は既定ではクラウドへ出さない（[命名の頭脳](#命名の頭脳brain)でクラウドを選んだ時を除く）。
+3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の会話を表示幅 44 以内（ASCII = 1、非 ASCII = 2）・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。会話は既定ではクラウドへ出さない（[命名の頭脳](#命名の頭脳brain)でクラウドを選んだ時を除く）。
 
 `vpcode` 側は「`~/.cache/vpcode/models/` を mmap で読むだけ・ダウンロード機構を持たない」境界を守り、ネットワーク取得・認証・HTTP Range レジューム・SHA-256 検証・更新判定はすべて VP 側（`vp-bokka`）に隔離する。
 
@@ -168,10 +168,12 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
   5. `~/.lmstudio/bin/lms` があれば `lms server start` を 1 回試行し、いずれも無ければ人間と Agent が即実行できる `next_step` 付きで `Unavailable` を記録する。
 - **モデル選択順位（国産 PLaMo 最優先）**:
   - チャット（命名・対話・比較）: `0` PLaMo-3 chat/instruct/sft → `1` その他 PLaMo（翻訳専用除く）→ `2` Qwen / Gemma → `3` その他チャットモデル（Embedding / rerank 系・`mmproj`・翻訳専用モデル（`translate`）は除外）。
+  - GGUF は親パスと量子化サフィックスを除いた base 名でモデルをまとめ、モデル間はチャット順位 → 最小ファイルサイズ → 名前の順。同一モデル内は候補ファイルが 2 GiB 以下なら `Q8_0`、超えるなら `Q4_K_M` を最優先する。残りの量子化順位は `resident::gguf_quant_rank` を正本とし、非量子化の `f16` / `bf16` / `f32` は最後に置く。
   - Embedding: `plamo` を含む Embedding モデルを最優先し、無ければ他の Embedding モデルへフォールバックする。
 
 ## 母語セッション命名と `session:title` Chain
 
+- **タイトル品質**: プロンプトは作業対象と内容を短い肯定形と例で示す。出力は表示幅 44 に収め、自己言及文（`AIアシスタント` 等）と comma / semicolon を含む短い ASCII の `:` 接頭辞を拒否する。通常の `Codex:`・ファイル名・開発識別子は保持する。
 - **日本語必須ガード**: 生成タイトルに日本語文字（ひらがな・カタカナ・漢字）が含まれない英語のみ出力だった場合、日本語必須の補強プロンプトを添えて最大 1 回リトライする。2 回目も日本語を含まない場合は英語タイトルで上書きしない。
 - **Lead & Sub-lane 全経路対応**:
   - GUI Chat: `SessionTurnWindow` の `TurnCompleted` で初回命名と話題追従（クールダウン + Embedding コサイン類似度 / 文字 bigram Jaccard + ブランチ段遷移即更新）を実行する。
