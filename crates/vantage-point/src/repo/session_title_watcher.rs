@@ -184,6 +184,10 @@ pub(crate) trait LocalTitleInfer: Send + Sync {
     fn brain(&self) -> vp_bokka::SessionNamingBrain {
         vp_bokka::SessionNamingBrain::Local
     }
+    /// 命名 1 回分の頭脳と締め切りを固定した推論器。固定する必要が無ければ `None`。
+    fn pin(&self) -> Option<Arc<dyn LocalTitleInfer>> {
+        None
+    }
 }
 
 struct ValidatedHttpEndpoint {
@@ -1278,7 +1282,7 @@ impl Drop for InFlightGuard {
 /// `session:title` Chain の 3 phase（R-Peek Chains / Bottom Edge に航跡として出る）。
 pub(crate) const TITLE_CHAIN_ID: &str = "session:title";
 pub(crate) const TITLE_CHAIN_PHASES: [&str; 3] =
-    ["Collect Context", "Local SLM (JA)", "Apply Title"];
+    ["Collect Context", "Generate Title (JA)", "Apply Title"];
 /// 1 回の命名は数秒で終わる。止まった run を長く Running に残さない。
 const TITLE_CHAIN_LEASE_SECS: u64 = 120;
 
@@ -1464,6 +1468,11 @@ impl SessionTitleHandle {
         }
     }
 
+    /// 次の命名に使う頭脳。
+    pub(crate) fn naming_brain(&self) -> vp_bokka::SessionNamingBrain {
+        self.infer.brain()
+    }
+
     fn roles(&self) -> vp_bokka::RoleStates {
         self.roles_path
             .as_deref()
@@ -1491,7 +1500,7 @@ impl SessionTitleHandle {
         TitleTrace::begin(store, &self.trace_root(), &label, &note)
     }
 
-    /// 背景の自動命名（初回命名 / 話題変化・ブランチの段の変化 / handoff の種まき）で SLM が答えられなかった時の畳み方。
+    /// 背景の自動命名（初回命名 / 話題変化・ブランチの段の変化 / handoff の種まき）で頭脳が答えられなかった時の畳み方。
     /// 既存タイトルを維持し、理由だけ chain ログに残して成功終了する
     /// （`Failed` にすると bottom direct に赤く居座り、ユーザーの作業ノイズになる）。
     fn skip_quietly(&self, trace: Option<TitleTrace>, why: &str) {
@@ -1504,15 +1513,18 @@ impl SessionTitleHandle {
         }
     }
 
-    /// 航跡付きで日本語タイトルを生成する（Collect Context → Local SLM (JA)）。
+    /// 航跡付きで日本語タイトルを生成する（Collect Context → Generate Title (JA)）。
     async fn generate_traced(
         &self,
         trace: Option<&TitleTrace>,
         snapshot: &CompletedTurnSnapshot,
         current_title: Option<&str>,
     ) -> Result<String, String> {
+        // ログ・送信・再試行が同じ頭脳を見るよう、開始時に 1 回だけ決める。
+        let pinned = self.infer.pin();
+        let infer = pinned.as_deref().unwrap_or(self.infer.as_ref());
         if let Some(t) = trace {
-            let brain = self.infer.brain();
+            let brain = infer.brain();
             if brain.is_cloud() {
                 t.step(&format!(
                     "クラウドの {} に会話の断片を送って日本語タイトルを問い合わせます（外部送信あり）",
@@ -1522,8 +1534,7 @@ impl SessionTitleHandle {
                 t.step("ローカル SLM に日本語タイトルを問い合わせます");
             }
         }
-        generate_japanese_title_diag(self.infer.as_ref(), &snapshot.window_text, current_title)
-            .await
+        generate_japanese_title_diag(infer, &snapshot.window_text, current_title).await
     }
 
     /// engine drop / lane remove / reset 時に進行中の裏推論を中断し、

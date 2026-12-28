@@ -8,8 +8,9 @@ use super::*;
 use vp_bokka::chat::BokkaChatRole;
 use vp_bokka::companions::FrontierEngine;
 
-/// クラウド 1 回の上限。実測は Haiku が約 2 秒、Hydrogen が約 12 秒（2026-12-28）。
-const CLOUD_TITLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// クラウドの命名 1 回（日本語の再試行込み）の上限。`vp lane rename --auto` の
+/// 応答待ち（30 秒）より短くする。実測は Haiku が約 2 秒、Hydrogen が約 12 秒（2026-12-28）。
+const CLOUD_NAMING_BUDGET: Duration = Duration::from_secs(25);
 
 /// フロンティア CLI の 1 ターン（テストで差し替える）。
 #[async_trait::async_trait]
@@ -49,6 +50,8 @@ pub(super) struct BrainSwitchingInfer {
     cloud: Arc<dyn FrontierTitleRunner>,
     /// `None` は常に `local`。
     roles_path: Option<PathBuf>,
+    /// 命名 1 回分として固定した頭脳と締め切り。
+    pinned: Option<(vp_bokka::SessionNamingBrain, tokio::time::Instant)>,
 }
 
 impl BrainSwitchingInfer {
@@ -57,6 +60,7 @@ impl BrainSwitchingInfer {
             local,
             cloud: Arc::new(CliRunner),
             roles_path,
+            pinned: None,
         }
     }
 
@@ -75,19 +79,20 @@ impl BrainSwitchingInfer {
         };
         let user = build_title_user_prompt(prompt_context, None, strict_japanese);
         let label = brain.label();
-        // 期限切れで future を捨てると、CLI は process group ごと止まる。
-        let raw = tokio::time::timeout(
-            CLOUD_TITLE_TIMEOUT,
-            self.cloud.run(engine, model, &system, &user),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "{label} が {} 秒以内に答えませんでした",
-                CLOUD_TITLE_TIMEOUT.as_secs()
-            )
-        })?
-        .map_err(|e| format!("{label}: {e}"))?;
+        let deadline = self.pinned.map_or_else(
+            || tokio::time::Instant::now() + CLOUD_NAMING_BUDGET,
+            |(_, at)| at,
+        );
+        // 期限切れで future を捨てると CLI も止まる（unix は process group ごと）。
+        let raw = tokio::time::timeout_at(deadline, self.cloud.run(engine, model, &system, &user))
+            .await
+            .map_err(|_| {
+                format!(
+                    "{label} が {} 秒以内に答えませんでした",
+                    CLOUD_NAMING_BUDGET.as_secs()
+                )
+            })?
+            .map_err(|e| format!("{label}: {e}"))?;
         sanitize_generated_title(&raw).ok_or_else(|| {
             format!(
                 "{label} の応答からタイトルを抽出できません (raw=\"{}\")",
@@ -130,7 +135,22 @@ impl LocalTitleInfer for BrainSwitchingInfer {
         }
     }
 
+    fn pin(&self) -> Option<Arc<dyn LocalTitleInfer>> {
+        Some(Arc::new(Self {
+            local: self.local.clone(),
+            cloud: self.cloud.clone(),
+            roles_path: self.roles_path.clone(),
+            pinned: Some((
+                self.brain(),
+                tokio::time::Instant::now() + CLOUD_NAMING_BUDGET,
+            )),
+        }))
+    }
+
     fn brain(&self) -> vp_bokka::SessionNamingBrain {
+        if let Some((brain, _)) = self.pinned {
+            return brain;
+        }
         self.roles_path
             .as_deref()
             .map(vp_bokka::load_role_states)
@@ -212,6 +232,7 @@ mod tests {
             local: local.clone(),
             cloud: cloud.clone(),
             roles_path: Some(path.clone()),
+            pinned: None,
         };
         Rig {
             _tmp: tmp,
@@ -236,6 +257,7 @@ mod tests {
             local: r.local.clone(),
             cloud: r.cloud.clone(),
             roles_path: None,
+            pinned: None,
         };
         assert_eq!(no_path.brain(), SessionNamingBrain::Local);
         assert!(r.cloud.calls.lock().unwrap().is_empty());
@@ -296,8 +318,8 @@ mod tests {
         let err = generate_japanese_title_diag(&r.infer, "ctx", None)
             .await
             .unwrap_err();
-        assert!(err.contains("30 秒"), "{err}");
-        assert_eq!(started.elapsed(), CLOUD_TITLE_TIMEOUT);
+        assert!(err.contains("25 秒"), "{err}");
+        assert_eq!(started.elapsed(), CLOUD_NAMING_BUDGET);
     }
 
     #[tokio::test]
@@ -352,5 +374,27 @@ mod tests {
         let logs = vp_chains::driver::read_logs(&store, &run.run_id, 50).unwrap();
         assert!(logs.contains("クラウドの Haiku"), "{logs}");
         assert!(logs.contains("外部送信あり"), "{logs}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_naming_keeps_its_brain_and_one_budget_across_the_retry() {
+        let r = rig(SessionNamingBrain::Haiku, Some(Ok("English only")));
+        let naming = r.infer.pin().expect("頭脳を固定した 1 回分");
+        vp_bokka::set_session_naming_brain(&r.path, SessionNamingBrain::Local).unwrap();
+        assert!(
+            generate_japanese_title_diag(naming.as_ref(), "ctx", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(r.cloud.calls.lock().unwrap().len(), 2, "再試行も同じ頭脳");
+        assert!(r.local.0.lock().unwrap().is_empty());
+
+        // 締め切りは 1 回の命名につき 1 つ（再試行で延びない）。
+        let r = rig(SessionNamingBrain::Hydrogen, None);
+        let naming = r.infer.pin().unwrap();
+        tokio::time::advance(CLOUD_NAMING_BUDGET - Duration::from_secs(1)).await;
+        let started = tokio::time::Instant::now();
+        assert!(naming.generate_title_diag("ctx", None, true).await.is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
     }
 }

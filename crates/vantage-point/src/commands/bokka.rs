@@ -752,10 +752,30 @@ pub fn format_status(r: &StatusReport) -> String {
             m.source
         );
     }
+    let states = r.overview.role_states();
+    let cloud = Some(states.session_naming_brain)
+        .filter(|b| b.is_cloud() && states.is_effective(vp_bokka::BokkaRole::SessionNaming));
+    if let Some(brain) = cloud {
+        let cli = brain
+            .frontier_target()
+            .map_or("", |(engine, _)| engine.id());
+        let _ = writeln!(
+            out,
+            "命名の頭脳: {}（クラウド・外部送信あり）。`{cli}` CLI のログインが必要です",
+            brain.label()
+        );
+    }
     if r.diagnosis.is_empty() {
-        let _ = writeln!(out, "準備完了: セッションの命名はローカル推論で動きます");
+        if cloud.is_none() {
+            let _ = writeln!(out, "準備完了: セッションの命名はローカル推論で動きます");
+        }
     } else {
-        let _ = writeln!(out, "次の一手");
+        let heading = if cloud.is_some() {
+            "次の一手（ローカル推論: 話題の検知で使用）"
+        } else {
+            "次の一手"
+        };
+        let _ = writeln!(out, "{heading}");
         for d in &r.diagnosis {
             let _ = writeln!(out, "  - {d}");
         }
@@ -907,6 +927,35 @@ mod status_tests {
         assert!(
             line(vp_bokka::SessionNamingBrain::Haiku)
                 .contains("頭脳: Haiku（外部送信あり: 会話断片を送信）")
+        );
+    }
+
+    #[test]
+    fn status_ready_line_does_not_claim_local_for_a_cloud_brain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = vp_bokka::BokkaEnv::new(
+            tmp.path().join("bokka.kdl"),
+            tmp.path().join("models"),
+            "http://127.0.0.1:1",
+            None,
+        );
+        vp_bokka::set_session_naming_brain(&env.config_path, vp_bokka::SessionNamingBrain::Haiku)
+            .unwrap();
+        let mut report = StatusReport {
+            overview: vp_bokka::overview::load_overview(&env, tmp.path(), None),
+            probe: None,
+            supervisor_alive: None,
+            diagnosis: Vec::new(),
+        };
+        let text = format_status(&report);
+        assert!(!text.contains("ローカル推論で動きます"), "{text}");
+        assert!(text.contains("Haiku（クラウド・外部送信あり）"), "{text}");
+        report.diagnosis = vec!["推論先が応答しません".into()];
+        let text = format_status(&report);
+        assert!(text.contains("Haiku（クラウド・外部送信あり）"), "{text}");
+        assert!(
+            text.contains("次の一手（ローカル推論: 話題の検知で使用）"),
+            "{text}"
         );
     }
 }

@@ -847,7 +847,7 @@ mod tests {
 
     #[test]
     fn title_outcome_reads_the_final_arrow_line_only() {
-        let applied = "▶ [2/3] Local SLM (JA)\n候補: ツール一覧\n▶ [3/3] Apply Title\n→ ツール一覧・存在と件数だけ確認\n";
+        let applied = "▶ [2/3] Generate Title (JA)\n候補: ツール一覧\n▶ [3/3] Apply Title\n→ ツール一覧・存在と件数だけ確認\n";
         assert_eq!(
             parse_title_outcome(applied),
             TitleOutcome::Applied("ツール一覧・存在と件数だけ確認".into())
