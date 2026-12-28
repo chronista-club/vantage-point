@@ -1,4 +1,4 @@
-use super::super::event::{CodexPermissionChoice, CodexRuntime, ConversationEvent};
+use super::super::event::{CodexPermissionChoice, ConversationEvent};
 use super::{RpcInner, native_queue};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -338,37 +338,6 @@ pub(super) async fn control(
             let mut events = inner.event_tx.subscribe();
             update_attempted = true;
             native_queue::rpc_until(&inner, "thread/settings/update", params, deadline).await?;
-            let confirms = |runtime: &CodexRuntime| {
-                runtime.profile.as_deref() == Some(choice.profile.as_str())
-                    // 名前付きプロファイルは承認方法と承認先を送らないので、指定した値だけ照合する。
-                    && choice.approval.is_none_or(|value| runtime.approval == value)
-                    && choice
-                        .reviewer
-                        .is_none_or(|value| runtime.reviewer.as_deref() == Some(value))
-            };
-            // Codex は値が変わらない更新を通知しない。受理され、最後の通知が選択どおりなら確定。
-            {
-                let mut state = inner.state.lock().expect("rpc state lock");
-                anyhow::ensure!(
-                    !state.dead && state.thread_id.as_deref() == Some(&thread),
-                    "設定変更中に接続が終了しました。"
-                );
-                let known = state
-                    .config
-                    .runtime
-                    .as_ref()
-                    .or(state.unconfirmed_runtime.as_ref())
-                    .filter(|runtime| confirms(runtime))
-                    .cloned();
-                if let Some(runtime) = known {
-                    if state.config.runtime.is_none() {
-                        state.config.runtime = Some(runtime);
-                        let event = RpcInner::config_event(&state);
-                        inner.emit_locked(&mut state, event);
-                    }
-                    return Ok(());
-                }
-            }
             // 値が変わる更新は、キャッシュではなく購読開始後に届いた native 通知で確定する。
             tokio::time::timeout_at(deadline, async {
                 loop {
@@ -386,7 +355,12 @@ pub(super) async fn control(
                         ..
                     } = event
                         && let Some(runtime) = config.runtime
-                        && confirms(&runtime)
+                        && runtime.profile.as_deref() == Some(&choice.profile)
+                        // 名前付きプロファイルは承認方法と承認先を送らないので、指定した値だけ照合する。
+                        && choice.approval.is_none_or(|value| runtime.approval == value)
+                        && choice
+                            .reviewer
+                            .is_none_or(|value| runtime.reviewer.as_deref() == Some(value))
                     {
                         return Ok(());
                     }
@@ -402,11 +376,12 @@ pub(super) async fn control(
         if change {
             state.queue_busy = false;
         }
-        if result.is_err() && update_attempted {
+        let unconfirmed = result
+            .as_ref()
+            .is_err_and(|error| !error.is::<native_queue::Rejected>());
+        if unconfirmed && update_attempted {
             // 遅れて反映される可能性があるため、以前の権限を現在値として残さない。
-            if let Some(runtime) = state.config.runtime.take() {
-                state.unconfirmed_runtime = Some(runtime);
-            }
+            state.config.runtime = None;
             let event = RpcInner::config_event(&state);
             inner.emit_locked(&mut state, event);
         }

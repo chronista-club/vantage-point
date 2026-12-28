@@ -60,8 +60,6 @@ struct RpcState {
     queue_dirty: bool,
     queue_refreshing: bool,
     config: super::event::CodexConfigView,
-    /// 変更に失敗して「未確認」にする前の実効権限。次の更新が受理されて一致するまでは表示しない。
-    unconfirmed_runtime: Option<Box<super::event::CodexRuntime>>,
     catalog_generation: u64,
     catalog_ready: bool,
     catalog_pages: Vec<super::event::CodexModel>,
@@ -519,7 +517,6 @@ impl CodexAgentHost {
                 queue_busy: false,
                 queue_dirty: false,
                 queue_refreshing: false,
-                unconfirmed_runtime: None,
                 config: super::event::CodexConfigView {
                     selection,
                     ..Default::default()
@@ -2626,7 +2623,10 @@ for line in sys.stdin:
         );
         {
             let state = host.inner.state.lock().unwrap();
-            assert!(state.config.runtime.is_none());
+            assert_eq!(
+                state.config.runtime.as_ref().unwrap().profile.as_deref(),
+                Some("team")
+            );
             assert!(!state.queue_busy && !state.dead);
         }
         reader.abort();
@@ -2762,33 +2762,7 @@ ON_UPDATE
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn permissions_can_be_retried_after_a_failed_update() {
-        let host = permission_test_host();
-        let _fixture = permission_fixture(
-            &host,
-            true,
-            "        if updates==1: send({'id':r['id'],'error':{'code':-32600,'message':'fixture rejected'}})\n        else: applied(':workspace','on-request','user')",
-        )
-        .await;
-        assert!(permission_action(&host, Some("standard")).await.is_err());
-        assert!(host.inner.state.lock().unwrap().config.runtime.is_none());
-        permission_action(&host, None)
-            .await
-            .expect("候補は読み直せる");
-        permission_action(&host, Some("standard"))
-            .await
-            .expect("再試行できる");
-        let st = host.inner.state.lock().unwrap();
-        assert_eq!(
-            st.config.runtime.as_ref().unwrap().preset.as_deref(),
-            Some("standard")
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn permissions_current_value_is_confirmed_without_a_notification_after_a_failure() {
+    fn read_only_permissions_host() -> CodexAgentHost {
         let host = permission_test_host();
         host.inner.state.lock().unwrap().config.runtime =
             Some(Box::new(runtime::parse(&serde_json::json!({
@@ -2796,10 +2770,23 @@ ON_UPDATE
                 "sandboxPolicy":{"type":"readOnly","networkAccess":false},
                 "activePermissionProfile":{"id":":read-only"}
             }))));
+        host
+    }
+
+    #[cfg(unix)]
+    fn current_preset(host: &CodexAgentHost) -> Option<String> {
+        let st = host.inner.state.lock().unwrap();
+        st.config.runtime.as_ref().and_then(|r| r.preset.clone())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_rejected_update_keeps_the_confirmed_value() {
+        let host = read_only_permissions_host();
         let _fixture = permission_fixture(
             &host,
             true,
-            "        if updates!=2: send({'id':r['id'],'error':{'code':-32600,'message':'fixture rejected'}}) if updates==1 else send({'id':r['id'],'result':{}})\n        else: applied(':read-only','on-request','user')",
+            "        assert updates==1, 'confirmed value must not be resent'\n        send({'id':r['id'],'error':{'code':-32600,'message':'fixture rejected'}})",
         )
         .await;
         assert!(
@@ -2807,19 +2794,32 @@ ON_UPDATE
                 .await
                 .is_err()
         );
+        assert_eq!(current_preset(&host).as_deref(), Some("read-only"));
+        permission_action(&host, None)
+            .await
+            .expect("候補は読み直せる");
         permission_action(&host, Some("read-only"))
             .await
-            .expect("変わらない値は、通知が無くても受理で確定する");
-        {
-            let st = host.inner.state.lock().unwrap();
-            assert_eq!(
-                st.config.runtime.as_ref().unwrap().preset.as_deref(),
-                Some("read-only")
-            );
-        }
-        // 受理されても、最後の通知と違う値は通知が来るまで成功にしない。
-        assert!(permission_action(&host, Some("standard")).await.is_err());
+            .expect("拒否の後に元の権限を選び直せる");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_unconfirmed_update_is_not_trusted_and_can_be_retried() {
+        let host = read_only_permissions_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        if updates==1: send({'id':r['id'],'result':{}})\n        else: applied(':workspace','on-request','user')",
+        )
+        .await;
+        // 受理されても通知が無ければ成功にせず、古い値も現在値として残さない。
+        assert!(permission_action(&host, Some("auto-review")).await.is_err());
         assert!(host.inner.state.lock().unwrap().config.runtime.is_none());
+        permission_action(&host, Some("standard"))
+            .await
+            .expect("再試行できる");
+        assert_eq!(current_preset(&host).as_deref(), Some("standard"));
     }
 
     #[cfg(unix)]
@@ -3834,7 +3834,6 @@ for line in sys.stdin:
                     queue_busy: false,
                     queue_dirty: false,
                     queue_refreshing: false,
-                    unconfirmed_runtime: None,
                     config: crate::conversation::event::CodexConfigView::default(),
                     catalog_generation: 0,
                     catalog_ready: false,

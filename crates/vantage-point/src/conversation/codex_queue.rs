@@ -5,6 +5,16 @@ use serde_json::{Value, json};
 use super::super::event::{CodexQueuedInput, ConversationEvent};
 use super::{ReqKind, RpcInner};
 
+/// app-server が error を返した = 要求は適用されていない。timeout などの結果不明とは区別する。
+#[derive(Debug)]
+pub(super) struct Rejected(String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Codex が操作を受け付けませんでした: {}", self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
 pub(super) async fn rpc(inner: &RpcInner, method: &str, params: Value) -> anyhow::Result<Value> {
     rpc_until(
         inner,
@@ -59,10 +69,7 @@ pub(super) async fn rpc_until(
         )
     })?;
     if let Some(error) = response.get("error") {
-        anyhow::bail!(
-            "Codex が操作を受け付けませんでした: {}",
-            super::error_message(error)
-        );
+        return Err(Rejected(super::error_message(error).to_string()).into());
     }
     response.get("result").cloned().ok_or_else(|| {
         anyhow::anyhow!("Codex の受理応答を確認できません。待機一覧と会話履歴を確認してください。")
