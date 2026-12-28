@@ -1710,17 +1710,19 @@ impl LanePool {
         }
     }
 
-    pub async fn codex_input(
+    /// 返す future は pool を借りない（engine の応答待ちで lane 全体の lock を持たない）。
+    pub fn codex_input(
         &self,
         addr: &LaneAddress,
         session: SessionKey,
         thread: &str,
         action: &serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static>
+    {
         let slot = self.chat_slot(addr, Some(session))?;
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
-                host.codex_input(thread, action).await
+                Ok(host.codex_input(thread, action))
             }
             _ => anyhow::bail!("Codex の Chat を開いてから操作してください。"),
         }
