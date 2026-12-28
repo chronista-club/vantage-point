@@ -478,14 +478,26 @@ fn format_auto_rename(lane: &str, resp: &serde_json::Value) -> String {
         .get("title")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("?");
-    if resp.get("applied").and_then(serde_json::Value::as_bool) == Some(true) {
+    let line = if resp.get("applied").and_then(serde_json::Value::as_bool) == Some(true) {
         format!("[vp lane rename --auto] {lane}{session} → {title}")
     } else {
         format!("[vp lane rename --auto] {lane}{session} 候補: {title}（保存していません）")
+    };
+    // 送信先は結果の前の行に出す（GUI は最後の行で結果を読む）。
+    match resp
+        .get("brain")
+        .and_then(serde_json::Value::as_str)
+        .and_then(vp_bokka::SessionNamingBrain::parse)
+    {
+        Some(brain) if brain.is_cloud() => format!(
+            "外部送信あり: 頭脳 {} に会話の断片を送りました\n{line}",
+            brain.id()
+        ),
+        _ => line,
     }
 }
 
-/// ローカル SLM（歩荷くん）に今の会話から日本語タイトルを付けさせる。
+/// 歩荷くんの頭脳（既定はローカル SLM）に今の会話から日本語タイトルを付けさせる。
 /// 既定は Manual を守る。`--force` の時だけ手動の名前も上書きする。
 pub fn rename_auto(
     lane_override: Option<&str>,
@@ -622,6 +634,19 @@ mod tests {
             )
             .contains("文脈 120 文字")
         );
+        let cloud = format_auto_rename(
+            "vp/lead",
+            &serde_json::json!({"session": 1, "title": "候補名", "applied": false, "brain": "haiku"}),
+        );
+        assert_eq!(
+            cloud,
+            "外部送信あり: 頭脳 haiku に会話の断片を送りました\n[vp lane rename --auto] vp/lead#1 候補: 候補名（保存していません）"
+        );
+        let local = format_auto_rename(
+            "vp/lead",
+            &serde_json::json!({"session": 1, "title": "候補名", "applied": true, "brain": "local"}),
+        );
+        assert!(!local.contains("外部送信"), "{local}");
     }
     use crate::lane::session_registry::{
         SessionEntry, SessionId, SessionMode, SessionRegistry, save_in,

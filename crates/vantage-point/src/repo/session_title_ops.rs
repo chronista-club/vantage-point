@@ -336,6 +336,8 @@ pub(crate) async fn handle_session_auto_title(
     } else {
         Arc::new(transient_handle(&target, key, trace))
     };
+    // 応答に送信先を載せる（Chain の infer 段は航跡を持たないので、ここが唯一の表示）。
+    let brain = handle.naming_brain();
     let outcome = handle
         .name_now(snapshot, force, dry_run, "vp lane rename --auto")
         .await;
@@ -344,30 +346,24 @@ pub(crate) async fn handle_session_auto_title(
         TitleStage::Apply => "apply",
         _ => "all",
     };
-    match outcome {
+    let (title, applied) = match outcome {
         AutoTitleOutcome::Applied(title) => {
             title_saved(state, &target.addr, key).await;
-            Ok(serde_json::json!({
-                "ok": true,
-                "lane": target.addr.canonical(),
-                "session": key,
-                "stage": stage_label,
-                "title": title,
-                "applied": true,
-                "source": source,
-            }))
+            (title, true)
         }
-        AutoTitleOutcome::Proposed(title) => Ok(serde_json::json!({
-            "ok": true,
-            "lane": target.addr.canonical(),
-            "session": key,
-            "stage": stage_label,
-            "title": title,
-            "applied": false,
-            "source": source,
-        })),
-        AutoTitleOutcome::Failed(reason) => Err(format!("session_auto_title: {reason}")),
-    }
+        AutoTitleOutcome::Proposed(title) => (title, false),
+        AutoTitleOutcome::Failed(reason) => return Err(format!("session_auto_title: {reason}")),
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "lane": target.addr.canonical(),
+        "session": key,
+        "stage": stage_label,
+        "brain": brain,
+        "title": title,
+        "applied": applied,
+        "source": source,
+    }))
 }
 
 pub(crate) async fn handle_session_title_tick(

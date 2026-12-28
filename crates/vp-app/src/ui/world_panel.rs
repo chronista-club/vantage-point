@@ -755,6 +755,29 @@ impl VpShell {
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        self.write_bokka_roles(
+            move |path| vp_bokka::set_role_enabled(path, role, enabled),
+            cx,
+        );
+    }
+
+    pub(crate) fn select_session_naming_brain(
+        &mut self,
+        brain: vp_bokka::SessionNamingBrain,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_bokka_roles(
+            move |path| vp_bokka::set_session_naming_brain(path, brain),
+            cx,
+        );
+    }
+
+    /// 役割の設定を書いて一覧を読み直す。
+    fn write_bokka_roles(
+        &mut self,
+        write: impl FnOnce(&std::path::Path) -> vp_bokka::error::Result<RoleStates> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let rt = self.runtime.rt_handle.clone();
         let lock = Arc::clone(&self.bokka_models.config_write_lock);
         self.world_panel.last_bokka_error = None;
@@ -763,8 +786,7 @@ impl VpShell {
                 let _guard = lock.lock().await;
                 rt.spawn_blocking(move || -> Result<BokkaOverview, String> {
                     let env = vp_bokka::BokkaEnv::from_env().map_err(|e| e.to_string())?;
-                    vp_bokka::set_role_enabled(&env.config_path, role, enabled)
-                        .map_err(|e| e.to_string())?;
+                    write(&env.config_path).map_err(|e| e.to_string())?;
                     let state_dir = vp_paths::vp_state_dir();
                     let home = dirs::home_dir();
                     Ok(vp_bokka::overview::load_overview(

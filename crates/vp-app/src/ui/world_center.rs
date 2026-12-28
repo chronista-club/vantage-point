@@ -15,9 +15,9 @@ use std::time::Instant;
 
 use creo_ui_gpui::{
     CreoAppThemeExt, CreoButton, CreoButtonSize, CreoButtonVariant, CreoIcon, CreoIconName,
-    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSurface, CreoSwitch, CreoSwitchSize,
-    CreoTheme, PresenceDot, PresenceState, SurfaceElevation, SurfacePadding, logical_px, to_hsla,
-    to_rgba, tokens,
+    CreoIconSize, CreoPill, CreoPillSize, CreoPillVariant, CreoSegmented, CreoSegmentedSize,
+    CreoSurface, CreoSwitch, CreoSwitchSize, CreoTheme, PresenceDot, PresenceState,
+    SurfaceElevation, SurfacePadding, logical_px, to_hsla, to_rgba, tokens,
 };
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
@@ -25,7 +25,7 @@ use gpui::{
 };
 use vp_bokka::overview::{BokkaOverview, ModelRow};
 use vp_bokka::resident::{ResidentState, ResidentStatus, chat_model_rank};
-use vp_bokka::{BokkaRole, RoleStates};
+use vp_bokka::{BokkaRole, RoleStates, SessionNamingBrain};
 use vp_chains::{ChainRun, ChainRunState};
 
 use super::NavSection;
@@ -125,6 +125,42 @@ pub(crate) fn bokka_role_assigned_model(
     .filter(|s| !s.is_empty())
 }
 
+/// 画面に出す担当モデル。命名の頭脳がクラウドなら、常駐のモデルではなくその頭脳。
+#[must_use]
+pub(crate) fn bokka_role_model_label(
+    role: BokkaRole,
+    states: RoleStates,
+    resident: Option<&ResidentStatus>,
+) -> Option<&str> {
+    if role == BokkaRole::SessionNaming {
+        match states.session_naming_brain {
+            SessionNamingBrain::Local => {}
+            SessionNamingBrain::Haiku => return Some("Claude Haiku（外部送信）"),
+            SessionNamingBrain::Hydrogen => return Some("Gemini Hydrogen（外部送信）"),
+        }
+    }
+    bokka_role_assigned_model(role, resident)
+}
+
+/// 命名の頭脳ごとの、会話がどこへ行くかの表示。
+#[must_use]
+pub(crate) const fn session_brain_disclosure(brain: SessionNamingBrain) -> &'static str {
+    if brain.is_cloud() {
+        "外部送信あり（会話断片を送信）"
+    } else {
+        "完全ローカル"
+    }
+}
+
+/// 頭脳セレクタの項目（[`SessionNamingBrain::ALL`] の順）。
+#[must_use]
+pub(crate) fn session_brain_segment_labels() -> [String; 3] {
+    SessionNamingBrain::ALL.map(|b| match b {
+        SessionNamingBrain::Local => format!("{}（既定）", b.label()),
+        _ => b.label().to_string(),
+    })
+}
+
 /// 役割ごとのステータスラベル（3 段ツリー・一覧カード用）。
 #[must_use]
 pub(crate) const fn bokka_role_status_label(role: BokkaRole, states: RoleStates) -> &'static str {
@@ -161,6 +197,10 @@ pub(crate) const fn bokka_role_presence(
 ) -> PresenceState {
     if !states.is_effective(role) {
         return PresenceState::Offline;
+    }
+    // クラウドの命名は常駐推論の状態に依らない。
+    if matches!(role, BokkaRole::SessionNaming) && states.session_naming_brain.is_cloud() {
+        return PresenceState::Online;
     }
     bokka_resident_presence(resident)
 }
@@ -1265,7 +1305,8 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
                 let status_label = bokka_role_status_label(role, role_states);
                 let status_variant = bokka_role_status_variant(role, role_states);
                 let role_dot = bokka_role_presence(role, role_states, resident);
-                let model_label = bokka_role_assigned_model(role, resident).unwrap_or("未割当");
+                let model_label =
+                    bokka_role_model_label(role, role_states, resident).unwrap_or("未割当");
                 let latest_line = match role {
                     BokkaRole::SessionNaming => match bokka_title_activity(shell) {
                         bokka_bot::TitleActivity::Naming { target } => format!("命名中: {target}"),
@@ -1515,6 +1556,63 @@ fn render_bokka_base_page(shell: &mut VpShell, cx: &mut Context<VpShell>) -> Any
         .into_any_element()
 }
 
+fn render_session_brain_card(
+    brain: SessionNamingBrain,
+    theme: &CreoTheme,
+    cx: &mut Context<VpShell>,
+) -> AnyElement {
+    let selected = SessionNamingBrain::ALL
+        .iter()
+        .position(|b| *b == brain)
+        .unwrap_or(0);
+    let selector = CreoSegmented::new(
+        "world-center-session-brain",
+        session_brain_segment_labels(),
+        selected,
+    )
+    .size(CreoSegmentedSize::S)
+    .full_width(true)
+    .aria_label("命名の頭脳")
+    .on_select(cx.listener(|shell, idx, _win, cx| {
+        if let Some(next) = SessionNamingBrain::ALL.get(*idx) {
+            shell.select_session_naming_brain(*next, cx);
+        }
+    }));
+    CreoSurface::new()
+        .elevation(SurfaceElevation::Card)
+        .padding(SurfacePadding::M)
+        .map_div(|d| {
+            d.w_full()
+                .flex()
+                .flex_col()
+                .gap(logical_px(tokens::SPACING_S))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(logical_px(tokens::SPACING_S))
+                .child(
+                    div()
+                        .text_size(logical_px(tokens::TYPOGRAPHY_SIZE_S))
+                        .text_color(to_rgba(theme.text_primary))
+                        .child("命名の頭脳"),
+                )
+                .child(
+                    CreoPill::new(session_brain_disclosure(brain))
+                        .variant(if brain.is_cloud() {
+                            CreoPillVariant::Warning
+                        } else {
+                            CreoPillVariant::Success
+                        })
+                        .size(CreoPillSize::S),
+                ),
+        )
+        .child(selector)
+        .into_any_element()
+}
+
 fn render_bokka_role_page(
     shell: &mut VpShell,
     role: BokkaRole,
@@ -1536,8 +1634,12 @@ fn render_bokka_role_page(
     let status_variant = bokka_role_status_variant(role, role_states);
     let resident = overview.resident.as_ref();
     let role_dot = bokka_role_presence(role, role_states, resident);
-    let model_label = bokka_role_assigned_model(role, resident).unwrap_or("未割当");
+    let model_label = bokka_role_model_label(role, role_states, resident).unwrap_or("未割当");
+    // 常駐の計測値はクラウドの命名には当たらない。
     let latency_label = resident
+        .filter(|_| {
+            role != BokkaRole::SessionNaming || !role_states.session_naming_brain.is_cloud()
+        })
         .and_then(|s| s.latency_ms)
         .map_or_else(|| "—".to_string(), |ms| format!("{ms}ms"));
 
@@ -1744,6 +1846,9 @@ fn render_bokka_role_page(
         );
     }
 
+    let brain_card = (role == BokkaRole::SessionNaming)
+        .then(|| render_session_brain_card(role_states.session_naming_brain, &theme, cx));
+
     let body_section = match role {
         BokkaRole::SessionNaming => render_session_title_history_card(shell, &theme, cx),
         BokkaRole::TopicShift => render_topic_watch_standby_card(role_states, resident, &theme),
@@ -1752,12 +1857,16 @@ fn render_bokka_role_page(
     let scroll = super::bokka_models::render_bokka_tab_scroll(
         "world-center-bokka-role-scroll",
         &role_scroll,
-        vec![
-            breadcrumb.into_any_element(),
-            header.into_any_element(),
-            info_card.into_any_element(),
-            body_section,
-        ],
+        [
+            Some(breadcrumb.into_any_element()),
+            Some(header.into_any_element()),
+            Some(info_card.into_any_element()),
+            brain_card,
+            Some(body_section),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
     );
     world_center_page_shell()
         .child(world_center_scroll_body_host().child(scroll))
@@ -2515,6 +2624,7 @@ mod tests {
         let naming_off = RoleStates {
             session_naming: false,
             topic_shift: true,
+            ..Default::default()
         };
         assert_eq!(
             bokka_role_status_label(BokkaRole::SessionNaming, naming_off),
@@ -2526,6 +2636,57 @@ mod tests {
         );
         assert_eq!(
             bokka_role_presence(BokkaRole::TopicShift, naming_off, Some(&ready)),
+            PresenceState::Offline
+        );
+    }
+
+    #[test]
+    fn cloud_brain_is_disclosed_and_does_not_depend_on_the_resident() {
+        use vp_bokka::SessionNamingBrain::{Haiku, Hydrogen, Local};
+        assert_eq!(session_brain_disclosure(Local), "完全ローカル");
+        for brain in [Haiku, Hydrogen] {
+            assert_eq!(
+                session_brain_disclosure(brain),
+                "外部送信あり（会話断片を送信）"
+            );
+        }
+        assert_eq!(
+            session_brain_segment_labels(),
+            ["Local（既定）", "Haiku", "Hydrogen"]
+        );
+
+        let mut ready = ResidentStatus::new(ResidentState::Ready, "llama-server", "ok");
+        ready.chat_model = Some("plamo-2-1b".into());
+        ready.embed_model = Some("plamo-embed-1b".into());
+        let cloud = RoleStates {
+            session_naming_brain: Haiku,
+            ..Default::default()
+        };
+        let model = |role, states| bokka_role_model_label(role, states, Some(&ready));
+        assert_eq!(
+            model(BokkaRole::SessionNaming, RoleStates::default()),
+            Some("plamo-2-1b")
+        );
+        assert_eq!(
+            model(BokkaRole::SessionNaming, cloud),
+            Some("Claude Haiku（外部送信）")
+        );
+        assert_eq!(model(BokkaRole::TopicShift, cloud), Some("plamo-embed-1b"));
+
+        assert_eq!(
+            bokka_role_presence(BokkaRole::SessionNaming, cloud, None),
+            PresenceState::Online
+        );
+        assert_eq!(
+            bokka_role_presence(BokkaRole::TopicShift, cloud, None),
+            bokka_role_presence(BokkaRole::TopicShift, RoleStates::default(), None)
+        );
+        let off = RoleStates {
+            session_naming: false,
+            ..cloud
+        };
+        assert_eq!(
+            bokka_role_presence(BokkaRole::SessionNaming, off, None),
             PresenceState::Offline
         );
     }

@@ -99,6 +99,9 @@ pub enum BokkaCommands {
         /// on = 任せる / off = 解除
         #[arg(value_enum)]
         switch: Option<RoleSwitch>,
+        /// 命名の頭脳（session-naming のみ）。haiku / hydrogen は会話の断片を外部へ送る（hydrogen は agy の履歴にも残る）
+        #[arg(long, value_enum)]
+        brain: Option<BrainArg>,
         /// JSON 形式で出力する
         #[arg(long)]
         json: bool,
@@ -121,6 +124,24 @@ pub enum BokkaCommands {
 pub enum RoleSwitch {
     On,
     Off,
+}
+
+/// 命名の頭脳の指定。
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrainArg {
+    Local,
+    Haiku,
+    Hydrogen,
+}
+
+impl From<BrainArg> for vp_bokka::SessionNamingBrain {
+    fn from(arg: BrainArg) -> Self {
+        match arg {
+            BrainArg::Local => Self::Local,
+            BrainArg::Haiku => Self::Haiku,
+            BrainArg::Hydrogen => Self::Hydrogen,
+        }
+    }
 }
 
 pub async fn run(cmd: BokkaCommands) -> Result<()> {
@@ -171,9 +192,21 @@ pub async fn run_with(bokka: &Bokka, cmd: BokkaCommands) -> Result<()> {
         }
         BokkaCommands::Serve => serve(bokka).await?,
         BokkaCommands::Acp { profile } => crate::bokka_acp::run_stdio(profile).await?,
-        BokkaCommands::Role { id, switch, json } => {
+        BokkaCommands::Role {
+            id,
+            switch,
+            brain,
+            json,
+        } => {
             let path = &bokka.env().config_path;
-            let states = match (id.as_deref(), switch) {
+            // 頭脳は命名の設定。取り違えは何も書く前に止める。
+            if brain.is_some()
+                && id.as_deref().and_then(vp_bokka::BokkaRole::parse)
+                    != Some(vp_bokka::BokkaRole::SessionNaming)
+            {
+                anyhow::bail!("--brain は session-naming にだけ指定できます");
+            }
+            let mut states = match (id.as_deref(), switch) {
                 (None, _) => vp_bokka::load_role_states(path),
                 (Some(raw), sw) => {
                     let role = vp_bokka::BokkaRole::parse(raw).ok_or_else(|| {
@@ -185,6 +218,9 @@ pub async fn run_with(bokka: &Bokka, cmd: BokkaCommands) -> Result<()> {
                     }
                 }
             };
+            if let Some(brain) = brain {
+                states = vp_bokka::set_session_naming_brain(path, brain.into())?;
+            }
             let views = vp_bokka::overview::role_views(states);
             if json {
                 println!("{}", serde_json::to_string_pretty(&views)?);
@@ -642,7 +678,15 @@ fn format_role_line(v: &vp_bokka::overview::RoleView) -> String {
         (true, false) => "任せる（命名が解除のため休止）",
         _ => "解除",
     };
-    format!("  {mark} {}  {state}  ({})", v.label, v.id)
+    let brain = v.brain.map_or_else(String::new, |b| {
+        let sends = if b.is_cloud() {
+            "外部送信あり: 会話断片を送信"
+        } else {
+            "完全ローカル"
+        };
+        format!("  頭脳: {}（{sends}）", b.label())
+    });
+    format!("  {mark} {}  {state}  ({}){brain}", v.label, v.id)
 }
 
 /// 人向けの表示（calculation）。
@@ -708,10 +752,30 @@ pub fn format_status(r: &StatusReport) -> String {
             m.source
         );
     }
+    let states = r.overview.role_states();
+    let cloud = Some(states.session_naming_brain)
+        .filter(|b| b.is_cloud() && states.is_effective(vp_bokka::BokkaRole::SessionNaming));
+    if let Some(brain) = cloud {
+        let cli = brain
+            .frontier_target()
+            .map_or("", |(engine, _)| engine.id());
+        let _ = writeln!(
+            out,
+            "命名の頭脳: {}（クラウド・外部送信あり）。`{cli}` CLI のログインが必要です",
+            brain.label()
+        );
+    }
     if r.diagnosis.is_empty() {
-        let _ = writeln!(out, "準備完了: セッションの命名はローカル推論で動きます");
+        if cloud.is_none() {
+            let _ = writeln!(out, "準備完了: セッションの命名はローカル推論で動きます");
+        }
     } else {
-        let _ = writeln!(out, "次の一手");
+        let heading = if cloud.is_some() {
+            "次の一手（ローカル推論: 話題の検知で使用）"
+        } else {
+            "次の一手"
+        };
+        let _ = writeln!(out, "{heading}");
         for d in &r.diagnosis {
             let _ = writeln!(out, "  - {d}");
         }
@@ -787,8 +851,111 @@ mod status_tests {
         let views = vp_bokka::overview::role_views(vp_bokka::RoleStates {
             session_naming: false,
             topic_shift: true,
+            ..Default::default()
         });
         assert!(format_role_line(&views[0]).contains("○ セッションの命名  解除"));
         assert!(format_role_line(&views[1]).contains("休止"));
+    }
+
+    #[tokio::test]
+    async fn role_brain_is_set_only_on_session_naming() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = vp_bokka::BokkaEnv::new(
+            tmp.path().join("bokka.kdl"),
+            tmp.path().join("models"),
+            "http://127.0.0.1:1",
+            None,
+        );
+        let path = env.config_path.clone();
+        let bokka = Bokka::new(env).unwrap();
+        let cmd = |id: Option<&str>, switch, brain| BokkaCommands::Role {
+            id: id.map(str::to_string),
+            switch,
+            brain,
+            json: false,
+        };
+        let brain = || vp_bokka::load_role_states(&path).session_naming_brain;
+
+        run_with(
+            &bokka,
+            cmd(Some("session-naming"), None, Some(BrainArg::Hydrogen)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(brain(), vp_bokka::SessionNamingBrain::Hydrogen);
+        assert!(vp_bokka::load_role_states(&path).session_naming);
+
+        for id in [Some("topic-shift"), None] {
+            let err = run_with(
+                &bokka,
+                cmd(id, Some(RoleSwitch::Off), Some(BrainArg::Haiku)),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("session-naming"), "{err}");
+        }
+        assert!(
+            vp_bokka::load_role_states(&path).topic_shift,
+            "何も書かない"
+        );
+
+        run_with(
+            &bokka,
+            cmd(
+                Some("session-naming"),
+                Some(RoleSwitch::Off),
+                Some(BrainArg::Local),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(brain(), vp_bokka::SessionNamingBrain::Local);
+        assert!(!vp_bokka::load_role_states(&path).session_naming);
+    }
+
+    #[test]
+    fn role_line_says_whether_conversation_leaves_the_machine() {
+        let line = |brain| {
+            format_role_line(
+                &vp_bokka::overview::role_views(vp_bokka::RoleStates {
+                    session_naming_brain: brain,
+                    ..Default::default()
+                })[0],
+            )
+        };
+        assert!(line(vp_bokka::SessionNamingBrain::Local).contains("頭脳: Local（完全ローカル）"));
+        assert!(
+            line(vp_bokka::SessionNamingBrain::Haiku)
+                .contains("頭脳: Haiku（外部送信あり: 会話断片を送信）")
+        );
+    }
+
+    #[test]
+    fn status_ready_line_does_not_claim_local_for_a_cloud_brain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = vp_bokka::BokkaEnv::new(
+            tmp.path().join("bokka.kdl"),
+            tmp.path().join("models"),
+            "http://127.0.0.1:1",
+            None,
+        );
+        vp_bokka::set_session_naming_brain(&env.config_path, vp_bokka::SessionNamingBrain::Haiku)
+            .unwrap();
+        let mut report = StatusReport {
+            overview: vp_bokka::overview::load_overview(&env, tmp.path(), None),
+            probe: None,
+            supervisor_alive: None,
+            diagnosis: Vec::new(),
+        };
+        let text = format_status(&report);
+        assert!(!text.contains("ローカル推論で動きます"), "{text}");
+        assert!(text.contains("Haiku（クラウド・外部送信あり）"), "{text}");
+        report.diagnosis = vec!["推論先が応答しません".into()];
+        let text = format_status(&report);
+        assert!(text.contains("Haiku（クラウド・外部送信あり）"), "{text}");
+        assert!(
+            text.contains("次の一手（ローカル推論: 話題の検知で使用）"),
+            "{text}"
+        );
     }
 }

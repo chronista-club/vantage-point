@@ -1428,6 +1428,7 @@ mod tests {
         let off = RoleStates {
             session_naming: false,
             topic_shift: true,
+            ..RoleStates::default()
         };
         let lines = diagnose(Some(&back), off, None, true);
         assert_eq!(lines.len(), 1);

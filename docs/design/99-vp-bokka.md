@@ -10,7 +10,7 @@
 
 1. **直置き荷揚げと台帳管理**: ローカル推論用の SLM / Embedding モデル（国産 **PLaMo-3** 世代・`pfnet/plamo-embedding-1b`・`pfnet/Qwen3-1.7B-pfn-qfin` 等）を Hugging Face Hub から `Bokka Base`（`~/.cache/vpcode/models/`）へ直置き荷揚げし、台帳（`.bokka.json`）で整合・更新を管理する。
 2. **常駐ローカル推論（`bokka-resident`）と役割（`role`）**: `vp-daemon` 管理下（または単体 `vp bokka serve`）で loopback 専用の軽量ローカル推論サービスをウォーム待機させ、生モデル名ではなく「役割」（`セッションの命名`・`話題の変化を検知`）の ON/OFF で制御する。
-3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の会話をクラウドへ一切出さずに 15 文字以内・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。
+3. **母語セッション命名（`session:title` Chain & watcher）**: Lead / Sub-lane（`flow handoff`・TUI・wire・GUI Chat）の会話を 15 文字以内・体言止めの日本語タイトルへ自動命名・話題追従更新し、その航跡を `ChainStore`（`session:title`）へ記録する。会話は既定ではクラウドへ出さない（[命名の頭脳](#命名の頭脳brain)でクラウドを選んだ時を除く）。
 
 `vpcode` 側は「`~/.cache/vpcode/models/` を mmap で読むだけ・ダウンロード機構を持たない」境界を守り、ネットワーク取得・認証・HTTP Range レジューム・SHA-256 検証・更新判定はすべて VP 側（`vp-bokka`）に隔離する。
 
@@ -68,6 +68,28 @@ role "topic-shift" enabled=#true
   - `session-naming`（表示名: **`セッションの命名`**）: 会話から 15 文字以内・体言止めの日本語セッション名を付ける。
   - `topic-shift`（表示名: **`話題の変化を検知`**）: ブランチ段の遷移や会話トピックの変化を検知して自動改名する（`session-naming` が ON のときのみ実効 ON）。
   - `role` ノードが未記載の場合は既定で両方 ON。`vp bokka init` は既存の `role` 設定を失わずに既定 pin を補完する。
+
+#### 命名の頭脳（`brain`）
+
+```kdl
+role "session-naming" enabled=#true brain="haiku"   // "local"（既定） | "haiku" | "hydrogen"
+```
+
+| `brain` | 呼び先 | 会話の行き先 |
+|---|---|---|
+| `local`（省略・未知の値・壊れたファイルも同じ） | 常駐ローカル推論（loopback のみ） | machine の外へ出ない |
+| `haiku` | `claude --model haiku` | Anthropic へ送る |
+| `hydrogen` | `agy --model gemini-4-hydrogen-low` | Google へ送る |
+
+- クラウドは明示した時だけ。`vp bokka role session-naming --brain <値>` か World の `Session Title` 画面で選ぶ。`local` はファイルに書かない。
+- 呼び出しは `vp_bokka::frontier::run_frontier_turn`（[育つ常駐 Bokka](#育つ常駐-bokkaphase-1) と同じ、空の cwd・ツール遮断の 1 ターン）。上限は命名 1 回（再試行込み）で 25 秒。
+- 送る会話は命名窓（直近ターンの切り抜き。`flow handoff` では `task_spec` の先頭部分）だけ。現在のタイトルは送らない。
+- 失敗・期限切れ・未ログインではその回の命名を見送る。同じ会話の再送も、ローカルへの切り替えもしない。
+- 日本語を含まない応答の 1 回だけの再試行は、クラウドでも行う（会話は 2 回送られる）。
+- 頭脳は命名の開始時に 1 回読むので、切り替えは次の命名から効く（実行中の命名は元の頭脳のまま）。話題の検知（embedding）は頭脳に依らずローカル。
+- 送信先は、自動命名では航跡の step の本文に、`vp lane rename --auto`（Chain `session:title` の infer 段を含む）では成功時の出力の結果の行の前に出る（失敗時はエラー文に頭脳の名前が入る場合がある）。
+- `hydrogen`（`agy`）は送った会話を `agy` 自身の履歴（`~/.gemini`）にも残す。`haiku` は `--no-session-persistence` で呼ぶ。
+- GUI の状態表示は、クラウドの CLI が入っているか・ログイン済みかを確かめない。失敗は命名の見送りとして現れる。
 
 - `vp bokka init` は既定の 4 モデルを書き出す。既存ファイルがある場合は `--force` 無しで上書きしない。
 - `vp bokka check --all` は `PFNET_CATALOG`（既定 4 モデル + `pfnet/plamo-2-translate`）と pin 済みモデルの和集合を重複なく確認する。
@@ -132,7 +154,7 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
 | `vp bokka rm <REPO_ID> [--force] [--json]` | モデルディレクトリ削除（非管理は `--force` 必須） |
 | `vp bokka status [--json]` | 常駐ローカル推論の状態・レイテンシ・ロード済みモデル・役割・モデル一覧と「次の一手」を診断 |
 | `vp bokka serve` | daemon 不在時に手元で常駐ローカル推論 supervisor を回す（他 supervisor 稼働時は二重起動を拒否） |
-| `vp bokka role [<ID>] [on\|off] [--json]` | 役割（`session-naming` / `topic-shift`）の一覧・切り替え |
+| `vp bokka role [<ID>] [on\|off] [--brain local\|haiku\|hydrogen] [--json]` | 役割（`session-naming` / `topic-shift`）の一覧・切り替えと、命名の[頭脳](#命名の頭脳brain) |
 
 ## 常駐ローカル推論（`bokka-resident`）
 
@@ -155,7 +177,7 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
   - GUI Chat: `SessionTurnWindow` の `TurnCompleted` で初回命名と話題追従（クールダウン + Embedding コサイン類似度 / 文字 bigram Jaccard + ブランチ段遷移即更新）を実行する。
   - `vp flow handoff` / MCP `flow_handoff`: `task_spec` から即座に日本語ヒューリスティック種タイトルを付け、並行して裏 SLM で本命名へ育てる（`session-naming` が OFF のときはスキップ）。
   - TUI / wire Sub-lane: Claude の `UserPromptSubmit` hook（`vp wire hook-check`）から `/api/lane/title-tick` → `session_title_tick` を送り、transcript 末尾から組んだ窓で GUI と同じ規則で命名・話題追従する。
-  - 手動・Chain 実行: `vp lane rename --auto [--lane <lane>] [--session <key>] [--force] [--dry-run]` および標準 Chain `session:title`（`.vp.kdl` / `scripts/chains/session-title.luau`、`1. Collect Context` → `2. Local SLM (JA)` → `3. Apply Title`）。`TitleOrigin::Manual` は既定で保護され、`--force` 指定時のみ更新する。
+  - 手動・Chain 実行: `vp lane rename --auto [--lane <lane>] [--session <key>] [--force] [--dry-run]` および標準 Chain `session:title`（`.vp.kdl` / `scripts/chains/session-title.luau`、`1. Collect Context` → `2. Generate Title (JA)` → `3. Apply Title`）。`TitleOrigin::Manual` は既定で保護され、`--force` 指定時のみ更新する。
 - **航跡の統一可視化**: 自動命名推論・手動 `--auto` ともに `vp_chains::driver`（`chain_id = "session:title"`, `slot = "session:title"`）で `ChainStore` に 3 Phase の外部 Run を記録し、R-Peek `Chains` と Bottom Edge で進行と結果を観測できる。
 
 ## World Peek での歩荷くん（`crates/vp-app/src/ui/world_panel.rs` / `bokka_bot.rs`）

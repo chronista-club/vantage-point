@@ -203,7 +203,7 @@ fn repo_manifest_discovers_all_ten_standard_chains_without_broken_entries() {
         st_phases,
         vec![
             ("collect", "Collect Context"),
-            ("infer", "Local SLM (JA)"),
+            ("infer", "Generate Title (JA)"),
             ("apply", "Apply Title"),
         ]
     );
