@@ -174,6 +174,10 @@ pub struct NodeEntry {
         skip_serializing_if = "String::is_empty"
     )]
     pub place: String,
+    /// Register 応答の所有者（`vp auth login` した本人の `usr_`）。Room 返信 bridge が「誰の発言を通すか」に使う。
+    /// 未認証の Register では Hub が `null` を返すので Option（`String` + default は null を読めない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// env > config.kdl。launchd 起動の daemon は shell env を持たないので、常設は config 側で ON にする。
@@ -487,6 +491,14 @@ impl HubClient {
         serde_json::from_value(nodes).context("Discover レスポンスのパースに失敗")
     }
 
+    /// Register と同じ接続で別 channel を開く（hub の Machine verified は接続単位なので、rooms はここから開く）。
+    pub(crate) async fn open_channel(&self, name: &str) -> Result<UnisonChannel> {
+        self.client
+            .open_channel(name)
+            .await
+            .map_err(|e| anyhow::anyhow!("{name} チャネル open 失敗: {e}"))
+    }
+
     /// club-unison は自動 reconnect しない（caller 責務）ので、この event が再接続のトリガ。
     pub fn subscribe_connection_events(&self) -> ClientConnectionEventReceiver {
         self.client.subscribe_connection_events()
@@ -762,6 +774,42 @@ pub async fn federate_discover_lanes(
     Ok(lanes.as_array().cloned().unwrap_or_default())
 }
 
+/// Room 返信 bridge の起動条件: 依存が渡されていて、user 認証済み（rooms は匿名不可）で、Register 済み。
+async fn start_room_bridge(
+    client: &Arc<HubClient>,
+    deps: Option<&Arc<super::hub_rooms::RoomBridgeDeps>>,
+    owner: &str,
+    cancel: &CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let deps = deps?;
+    if owner.is_empty() {
+        // 所有者が分からないと「誰の発言を Machine Agent に渡すか」を決められない。閉じる側に倒す。
+        tracing::warn!("Register 応答に owner が無い — Room 返信 bridge は起動しない");
+        return None;
+    }
+    if client.auth_state() != HubAuthState::Credentialed {
+        tracing::info!("chronista-hub に匿名で接続中 — Room 返信 bridge は起動しない");
+        return None;
+    }
+    if deps.node_id.is_empty() {
+        tracing::warn!("node_id が空 — Room 返信 bridge は起動しない（as_machine を名乗れない）");
+        return None;
+    }
+    match super::hub_rooms::UnisonRoomsApi::open(client.clone()).await {
+        Ok(api) => Some(tokio::spawn(super::hub_rooms::run_room_bridge(
+            Arc::new(api),
+            deps.clone(),
+            owner.to_string(),
+            cancel.clone(),
+            super::hub_rooms::ROOM_SYNC_INTERVAL,
+        ))),
+        Err(e) => {
+            tracing::warn!("rooms チャネルを開けない — Room 返信 bridge は次の接続で再試行: {e:#}");
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_hub_federation<F, Fut>(
     addr: String,
@@ -774,6 +822,7 @@ pub async fn run_hub_federation<F, Fut>(
     auth: HubAuthStatus,
     shutdown: CancellationToken,
     on_relay: F,
+    rooms: Option<Arc<super::hub_rooms::RoomBridgeDeps>>,
 ) where
     F: Fn(RelayInbound) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -797,14 +846,25 @@ pub async fn run_hub_federation<F, Fut>(
         };
         match connected {
             Ok(client) => {
+                let client = Arc::new(client);
                 auth.set(client.auth_state());
                 let registered = tokio::select! {
                     _ = shutdown.cancelled() => return,
                     r = client.register(&node_id, &endpoints, &handle, &name) => r,
                 };
+                // Room 購読はこの接続の寿命に従う（切断・再接続・shutdown で止まり、次の接続で張り直す）。
+                let rooms_cancel = shutdown.child_token();
+                let mut room_bridge = None;
                 match registered {
                     Ok(entry) => {
                         status.set(HubFederationState::Connected);
+                        room_bridge = start_room_bridge(
+                            &client,
+                            rooms.as_ref(),
+                            entry.owner.as_deref().unwrap_or(""),
+                            &rooms_cancel,
+                        )
+                        .await;
                         tracing::info!(
                             "chronista-hub 常駐 register 成功: node_id={} endpoints={:?} handle={} registered_at={}",
                             node_id,
@@ -906,6 +966,10 @@ pub async fn run_hub_federation<F, Fut>(
                             }
                         }
                     }
+                }
+                rooms_cancel.cancel();
+                if let Some(bridge) = room_bridge {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), bridge).await;
                 }
                 status.set(HubFederationState::Disconnected);
                 nodes.clear();
@@ -1150,6 +1214,25 @@ mod tests {
         assert_eq!(resolve_handle(Some("mito-mac")), "mito-mac");
         assert_ne!(resolve_handle(Some("   ")), "   ");
         assert!(!resolve_handle(None).is_empty());
+    }
+
+    #[test]
+    fn register_reply_carries_owner() {
+        // chronista-hub の Register 応答（unison_server.rs の nodes.Register）の形。
+        let e: NodeEntry = serde_json::from_value(json!({
+            "node_id": "nd_a", "handle": "mito-mac.local", "registered_at": "t",
+            "endpoints": [], "visibility": "private", "name": "VP", "owner": "usr_me",
+            "audience": {}
+        }))
+        .unwrap();
+        assert_eq!(e.owner.as_deref(), Some("usr_me"));
+        // 未認証の Register 応答（owner: null）でも Register 自体のパースは成功する（匿名 daemon の回帰防止）。
+        let anon: NodeEntry = serde_json::from_value(json!({
+            "node_id": "nd_a", "handle": "h", "registered_at": "t", "endpoints": [],
+            "visibility": "public", "name": "h", "owner": null, "audience": {}
+        }))
+        .unwrap();
+        assert_eq!(anon.owner, None);
     }
 
     #[test]

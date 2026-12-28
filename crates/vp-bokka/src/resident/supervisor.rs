@@ -6,6 +6,7 @@
 //! - 既存の loopback サーバー（`VP_BOKKA_INFER_URL` / LM Studio / 前回の常駐）があればそれを使う。
 //! - 無ければ `llama-server` で `.gguf`（PLaMo 第一）を loopback 専用ポートに起こし、常時ウォームに保つ。
 //! - `VP_BOKKA_IDLE_TTL_SECS` > 0 の時だけ、最後の推論からその秒数で降ろす（次の推論で起き直す）。
+//! - 予定の実行（[`crate::scheduler`]）は、ロックを持っている間だけ別 task で回す。常駐の見回りは待たせない。
 //! - 自分で起こした子は `kill_on_drop`。daemon が落ちて孤児になった常駐は、次の起動で `Resident` として拾う。
 
 use std::collections::BTreeSet;
@@ -38,6 +39,8 @@ const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(12);
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
     pub state_dir: PathBuf,
+    /// 育つ常駐 Bokka の置き場（予定の実行に使う）。
+    pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub models_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
@@ -52,6 +55,7 @@ impl SupervisorConfig {
         let env = crate::BokkaEnv::from_env().ok();
         Self {
             state_dir,
+            data_dir: vp_paths::vp_data_dir(),
             config_path: env.as_ref().map_or_else(
                 || vp_paths::vp_config_dir().join("bokka.kdl"),
                 |e| e.config_path.clone(),
@@ -204,6 +208,8 @@ pub async fn run_with_lock(
         last_written: None,
         last_external_probe_at: None,
     };
+    // drop / shutdown で、走っている HTTP / CLI ごと止まる。
+    let mut schedules = tokio::task::JoinSet::new();
     loop {
         if *shutdown.borrow() {
             break;
@@ -227,6 +233,15 @@ pub async fn run_with_lock(
             }
         }
         if held_lock.is_some() {
+            if let Some(Err(e)) = schedules.try_join_next() {
+                tracing::error!("bokka-schedule: 異常終了したため起こし直します: {e}");
+            }
+            if schedules.is_empty() {
+                schedules.spawn(crate::scheduler::run(
+                    sup.cfg.data_dir.clone(),
+                    sup.cfg.state_dir.clone(),
+                ));
+            }
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -252,6 +267,8 @@ pub async fn run_with_lock(
             break;
         }
     }
+    // ロックを放す前に止め切る（次の持ち主と重ならないように）。
+    schedules.shutdown().await;
     if let Some(_guard) = held_lock {
         sup.stop_child().await;
         publish_endpoint(None);
@@ -712,6 +729,7 @@ mod tests {
     fn test_cfg(dir: &std::path::Path) -> SupervisorConfig {
         SupervisorConfig {
             state_dir: dir.join("state"),
+            data_dir: dir.join("data"),
             config_path: dir.join("bokka.kdl"),
             models_dir: Some(dir.join("models")),
             home: Some(dir.join("home")),
@@ -826,6 +844,67 @@ mod tests {
             read_status(&state_dir).unwrap().state,
             ResidentState::Stopped
         );
+    }
+
+    /// 予定の実行は、ロックを持つ supervisor だけが、常駐の見回りとは別に進める。
+    #[tokio::test]
+    async fn schedules_run_beside_a_stalled_tick_only_while_owning_the_lock() {
+        use crate::companions::{BrainSpec, create_companion};
+        use crate::schedule::{RunStatus, ScheduleSpec, add_schedule, read_schedule_state};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = test_cfg(tmp.path());
+        cfg.settings.override_url = Some(format!("http://127.0.0.1:{port}"));
+        let data = cfg.data_dir.clone();
+        std::fs::create_dir_all(&data).unwrap();
+        let id = create_companion(&data, "Mina", BrainSpec::default())
+            .unwrap()
+            .id;
+        let sid = add_schedule(
+            &data,
+            &id,
+            ScheduleSpec::Every { minutes: 1 },
+            "調子は？",
+            &chrono::Local::now(),
+        )
+        .unwrap()
+        .id;
+        crate::schedule::request_run(&data, &id, &sid).unwrap();
+        let status = || {
+            read_schedule_state(&data, &id)
+                .unwrap()
+                .runs
+                .get(&sid)
+                .and_then(|r| r.last_status)
+        };
+
+        let owner = try_acquire_lock(&cfg.state_dir).unwrap().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(run(
+            SupervisorConfig {
+                poll_interval: Duration::from_millis(50),
+                ..cfg
+            },
+            rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(status(), None, "ロックを持たない側は走らせない");
+        drop(owner);
+
+        for _ in 0..100 {
+            if status().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(status(), Some(RunStatus::Running));
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("実行中でもすぐ止まる")
+            .unwrap();
     }
 
     #[test]

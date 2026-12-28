@@ -4,7 +4,8 @@ use std::path::Path;
 const AGENTS: &str = r#"# World Agent
 
 このマシンの VP daemon に属する World Agent です。
-正本アドレスは `agent@world`、別名は `agent@daemon`。
+正本アドレスは `agent@world`、別名は `agent@daemon` / `agent@machine`。
+Hub Room の target `agent@machine` は在籍マシン全体宛てであり、wire のローカル別名とは別の契約。
 拠点はこのディレクトリ（通常 `~/.config/vp/`、dev profile では `~/.config/vp-dev/`。XDG 設定に従う）。
 
 ## 3 つの役割

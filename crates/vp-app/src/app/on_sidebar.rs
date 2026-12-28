@@ -19,9 +19,7 @@ use crate::settings::Settings;
 pub(crate) struct DaemonSettings {
     pub(crate) log_level: Option<String>,
     pub(crate) idle_timeout_minutes: Option<i64>,
-    pub(crate) default_agent: Option<String>,
-    pub(crate) default_model: Option<String>,
-    pub(crate) default_agent_takes_model: bool,
+    pub(crate) engine_profiles: Option<serde_json::Value>,
     pub(crate) new_pane: Option<serde_json::Value>,
     pub(crate) confirmed_seq: i64,
 }
@@ -100,9 +98,7 @@ pub(crate) fn settings_snapshot(
         daemon_reachable: daemon.is_some(),
         log_level: daemon.and_then(|d| d.log_level.clone()),
         idle_timeout_minutes: daemon.and_then(|d| d.idle_timeout_minutes),
-        default_agent: daemon.and_then(|d| d.default_agent.clone()),
-        default_model: daemon.and_then(|d| d.default_model.clone()),
-        default_agent_takes_model: daemon.is_some_and(|d| d.default_agent_takes_model),
+        engine_profiles: daemon.and_then(|d| d.engine_profiles.clone()),
         new_pane: daemon.and_then(|d| d.new_pane.clone()),
         seq,
     }
@@ -153,12 +149,7 @@ pub(super) fn settings_daemon_fetched(
         DaemonSettings {
             log_level: text("log_level"),
             idle_timeout_minutes: v.get("idle_timeout_minutes").and_then(|x| x.as_i64()),
-            default_agent: text("default_agent"),
-            default_model: text("default_model"),
-            default_agent_takes_model: v
-                .get("default_agent_takes_model")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false),
+            engine_profiles: v.get("engine_profiles").filter(|x| x.is_array()).cloned(),
             new_pane: v.get("new_pane").filter(|x| x.is_object()).cloned(),
             confirmed_seq: client_seq,
         }
@@ -714,8 +705,8 @@ pub(crate) fn sidebar_ipc(
         if let Some(agent) = save.default_agent {
             daemon_payload.insert("default_agent".into(), serde_json::json!(agent));
         }
-        if let Some(model) = save.default_model {
-            daemon_payload.insert("default_model".into(), serde_json::json!(model));
+        if let Some(profile) = save.engine_profile {
+            daemon_payload.insert("engine_profile".into(), profile);
         }
         if let Some(order) = save.new_pane_order {
             daemon_payload.insert("new_pane_order".into(), order);

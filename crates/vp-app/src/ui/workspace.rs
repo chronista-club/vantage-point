@@ -499,7 +499,11 @@ pub(crate) fn render_workspace(
     else {
         shell.board_ui.clear_image_viewer(cx);
         shell.board_ui.hide_webview();
-        shell.chat_ui.scrolls.sync_inactive(&[]);
+        crate::chat::view::sync_rendered_chats(
+            &mut shell.chat_ui.scrolls,
+            &mut shell.ui.chat_models,
+            &[],
+        );
         shell.pane_drag = None;
         return div()
             .flex_1()
@@ -943,7 +947,11 @@ pub(crate) fn render_workspace(
         .unwrap_or_else(|| vec![(addr.clone(), focused_key)]);
     // Board 最大化中は 1 つも描かないので、全 Chat ペインを「隠れている」として扱う
     let rendered_chat_keys: &[(String, u32)] = if render_body { &visible_chat_keys } else { &[] };
-    shell.chat_ui.scrolls.sync_inactive(rendered_chat_keys);
+    crate::chat::view::sync_rendered_chats(
+        &mut shell.chat_ui.scrolls,
+        &mut shell.ui.chat_models,
+        rendered_chat_keys,
+    );
 
     let body: Option<AnyElement> = if !render_body {
         shell.pane_drag = None;
@@ -1383,6 +1391,19 @@ fn render_pane_area(
         let header = multi_pane.then(|| render_pane_header(&entry, attention, &theme));
         let focus_lane = addr.to_string();
         let weak = cx.weak_entity();
+        // 並列表示の Pane は角丸だが、中身（composer の地・terminal）は矩形なので下を空ける
+        let body = if multi_pane {
+            div()
+                .size_full()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .pb(logical_px(PANE_CORNER_CLEARANCE_PX))
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
         let pane = CreoPane::new(SharedString::from(format!("ws-pane-{addr}-{key}")), body)
             .header_opt(header)
             .focused(focused && multi_pane)
@@ -1477,6 +1498,9 @@ fn render_pane_area(
         .into_any_element()
 }
 
+/// 並列表示の Pane の下に空ける幅。矩形の中身の下 2 隅が角丸（`RADIUS_S`）の外へ出ないようにする。
+const PANE_CORNER_CLEARANCE_PX: f32 = 3.0;
+
 /// 並列表示のときだけ各ペインの頭に出す 1 行（どの session かを示す）。
 fn render_pane_header(
     entry: &LaneSessionEntryWire,
@@ -1486,6 +1510,7 @@ fn render_pane_header(
     let mut row = div()
         .w_full()
         .h(logical_px(22.0))
+        .rounded_t(logical_px(tokens::RADIUS_S - 1.0))
         .px(logical_px(tokens::SPACING_S))
         .flex()
         .items_center()

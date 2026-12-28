@@ -5,8 +5,24 @@ use super::event::ConversationEvent;
 
 const REPLAY_EVENT_CAP: usize = 800;
 
-pub fn replay_events(session_id: &str) -> Vec<ConversationEvent> {
-    let mut out = vec![ConversationEvent::ReplayStart];
+/// 復元した event と、直前までファイルを戻せる発話ならその id。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayEvent {
+    pub event: ConversationEvent,
+    pub checkpoint: Option<String>,
+}
+
+impl From<ConversationEvent> for ReplayEvent {
+    fn from(event: ConversationEvent) -> Self {
+        Self {
+            event,
+            checkpoint: None,
+        }
+    }
+}
+
+pub fn replay_events(session_id: &str) -> Vec<ReplayEvent> {
+    let mut out = vec![ConversationEvent::ReplayStart.into()];
     let Some(path) = crate::lane::cc_session::transcript_path(session_id) else {
         return out;
     };
@@ -14,7 +30,7 @@ pub fn replay_events(session_id: &str) -> Vec<ConversationEvent> {
         tracing::warn!("transcript 読込失敗 (replay skip): {}", path.display());
         return out;
     };
-    let mut events = events_from_lines(&raw);
+    let mut events = replay_lines(&raw);
     if events.len() > REPLAY_EVENT_CAP {
         let drop = events.len() - REPLAY_EVENT_CAP;
         tracing::debug!("transcript replay: {drop} 件の古い event を切り詰め");
@@ -25,17 +41,17 @@ pub fn replay_events(session_id: &str) -> Vec<ConversationEvent> {
     out
 }
 
-fn drop_orphan_updates(events: &mut Vec<ConversationEvent>) {
+fn drop_orphan_updates(events: &mut Vec<ReplayEvent>) {
     let known: std::collections::HashSet<&str> = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|e| match &e.event {
             ConversationEvent::ToolCall { id, .. } => Some(id.as_str()),
             _ => None,
         })
         .collect();
     let orphans: std::collections::HashSet<String> = events
         .iter()
-        .filter_map(|e| match e {
+        .filter_map(|e| match &e.event {
             ConversationEvent::ToolCallUpdate { tool_use_id, .. }
                 if !known.contains(tool_use_id.as_str()) =>
             {
@@ -51,20 +67,42 @@ fn drop_orphan_updates(events: &mut Vec<ConversationEvent>) {
         "transcript replay: 孤児 tool_call_update を {} 件除去",
         orphans.len()
     );
-    events.retain(|e| !matches!(e, ConversationEvent::ToolCallUpdate { tool_use_id, .. } if orphans.contains(tool_use_id)));
+    events.retain(|e| !matches!(&e.event, ConversationEvent::ToolCallUpdate { tool_use_id, .. } if orphans.contains(tool_use_id)));
 }
 
 pub fn events_from_lines(raw: &str) -> Vec<ConversationEvent> {
+    replay_lines(raw).into_iter().map(|e| e.event).collect()
+}
+
+fn replay_lines(raw: &str) -> Vec<ReplayEvent> {
     let entries: Vec<Value> = raw
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect();
     let abandoned = abandoned_branch_indices(&entries);
+    // CLI は、ファイルの控えを取った発話ごとにこの行を書く。turn の途中に入った発話・中断の印・注入には無い。
+    let checkpoints: std::collections::HashSet<&str> = entries
+        .iter()
+        .filter(|v| v["type"] == "file-history-snapshot")
+        .filter_map(|v| v["messageId"].as_str())
+        .collect();
     entries
         .iter()
         .enumerate()
         .filter(|(i, _)| !abandoned.contains(i))
-        .flat_map(|(_, v)| line_to_events(v))
+        .flat_map(|(_, v)| {
+            let mut events: Vec<ReplayEvent> =
+                line_to_events(v).into_iter().map(Into::into).collect();
+            // 1 行に複数の発話がまとめられた時、id は最後の発話のもの。
+            if let Some(id) = v["uuid"].as_str().filter(|id| checkpoints.contains(id))
+                && let Some(last) = events
+                    .iter_mut()
+                    .rfind(|e| matches!(e.event, ConversationEvent::UserMessage { .. }))
+            {
+                last.checkpoint = Some(id.to_string());
+            }
+            events
+        })
         .collect()
 }
 
@@ -547,9 +585,55 @@ mod tests {
         );
     }
 
+    /// 実 CLI 2.1.355 の transcript の形。
+    #[test]
+    fn only_messages_with_a_file_checkpoint_carry_their_id() {
+        let lines = concat!(
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"promptSource":"sdk","message":{"role":"user","content":[{"type":"text","text":"直して"}]}}"#,
+            "\n",
+            r#"{"type":"file-history-snapshot","messageId":"u1","snapshot":{"messageId":"u1","trackedFileBackups":{}},"isSnapshotUpdate":false}"#,
+            "\n",
+            r#"{"type":"user","uuid":"r1","parentUuid":"u1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"attachment","uuid":"q1","parentUuid":"r1","attachment":{"type":"queued_command","prompt":[{"type":"text","text":"途中"}],"source_uuid":"s1"}}"#,
+            "\n",
+            r#"{"type":"user","uuid":"i1","parentUuid":"q1","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+            "\n",
+            r#"{"type":"user","uuid":"u2","parentUuid":"i1","promptSource":"sdk","message":{"role":"user","content":[{"type":"text","text":"二つ"},{"type":"text","text":"まとめて"}]}}"#,
+            "\n",
+            r#"{"type":"file-history-snapshot","messageId":"u2","snapshot":{"messageId":"u2","trackedFileBackups":{}},"isSnapshotUpdate":false}"#,
+        );
+        let users: Vec<(String, Option<String>)> = replay_lines(lines)
+            .into_iter()
+            .filter_map(|e| match e.event {
+                ConversationEvent::UserMessage { text } => Some((text, e.checkpoint)),
+                _ => {
+                    assert_eq!(e.checkpoint, None);
+                    None
+                }
+            })
+            .collect();
+        let expected = [
+            ("直して", Some("u1")),
+            ("[Request interrupted by user]", None),
+            ("二つ", None),
+            ("まとめて", Some("u2")),
+        ];
+        assert_eq!(
+            users,
+            expected.map(|(text, id)| (text.to_string(), id.map(str::to_string)))
+        );
+    }
+
+    fn without_orphans(events: Vec<ConversationEvent>) -> Vec<ConversationEvent> {
+        let mut events = events.into_iter().map(Into::into).collect();
+        drop_orphan_updates(&mut events);
+        events.into_iter().map(|e| e.event).collect()
+    }
+
     #[test]
     fn orphan_tool_call_updates_are_dropped() {
-        let mut events = vec![
+        let events = vec![
             ConversationEvent::ToolCallUpdate {
                 tool_use_id: "t0".into(),
                 content: "old".into(),
@@ -569,9 +653,8 @@ mod tests {
                 is_error: false,
             },
         ];
-        drop_orphan_updates(&mut events);
         assert_eq!(
-            events,
+            without_orphans(events),
             vec![
                 ConversationEvent::MessageChunk {
                     text: "残る".into()
@@ -592,7 +675,7 @@ mod tests {
 
     #[test]
     fn drop_orphan_updates_is_noop_without_orphans() {
-        let mut events = vec![
+        let events = vec![
             ConversationEvent::ToolCall {
                 id: "t1".into(),
                 name: "Read".into(),
@@ -604,14 +687,12 @@ mod tests {
                 is_error: false,
             },
         ];
-        let before = events.clone();
-        drop_orphan_updates(&mut events);
-        assert_eq!(events, before);
+        assert_eq!(without_orphans(events.clone()), events);
     }
 
     #[test]
     fn replay_events_without_transcript_returns_only_marker() {
         let ev = replay_events("00000000-0000-4000-8000-000000000000");
-        assert_eq!(ev, vec![ConversationEvent::ReplayStart]);
+        assert_eq!(ev, vec![ConversationEvent::ReplayStart.into()]);
     }
 }

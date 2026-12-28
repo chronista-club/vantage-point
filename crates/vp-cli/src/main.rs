@@ -343,7 +343,8 @@ enum LaneCommands {
     /// 名前は sidebar の CURRENT / PROCESSINGS / pin、Workspace ヘッダ、⌘K に出る。
     /// lane 内から呼ぶと自分の lane / session が対象（`VP_REPO` / `VP_LANE` / `VP_SESSION_KEY`）。
     /// 空文字または `--clear` で既定名（lead / slug）に戻す。
-    /// `--auto` は歩荷くん（ローカル SLM）に今の会話から日本語タイトル（15 文字以内）を付けさせる。
+    /// `--auto` は歩荷くんに今の会話から日本語タイトル（15 文字以内）を付けさせる。頭脳は既定がローカル SLM で、
+    /// `vp bokka role session-naming --brain` でクラウドを選んでいると会話の断片が外部へ送られる。
     Rename {
         /// 新しい名前（1 行・最大 80 文字に詰める）
         title: Option<String>,
@@ -356,7 +357,7 @@ enum LaneCommands {
         /// 名前を外して既定名に戻す
         #[arg(long, conflicts_with = "title")]
         clear: bool,
-        /// ローカル SLM で会話から日本語タイトルを付ける（手動の名前は --force の時だけ上書き）
+        /// 歩荷くんの頭脳で会話から日本語タイトルを付ける（手動の名前は --force の時だけ上書き）
         #[arg(long, conflicts_with_all = ["title", "clear"])]
         auto: bool,
         /// --auto で手動の名前（Manual）も上書きする

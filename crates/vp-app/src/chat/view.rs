@@ -71,7 +71,7 @@ const CHAT_SCROLL_EPSILON_PX: f32 = 0.5;
 
 /// Chat 面の左右インセット（フラット・ストリーム）。タイムラインの各要素・Status Header・Notices・
 /// Plan・Dock・Engine Strip・Composer のテキスト開始位置をこの 1 本の縦ラインに揃える。
-/// `tokens::SPACING_M` は 18px なので使えず、実値 12px を持つ（`SPACING_S` は 8px）。
+/// `tokens::SPACING_M` は 16px なので使えず、実値 12px を持つ（`SPACING_S` は 8px）。
 pub(super) const CHAT_CONTENT_PAD_X_PX: f32 = 12.0;
 /// 左端アクセント線（User 帯・HITL の図・作業の縦ガイド）の太さ。
 const CHAT_ACCENT_W_PX: f32 = 2.0;
@@ -588,6 +588,17 @@ impl ChatAutoScrollState {
 /// Chat ペインを識別する `(lane address key, session key)`。
 pub(crate) type ChatPaneKey = (String, u32);
 
+/// このフレームで描く Chat ペインを伝える。描かないペインはスクロールに印を付け、ファイルを戻す確認を取り下げる。
+/// chat を描かない画面でも、空の一覧で呼ぶ。
+pub(crate) fn sync_rendered_chats(
+    scrolls: &mut ChatPaneScrolls,
+    chats: &mut HashMap<String, HashMap<u32, ChatState>>,
+    rendered: &[ChatPaneKey],
+) {
+    scrolls.sync_inactive(rendered);
+    super::claude_rewind::withdraw_hidden(chats, rendered);
+}
+
 /// Chat ペインごとの自動スクロール状態。並列表示で 2 つの Chat を同時に描いても、
 /// 片方のスクロール位置・最下部追従がもう片方に漏れないよう `(lane, session)` で分ける。
 #[derive(Debug, Default)]
@@ -614,7 +625,7 @@ impl ChatPaneScrolls {
 
     /// このフレームで描かない Chat ペインに印を付ける。読んでいた位置と最下部追従は保ち、
     /// 追従中だったペインだけが次に表示されたとき最下部へ進む。
-    pub fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
+    fn sync_inactive(&mut self, rendered: &[ChatPaneKey]) {
         for (key, state) in &mut self.states {
             if !rendered.contains(key) {
                 state.mark_inactive();
@@ -890,7 +901,7 @@ impl ChatUiState {
 
     /// 失敗した発話を Composer へ戻してよいか。戻す側と今の Composer の両方に添付がある時は、上限で入りきらない
     /// 分の行き場が無くなるので断り、案内を出す（失敗した発話は残るので、添付を外してから戻せる）。
-    fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
+    pub(super) fn may_restore(&mut self, lane: &str, session_key: u32, restoring: usize) -> bool {
         let ok = restoring == 0 || self.attached_images_for(lane, session_key).is_empty();
         if !ok {
             self.set_attachment_error(
@@ -1244,6 +1255,12 @@ pub(crate) fn render_chat_view(
     if let Some(cd) = codex_dock {
         root = root.child(cd);
     }
+    // 先に Claude へ渡るものを上に置く。
+    if let Some(queue) =
+        super::claude_queue::render_claude_queue(shell, lane, session_key, &chat, cx)
+    {
+        root = root.child(queue);
+    }
     if let Some(pf) = pending_followup_dock {
         root = root.child(pf);
     }
@@ -1251,6 +1268,16 @@ pub(crate) fn render_chat_view(
         super::agy_quota::render_agy_advice(shell, lane, session_key, session_entry, &chat, cx)
     {
         root = root.child(advice);
+    }
+    if let Some(suggestion) =
+        super::prompt_suggestion::render_prompt_suggestion(shell, lane, session_key, &chat, cx)
+    {
+        root = root.child(suggestion);
+    }
+    if let Some(rewind) =
+        super::claude_rewind::render_claude_rewind(shell, lane, session_key, &chat, cwd, cx)
+    {
+        root = root.child(rewind);
     }
     // Composer 固定エリア: 上縁の極細帯（稼働中・応答待ちだけシングルスイープ。応答待ちは引力で
     // 加速）+ Engine Strip + 入力欄を、落ち着いた面の 1 ブロックとして静かに区切る
@@ -2553,6 +2580,7 @@ fn render_single_item(
             text,
             image_count,
             submission_id,
+            checkpoint,
             thumbnails,
             ..
         } => {
@@ -2587,6 +2615,15 @@ fn render_single_item(
                         .size(CreoPillSize::S),
                 );
             }
+            header = header.children(super::claude_rewind::render_rewind_chip(
+                shell,
+                lane,
+                session_key,
+                chat,
+                checkpoint.as_deref(),
+                &theme,
+                cx,
+            ));
             let mut band = flat_user_band(&theme).child(header);
             if !thumbnails.is_empty() {
                 band = band.child(render_zoomable_thumbnail_strip(
@@ -4728,7 +4765,8 @@ fn render_slash_popup(
         .w_full()
         .flex()
         .flex_col()
-        .py(logical_px(tokens::SPACING_XS))
+        // 全幅の行の地が角丸の外へ出ないだけ、上下を空ける
+        .py(logical_px(tokens::SPACING_XS + 2.0))
         .rounded(logical_px(tokens::RADIUS_M))
         .bg(to_rgba(theme.surface_surface))
         .border_1()
@@ -5164,8 +5202,8 @@ fn render_composer(
     );
     // 上段 = 入力欄。`CreoTextarea` 自前の枠（1px・角丸）を、overflow_hidden の器（gpui のクリップは矩形）の
     // 外へ押し出して切る。textarea の地は `surface_bg_base` でデッキの地と同色なので、切った縁は見えない。
-    // 器を上と左右に 1px 内側へ入れるのは、押し出した textarea の角丸（半径 RADIUS_S）の中心を
-    // デッキ外縁の角丸の中心に重ねるため（入れないと、上の 2 隅で地がデッキの角丸の外へ僅かにはみ出す）。
+    // 器を上と左右に `COMPOSER_INPUT_INSET_PX` だけ内側へ入れるのは、矩形で切られた地の上 2 隅を
+    // デッキの角丸（半径 RADIUS_S）の枠の内縁に収めるため（足りないと、地が隅で枠線にかかる・はみ出す）。
     let input_wrapper = div()
         .min_w_0()
         .mt(logical_px(super::composer_input::COMPOSER_INPUT_INSET_PX))
@@ -5408,7 +5446,7 @@ impl VpShell {
     }
 
     /// session が受け付ける添付（表示側の `AttachCaps::of(session_entry)` と同じ元から引く）。
-    fn session_attach_caps(&self, lane: &str, session: u32) -> AttachCaps {
+    pub(super) fn session_attach_caps(&self, lane: &str, session: u32) -> AttachCaps {
         AttachCaps::of(self.session_entry(lane, session))
     }
 
@@ -5862,7 +5900,7 @@ impl VpShell {
                         st.submission = None;
                     }
                 }
-                let request_id = self.next_chat_request_id("gpui-req");
+                let request_id = self.next_submission_id(&lane, session, "gpui-req");
                 let thumbnails = self.record_attached_images_to_cache(
                     &lane,
                     session,
@@ -5892,6 +5930,15 @@ impl VpShell {
                 }
                 cx.notify();
             }
+        }
+    }
+
+    /// 送る発話の id。Claude には UUID を渡し、手元の発話と CLI の発話を同じ id で指す。
+    fn next_submission_id(&self, lane: &str, session: u32, prefix: &str) -> String {
+        if self.session_display_agent(lane, session) == "claude" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            self.next_chat_request_id(prefix)
         }
     }
 
@@ -5950,7 +5997,7 @@ impl VpShell {
                 .iter()
                 .map(AttachedImage::to_wire_json)
                 .collect();
-            let request_id = self.next_chat_request_id("gpui-followup");
+            let request_id = self.next_submission_id(&lane, session, "gpui-followup");
             let thumbnails = self.record_attached_images_to_cache(
                 &lane,
                 session,

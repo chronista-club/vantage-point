@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::conversation::EngineSettings;
+pub use crate::conversation::{EngineSettings, SessionSeed};
 
 use super::session_store::sanitize;
 
@@ -257,6 +257,13 @@ pub struct SessionEntry {
     pub conversation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<EngineSettings>,
+    /// 権限 mode を `settings` に持たない engine（Claude / Codex / VPCode）の mode。`None` は engine ごとの起動時の既定。
+    /// Codex は会話自身が権限を覚えるので、新しい会話を始める時だけ使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// 新しい会話を始める時だけ使う Codex の model。effort と組にできた設定は `settings` が持つ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_model: Option<String>,
     /// 最終応答の完了。会話IDを伴うので新しい会話へ時刻を流用しない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_response: Option<ResponseStamp>,
@@ -314,7 +321,10 @@ fn default_root() -> SessionKey {
 }
 
 impl SessionRegistry {
+    /// 台帳が無い・読めない時の既定。保存できていない root も既定プロファイルで動かす
+    /// （ここで権限の指定が欠けると、engine の緩い既定で始まる）。
     fn single(default_agent: &str) -> Self {
+        let seed = crate::conversation::engine_profile::seed_for_new_session(default_agent, None);
         Self {
             focused: 1,
             root: 1,
@@ -325,7 +335,9 @@ impl SessionRegistry {
                 agent: default_agent.to_string(),
                 mode: SessionMode::Tui,
                 conversation: None,
-                settings: None,
+                settings: seed.settings,
+                permission_mode: seed.permission_mode,
+                start_model: seed.start_model,
                 last_response: None,
                 title: None,
                 title_origin: None,
@@ -654,7 +666,7 @@ pub fn create_in(
         mode,
         focus,
         None,
-        None,
+        SessionSeed::default(),
     )
 }
 
@@ -671,7 +683,7 @@ pub fn create_with_conversation_in(
     mode: SessionMode,
     focus: bool,
     conversation: Option<&str>,
-    settings: Option<EngineSettings>,
+    seed: SessionSeed,
 ) -> std::io::Result<SessionKey> {
     if let Some(id) = conversation
         && !is_valid_conversation(agent, id)
@@ -692,7 +704,9 @@ pub fn create_with_conversation_in(
         agent: agent.to_string(),
         mode,
         conversation: conversation.map(str::to_string),
-        settings,
+        settings: seed.settings,
+        permission_mode: seed.permission_mode,
+        start_model: seed.start_model,
         last_response: None,
         title: None,
         title_origin: None,
@@ -712,6 +726,7 @@ pub fn create_root_in(
     default_agent: &str,
     agent: &str,
     mode: SessionMode,
+    seed: SessionSeed,
 ) -> std::io::Result<SessionKey> {
     let _guard = mutation_guard();
     let mut reg = load_in_locked(base, repo, lane, default_agent);
@@ -724,7 +739,9 @@ pub fn create_root_in(
         agent: agent.to_string(),
         mode,
         conversation: None,
-        settings: None,
+        settings: seed.settings,
+        permission_mode: seed.permission_mode,
+        start_model: seed.start_model,
         last_response: None,
         title: None,
         title_origin: None,
@@ -1041,6 +1058,98 @@ pub fn update_settings_in(
     entry.settings = settings;
     save_in(base, repo, lane, &reg)?;
     Ok(true)
+}
+
+pub fn set_permission_mode_in(
+    base: &Path,
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    key: SessionKey,
+    mode: Option<&str>,
+) -> std::io::Result<bool> {
+    let _guard = mutation_guard();
+    let mut reg = load_in_locked(base, repo, lane, default_agent);
+    let Some(entry) = reg.sessions.iter_mut().find(|s| s.key == key) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("session が存在しません（repo={repo}, lane={lane}, session={key}）"),
+        ));
+    };
+    if entry.permission_mode.as_deref() == mode {
+        return Ok(false);
+    }
+    entry.permission_mode = mode.map(str::to_string);
+    save_in(base, repo, lane, &reg)?;
+    Ok(true)
+}
+
+pub fn set_permission_mode(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    key: SessionKey,
+    mode: Option<&str>,
+) -> std::io::Result<bool> {
+    set_permission_mode_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        key,
+        mode,
+    )
+}
+
+/// すでに台帳にある、まだ会話の無い session に初期設定を書く。
+/// 権限だけが欠けた台帳を残さないよう、1 回の保存で書く。
+pub fn apply_seed(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    key: SessionKey,
+    seed: SessionSeed,
+) -> std::io::Result<()> {
+    let base = crate::config::vp_state_dir();
+    if seed.is_empty() && !exists_in(&base, repo, lane) {
+        return Ok(());
+    }
+    let _guard = mutation_guard();
+    let mut reg = load_in_locked(&base, repo, lane, default_agent);
+    let entry = reg
+        .sessions
+        .iter_mut()
+        .find(|s| s.key == key)
+        .filter(|s| {
+            seed.settings
+                .as_ref()
+                .is_none_or(|settings| settings.kind().agent_name() == s.agent)
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("初期設定を書ける session がありません（repo={repo}, lane={lane}, session={key}）"),
+            )
+        })?;
+    // 空の軸も書く。作りかけで終わった同名の lane の設定が残っていることがある。
+    entry.settings = seed.settings;
+    entry.permission_mode = seed.permission_mode;
+    entry.start_model = seed.start_model;
+    save_in(&base, repo, lane, &reg)
+}
+
+/// 一度も発話しないまま畳まれた、同じ名前の lane の台帳を消す。会話があれば続きなので残す。
+pub fn clear_unspoken_in(base: &Path, repo: &str, lane: &str) -> std::io::Result<()> {
+    let _guard = mutation_guard();
+    let path = registry_file_in(base, repo, lane);
+    let unspoken = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<SessionRegistry>(&raw).ok())
+        .is_some_and(|reg| reg.sessions.iter().all(|s| s.conversation.is_none()));
+    if unspoken {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 pub fn set_model_in(
@@ -1536,6 +1645,7 @@ pub fn reset_to_single_in(
     lane: &str,
     default_agent: &str,
     mode: SessionMode,
+    seed: SessionSeed,
 ) -> std::io::Result<()> {
     let _guard = mutation_guard();
     let (mut used_ids, mut used_shorts) = collect_existing_ids_and_short_codes(base);
@@ -1544,6 +1654,9 @@ pub fn reset_to_single_in(
     if let Some(root) = reg.sessions.first_mut() {
         root.id = mint_unique_session_id_with(&mut used_ids, &mut used_shorts, SessionId::generate);
         root.mode = mode;
+        root.settings = seed.settings;
+        root.permission_mode = seed.permission_mode;
+        root.start_model = seed.start_model;
     }
     save_in(base, repo, lane, &reg)
 }
@@ -1553,6 +1666,7 @@ pub fn reset_to_single(
     lane: &str,
     default_agent: &str,
     mode: SessionMode,
+    seed: SessionSeed,
 ) -> std::io::Result<()> {
     reset_to_single_in(
         &crate::config::vp_state_dir(),
@@ -1560,6 +1674,7 @@ pub fn reset_to_single(
         lane,
         default_agent,
         mode,
+        seed,
     )
 }
 
@@ -1586,12 +1701,53 @@ pub fn create(
     )
 }
 
+/// 初期設定を持った session を作る。作ってから設定を書くと、その間に engine が起き得る。
+pub fn create_seeded(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    agent: &str,
+    mode: SessionMode,
+    focus: bool,
+    seed: SessionSeed,
+) -> std::io::Result<SessionKey> {
+    create_with_conversation_in(
+        &crate::config::vp_state_dir(),
+        repo,
+        lane,
+        default_agent,
+        agent,
+        mode,
+        focus,
+        None,
+        seed,
+    )
+}
+
 pub fn create_root(
     repo: &str,
     lane: &str,
     default_agent: &str,
     agent: &str,
     mode: SessionMode,
+) -> std::io::Result<SessionKey> {
+    create_root_seeded(
+        repo,
+        lane,
+        default_agent,
+        agent,
+        mode,
+        SessionSeed::default(),
+    )
+}
+
+pub fn create_root_seeded(
+    repo: &str,
+    lane: &str,
+    default_agent: &str,
+    agent: &str,
+    mode: SessionMode,
+    seed: SessionSeed,
 ) -> std::io::Result<SessionKey> {
     create_root_in(
         &crate::config::vp_state_dir(),
@@ -1600,6 +1756,7 @@ pub fn create_root(
         default_agent,
         agent,
         mode,
+        seed,
     )
 }
 
@@ -2047,7 +2204,11 @@ mod tests {
                 SessionMode::Gui,
                 true,
                 Some(id),
-                None,
+                SessionSeed {
+                    settings: None,
+                    permission_mode: Some("plan".into()),
+                    start_model: None,
+                },
             )
         };
         let key = create("fork-1").expect("作れる");
@@ -2055,6 +2216,7 @@ mod tests {
         let entry = reg.sessions.iter().find(|s| s.key == key).unwrap();
         assert_eq!(entry.conversation.as_deref(), Some("fork-1"));
         assert_eq!((reg.focused, entry.agent.as_str()), (key, "agy"));
+        assert_eq!(entry.permission_mode.as_deref(), Some("plan"));
         assert!(create("../x").is_err());
         assert_eq!(
             load_in(tmp.path(), "vp", "lead", "claude").sessions.len(),
@@ -2197,6 +2359,8 @@ mod tests {
                     mode: SessionMode::Tui,
                     conversation: None,
                     settings: None,
+                    permission_mode: None,
+                    start_model: None,
                     last_response: None,
                     title: None,
                     title_origin: None,
@@ -2379,6 +2543,7 @@ mod tests {
             "claude",
             "claude",
             SessionMode::Tui,
+            SessionSeed::default(),
         )
         .expect("create_root #2");
         assert_eq!(k2, 2);
@@ -2403,6 +2568,7 @@ mod tests {
             "claude",
             "codex",
             SessionMode::Tui,
+            SessionSeed::default(),
         )
         .expect("create_root #2");
         set_root_in(tmp.path(), "vp", "root", "claude", 1).expect("set_root #1");
@@ -2691,6 +2857,7 @@ mod tests {
             "claude",
             "codex",
             SessionMode::Tui,
+            SessionSeed::default(),
         )
         .expect("root=codex");
         assert_eq!(
@@ -2779,8 +2946,16 @@ mod tests {
     fn unspecified_report_still_records_into_root() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let base = tmp.path();
-        let k2 = create_root_in(base, "vp", "root", "claude", "claude", SessionMode::Tui)
-            .expect("create_root #2");
+        let k2 = create_root_in(
+            base,
+            "vp",
+            "root",
+            "claude",
+            "claude",
+            SessionMode::Tui,
+            SessionSeed::default(),
+        )
+        .expect("create_root #2");
         assert_eq!(k2, 2);
 
         let outcome = record_conversation_in(
@@ -3273,6 +3448,8 @@ mod tests {
                 mode: SessionMode::Gui,
                 conversation: None,
                 settings: None,
+                permission_mode: None,
+                start_model: None,
                 last_response: None,
                 title: None,
                 title_origin: None,
@@ -3293,6 +3470,8 @@ mod tests {
                     mode: SessionMode::Gui,
                     conversation: None,
                     settings: None,
+                    permission_mode: None,
+                    start_model: None,
                     last_response: None,
                     title: None,
                     title_origin: None,
@@ -3305,6 +3484,8 @@ mod tests {
                     mode: SessionMode::Tui,
                     conversation: None,
                     settings: None,
+                    permission_mode: None,
+                    start_model: None,
                     last_response: None,
                     title: None,
                     title_origin: None,
@@ -3343,6 +3524,8 @@ mod tests {
                 mode: SessionMode::Gui,
                 conversation: None,
                 settings: None,
+                permission_mode: None,
+                start_model: None,
                 last_response: None,
                 title: None,
                 title_origin: None,

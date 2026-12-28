@@ -22,7 +22,8 @@ daemon 起動時に `vp_paths::vp_config_dir()` を正規化し、既存 `RepoRu
 
 起動前に `AGENTS.md` と `CLAUDE.md`（`@AGENTS.md`）を未存在の場合だけ生成する。既存ファイルはユーザー所有として上書きしない。
 
-正本アドレスは `agent@world`。代表 lane を指す `agent@daemon` とその旧 root 名は同一の inbox、cursor、thread、ack identity に正規化する。`daemon/worker` のような通常 sub 名はこの別名に含めない。FQDN がある場合は host を保持して repo 部分のみ正規化する。
+正本アドレスは `agent@world`。代表 lane を指す `agent@daemon` / `agent@machine` とその旧 root 名は同一の inbox、cursor、thread、ack identity に正規化する。`daemon/worker` / `machine/worker` のような通常 sub 名はこの別名に含めない。FQDN がある場合は host を保持して repo 部分のみ正規化する。
+Hub Room の target `agent@machine` は在籍マシン全体宛てであり、wire のローカル別名とは別の契約。CLI target `machine` は同名の登録 repo を優先し、未登録なら World の config ディレクトリを使う（`world` の予約名と `daemon` の既存 target 解決は維持）。
 
 ## Federation wire の identity と thread
 

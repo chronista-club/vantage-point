@@ -80,7 +80,7 @@ const SETTABLE_KEYS: [(&str, KeyKind, &str); 7] = [
     (
         "default-model",
         KeyKind::Str,
-        "新しい lane の既定 model。⚠️ その agent が model を受け付ける場合のみ設定できる",
+        "既定 agent の、新しい lane / session での model（engine 別の既定プロファイルの model）。⚠️ その agent が model を受け付ける場合のみ設定できる",
     ),
     (
         "new-pane-order",

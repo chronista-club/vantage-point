@@ -319,12 +319,17 @@ pub struct AcpAgentHost {
     whom: String,
     host: Arc<AcpClientHost>,
     grok: Arc<super::grok_settings::GrokConfigState>,
+    unverified_mode: Arc<Mutex<Option<String>>>,
     replay: ReplayRequester,
     port: Mutex<Option<ReplayPort>>,
     answered: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 impl AcpAgentHost {
+    pub fn engine_name(&self) -> &'static str {
+        self.engine.name()
+    }
+
     pub fn spawn(config: AcpHostConfig) -> anyhow::Result<Self> {
         Self::spawn_with_title_notifier(config, None)
     }
@@ -377,10 +382,18 @@ impl AcpAgentHost {
         let whom = format!("repo={}, lane={}", config.repo, config.lane);
         tokio::spawn(watch_exit(engine, whom.clone(), host.subscribe()));
         let grok = Arc::default();
+        let unverified_mode = Arc::new(Mutex::new(
+            config
+                .config_intent
+                .iter()
+                .find(|(id, _)| id == "mode")
+                .map(|(_, mode)| mode.clone()),
+        ));
         let handle = AcpConfigHandle {
             engine,
             host: Arc::clone(&host),
             grok: Arc::clone(&grok),
+            unverified_mode: Arc::clone(&unverified_mode),
         };
         Self {
             engine,
@@ -394,6 +407,7 @@ impl AcpAgentHost {
             answered,
             host,
             grok,
+            unverified_mode,
         }
     }
 
@@ -446,6 +460,7 @@ impl AcpAgentHost {
             engine: self.engine,
             host: Arc::clone(&self.host),
             grok: Arc::clone(&self.grok),
+            unverified_mode: Arc::clone(&self.unverified_mode),
         }
     }
 
@@ -603,10 +618,55 @@ pub struct AcpConfigHandle {
     engine: AcpEngine,
     host: Arc<AcpClientHost>,
     grok: Arc<super::grok_settings::GrokConfigState>,
+    /// 起動時に頼んだ権限 mode。効いたと確かめるまで残る。
+    unverified_mode: Arc<Mutex<Option<String>>>,
 }
 
+/// 共有 host の上限（会話の確定 30 秒を load と new で 2 回、設定の当て直し 15 秒）を待ち切れる長さ。
+const MODE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 impl AcpConfigHandle {
-    pub(super) fn options(&self) -> Option<Vec<AcpConfigOption>> {
+    /// 頼んだ権限 mode が、まだ効いていない（確かめられていない）か。
+    pub(crate) fn unverified_mode(&self) -> Option<String> {
+        self.unverified_mode.lock().unwrap().clone()
+    }
+
+    /// 起動時に頼んだ権限 mode が効いているかを、最初の発話の前に確かめる。
+    ///
+    /// 共有 host は当て直しに失敗しても発話を流すので、ここで止めないと engine の既定の権限で動く。
+    /// 一度効けば、その後 engine や利用者が mode を変えるのは妨げない。
+    pub(crate) async fn check_mode(&self) -> Result<(), String> {
+        let Some(mode) = self.unverified_mode() else {
+            return Ok(());
+        };
+        // `SessionInit` は、設定の当て直しが終わってから控えられる。
+        let settled = tokio::time::timeout(MODE_CHECK_TIMEOUT, async {
+            while self.host.session_init().is_none() && !self.host.is_finished() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if self.host.is_finished() {
+            // 続く送信が失敗し、呼び手がいつもの経路で engine を作り直す。
+            return Ok(());
+        }
+        let applied = settled.is_ok()
+            && self.options().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|o| o.id == "mode" && o.current_value == mode)
+            });
+        if applied || self.unverified_mode().is_none() {
+            *self.unverified_mode.lock().unwrap() = None;
+            return Ok(());
+        }
+        Err(format!(
+            "{} に Mode「{mode}」を適用できないため、送信を止めました。下の Mode を選び直すと送れます",
+            self.engine.name()
+        ))
+    }
+
+    pub(crate) fn options(&self) -> Option<Vec<AcpConfigOption>> {
         self.host
             .config_view()
             .map(|v| v.options.into_iter().map(Into::into).collect())
@@ -681,7 +741,22 @@ impl AcpConfigHandle {
         self.host
             .set_config(config_id, value)
             .await
-            .map(|options| options.into_iter().map(Into::into).collect())
+            .map(|options| {
+                let options: Vec<AcpConfigOption> = options.into_iter().map(Into::into).collect();
+                if config_id == "mode" {
+                    let mut unverified = self.unverified_mode.lock().unwrap();
+                    let applied = options
+                        .iter()
+                        .any(|o| o.id == "mode" && o.current_value == value);
+                    // 成功と返っても切り替わっていないことがある。止めている間は、選び直した値で待つ。
+                    if applied {
+                        *unverified = None;
+                    } else if unverified.is_some() {
+                        *unverified = Some(value.to_string());
+                    }
+                }
+                options
+            })
             .map_err(|e| format!("{}: {e}", self.engine.name()))
     }
 }
@@ -762,6 +837,62 @@ mod tests {
             options.config_intent,
             [("model".to_string(), "gemini-3.8-flash".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn an_unapplied_mode_blocks_prompts_until_the_user_picks_one() {
+        let _state = crate::test_env::state_dir_async().await;
+        let mode = |current: &str| {
+            serde_json::json!({"id": "mode", "name": "Mode", "type": "select",
+                "currentValue": current, "options": [
+                    {"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}]})
+        };
+        let start = |script: Script| {
+            let (agent, connector) = FakeAgent::new(script);
+            let mut cfg = fake_config(AcpEngine::Agy, "vptest-agy-mode", None);
+            cfg.config_intent = vec![("mode".into(), "plan".into())];
+            let host = AcpAgentHost::spawn_with(cfg, connector).unwrap();
+            (agent, host)
+        };
+
+        let (_agent, host) = start(Script {
+            config: vec![mode("default")],
+            ..Script::default()
+        });
+        host.config_handle().check_mode().await.expect("効いた");
+
+        for script in [
+            Script {
+                config: vec![mode("default")],
+                reject_config: Some("mode".into()),
+                ..Script::default()
+            },
+            Script {
+                config: vec![mode("default")],
+                ignore_config: true,
+                ..Script::default()
+            },
+            Script::default(),
+        ] {
+            let (_agent, host) = start(script);
+            let err = host.config_handle().check_mode().await.unwrap_err();
+            assert!(err.contains("plan"), "{err}");
+        }
+
+        let (_agent, host) = start(Script {
+            config: vec![mode("default")],
+            ignore_config: true,
+            ..Script::default()
+        });
+        host.config_handle().set("mode", "plan").await.unwrap();
+        host.config_handle()
+            .check_mode()
+            .await
+            .expect_err("成功と返っても、現在値が変わっていなければ止めたまま");
+        let handle = host.config_handle();
+        handle.check_mode().await.unwrap_err();
+        handle.set("mode", "default").await.unwrap();
+        handle.check_mode().await.expect("選び直した値で送れる");
     }
 
     /// agy の new / load に、身元の追記・追加の作業 root・VP の MCP が載る。

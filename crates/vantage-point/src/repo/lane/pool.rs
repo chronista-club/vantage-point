@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use super::address::LaneAddress;
 use super::info::{LaneInfo, LaneState};
+use crate::conversation::engine_profile::seed_for_new_session;
 use crate::conversation::{ChatEngineSlot, ChatHost, EngineKind};
 use crate::lane::session_registry::{self, SessionKey, SessionMode};
 
@@ -71,6 +72,7 @@ pub struct ResolvedSession {
     /// chat 経路の gate は root の mode ではなく当該 session の mode で判定する（root で見ると非 root の chat を弾く）。
     pub mode: SessionMode,
     pub settings: Option<crate::conversation::EngineSettings>,
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -410,12 +412,16 @@ impl LanePool {
                 )
             })?;
         }
-        session_registry::reset_to_single(&addr.repo, &lane_label, default_agent, root_mode)
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "fresh restart: session registry の初期化に失敗（addr={addr}）: {e}"
-                )
-            })?;
+        session_registry::reset_to_single(
+            &addr.repo,
+            &lane_label,
+            default_agent,
+            root_mode,
+            seed_for_new_session(default_agent, None),
+        )
+        .map_err(|e| {
+            anyhow::anyhow!("fresh restart: session registry の初期化に失敗（addr={addr}）: {e}")
+        })?;
         Ok(())
     }
 
@@ -546,7 +552,21 @@ impl LanePool {
             .get(addr)
             .into_iter()
             .flatten()
-            .filter_map(|(key, slot)| slot.host.acp_config().map(|view| (*key, view)))
+            .filter_map(|(key, slot)| {
+                let view = slot.host.acp_config()?;
+                if let ChatHost::Grok(h)
+                | ChatHost::OpenCode(h)
+                | ChatHost::Agy(h)
+                | ChatHost::Muse(h)
+                | ChatHost::Bokka(h) = &slot.host
+                {
+                    crate::conversation::engine_profile::observe_acp(
+                        h.engine_name(),
+                        &view.options,
+                    );
+                }
+                Some((*key, view))
+            })
             .collect()
     }
 
@@ -800,13 +820,14 @@ impl LanePool {
             );
         }
         // focused と root は動かさない（PTY を持つ session に focused を向けると次の submit が排他で拒否される）。
-        let key = session_registry::create(
+        let key = session_registry::create_seeded(
             &addr.repo,
             &lane_label,
             &lane_component,
             &agent,
             SessionMode::Tui,
             false,
+            seed_for_new_session(&agent, None),
         )
         .map_err(|e| anyhow::anyhow!("session 作成に失敗（addr={addr}）: {e}"))?;
         tracing::info!("console session create: addr={addr} session={key} agent={agent}");
@@ -836,6 +857,7 @@ impl LanePool {
             conversation: entry.conversation.clone(),
             mode: entry.mode,
             settings: entry.settings.clone(),
+            permission_mode: entry.permission_mode.clone(),
         })
     }
 
@@ -879,13 +901,14 @@ impl LanePool {
             anyhow::bail!("未知の agent です（addr={addr}, agent={agent}）");
         }
         let lane_label = crate::repo::agent_spawner::lane_label(addr);
-        let key = session_registry::create(
+        let key = session_registry::create_seeded(
             &addr.repo,
             lane_label,
             &info.agent,
             agent,
             SessionMode::Gui,
             focus,
+            seed_for_new_session(agent, None),
         )
         .map_err(|e| anyhow::anyhow!("session 作成に失敗（addr={addr}）: {e}"))?;
         tracing::info!(
@@ -914,7 +937,11 @@ impl LanePool {
             SessionMode::Gui,
             true,
             Some(conversation),
-            source.settings.clone(),
+            crate::conversation::SessionSeed {
+                settings: source.settings.clone(),
+                permission_mode: source.permission_mode.clone(),
+                start_model: None,
+            },
         )
         .map_err(|e| anyhow::anyhow!("分岐した session の作成に失敗（addr={addr}）: {e}"))?;
         tracing::info!(
@@ -945,8 +972,15 @@ impl LanePool {
                 .unwrap_or_else(|| info.agent.clone()),
         };
         let mode = session_registry::default_mode_for_agent(&agent);
-        let key = session_registry::create_root(&addr.repo, lane_label, &info.agent, &agent, mode)
-            .map_err(|e| anyhow::anyhow!("root session 作成に失敗（addr={addr}）: {e}"))?;
+        let key = session_registry::create_root_seeded(
+            &addr.repo,
+            lane_label,
+            &info.agent,
+            &agent,
+            mode,
+            seed_for_new_session(&agent, None),
+        )
+        .map_err(|e| anyhow::anyhow!("root session 作成に失敗（addr={addr}）: {e}"))?;
         tracing::info!(
             "new root session: addr={addr} session={key} agent={agent}（旧 root はタブに残存）"
         );
@@ -1162,6 +1196,44 @@ impl LanePool {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn prompt_suggestions_for_test(
+        &self,
+        addr: &LaneAddress,
+        key: SessionKey,
+    ) -> crate::conversation::PromptSuggestions {
+        self.chat_engines[addr][&key]
+            .host
+            .prompt_suggestions()
+            .expect("Claude host")
+    }
+
+    /// 次の発話の候補を出し得る session（今出しているとは限らない）。
+    pub(crate) fn lane_prompt_suggestions(
+        &self,
+        addr: &LaneAddress,
+    ) -> Vec<(SessionKey, crate::conversation::PromptSuggestions)> {
+        self.chat_engines
+            .get(addr)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, slot)| Some((*key, slot.host.prompt_suggestions()?)))
+            .collect()
+    }
+
+    /// 発話の行方が分かる session（今待っている発話があるとは限らない）。
+    pub(crate) fn lane_send_queues(
+        &self,
+        addr: &LaneAddress,
+    ) -> Vec<(SessionKey, crate::conversation::SendQueue)> {
+        self.chat_engines
+            .get(addr)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, slot)| Some((*key, slot.host.send_queue()?)))
+            .collect()
+    }
+
     /// 稼働中の Claude に Context の値を取り直させる（結果は会話の event として届く）。
     pub(crate) fn refresh_claude_context(&self, addr: &LaneAddress, session: SessionKey) {
         if let Some(link) = self
@@ -1258,6 +1330,12 @@ impl LanePool {
         if let Err(error) = &result
             && let Some(spawn) = error.downcast_ref::<ChatEngineSpawnError>()
         {
+            let thread_id = self
+                .resolve_chat_session(addr, Some(spawn.session))
+                .ok()
+                .and_then(|resolved| resolved.conversation);
+            tracing::warn!(lane = %addr, session = spawn.session, ?thread_id,
+                stage = "spawn", "chat engine spawn failed");
             topic_router
                 .route(crate::protocol::RepoMessage::ConversationEvent {
                     lane: addr.canonical(),
@@ -1266,6 +1344,7 @@ impl LanePool {
                         message: error.to_string(),
                     },
                     context_breakdown: Vec::new(),
+                    checkpoint: None,
                 })
                 .await;
         }
@@ -1309,10 +1388,14 @@ impl LanePool {
             .chat_engines
             .get(addr)
             .and_then(|m| m.get(&resolved.key))
-            .map(|slot| slot.host.exited())
-        {
+            .map(|slot| {
+                // 起動失敗は保持する。履歴 demand で同じ失敗を繰り返さず、submit の
+                // Err → drop → retry 経路で明示的な再送時だけ再作成する。
+                slot.host.exited()
+                    && !matches!(&slot.host, ChatHost::Codex(h) if h.startup_failed())
+            }) {
             Some(false) => return Ok(()),
-            // 終了した ACP host は履歴も発話も受けないので、畳んで作り直す（load で履歴が戻る）。
+            // 終了した host は畳んで作り直す（load / resume で履歴が戻る）。
             Some(true) => {
                 tracing::info!(
                     "終了した chat engine を作り直す: addr={addr} session={}",
@@ -1341,6 +1424,12 @@ impl LanePool {
             session: resolved.key,
             error,
         };
+        if let Some(reason) = crate::conversation::engine_profile::mode_refusal(
+            &resolved.agent,
+            resolved.permission_mode.as_deref(),
+        ) {
+            return Err(spawn_error(anyhow::anyhow!(reason)).into());
+        }
         let host = match EngineKind::from_agent(&resolved.agent) {
             Some(EngineKind::Codex) => ChatHost::Codex(
                 crate::conversation::CodexAgentHost::spawn_with_question_session(
@@ -1365,7 +1454,14 @@ impl LanePool {
                     lane_label: lane_label.clone(),
                     session_key: resolved.key,
                     session_id: resolved.conversation.clone(),
-                    config_intent: Vec::new(),
+                    // Grok は再開した会話の設定を自分で戻すので、新しい会話を始める時だけ当てる。
+                    config_intent: resolved
+                        .settings
+                        .as_ref()
+                        .filter(|_| resolved.conversation.is_none())
+                        .and_then(crate::conversation::EngineSettings::grok)
+                        .map(crate::conversation::grok_settings::GrokSettings::config_pairs)
+                        .unwrap_or_default(),
                     additional_directories: Vec::new(),
                 })
                 .map_err(spawn_error)?,
@@ -1457,6 +1553,7 @@ impl LanePool {
                         .as_ref()
                         .and_then(crate::conversation::EngineSettings::vpcode)
                         .map(|s| s.model.clone()),
+                    permission_mode: resolved.permission_mode.clone(),
                 })
                 .map_err(spawn_error)?,
             ),
@@ -1472,7 +1569,7 @@ impl LanePool {
                     .and_then(crate::conversation::EngineSettings::claude)
                     .cloned()
                     .unwrap_or_default();
-                ChatHost::Claude(
+                ChatHost::Claude(Box::new(
                     crate::conversation::ClaudeHost::spawn_with_projection_observer(
                         crate::conversation::ClaudeHostConfig {
                             cwd: cwd.clone(),
@@ -1482,13 +1579,14 @@ impl LanePool {
                             session_key: resolved.key,
                             resume_session_id: resume,
                             settings,
+                            permission_mode: resolved.permission_mode.clone(),
                             claude_cli_path: None,
                         },
                         Some(std::sync::Arc::clone(&self.claude_catalog)),
                         self.projection_notify.clone(),
                     )
                     .map_err(spawn_error)?,
-                )
+                ))
             }
             // engine を持たない agent。focused は上流の mode ガードで塞がれるが、非 focused はここが唯一の防壁。
             None => {
@@ -1553,6 +1651,8 @@ impl LanePool {
                 host.take_replay_port(),
                 Some(std::sync::Arc::clone(&title_watcher)),
                 host.context_link(),
+                host.prompt_suggestions(),
+                host.send_queue(),
             );
         // lane の代表 pid は focused session に紐づける（非 focused の spawn は sidebar を動かさない）。
         let pid = host.pid();
@@ -1620,17 +1720,19 @@ impl LanePool {
         }
     }
 
-    pub async fn codex_input(
+    /// 返す future は pool を借りない（engine の応答待ちで lane 全体の lock を持たない）。
+    pub fn codex_input(
         &self,
         addr: &LaneAddress,
         session: SessionKey,
         thread: &str,
         action: &serde_json::Value,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static>
+    {
         let slot = self.chat_slot(addr, Some(session))?;
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
-                host.codex_input(thread, action).await
+                Ok(host.codex_input(thread, action))
             }
             _ => anyhow::bail!("Codex の Chat を開いてから操作してください。"),
         }
@@ -1757,10 +1859,46 @@ impl LanePool {
         session: Option<SessionKey>,
         mode: &str,
     ) -> anyhow::Result<()> {
-        self.chat_slot(addr, session)?
-            .host
-            .set_permission_mode(mode)
-            .await
+        let resolved = self.resolve_chat_session(addr, session)?;
+        let key = resolved.key;
+        let slot = self.chat_slot(addr, Some(key))?;
+        let Some(kind @ (EngineKind::Claude | EngineKind::Vpcode)) =
+            EngineKind::from_agent(&resolved.agent)
+        else {
+            return slot.host.set_permission_mode(mode).await;
+        };
+        // 控えた値は次の起動引数になるので、語彙に無い値は送る前に断る。
+        anyhow::ensure!(
+            crate::conversation::engine_profile::is_valid_mode(kind, mode),
+            "{} の permission mode が不正です: {mode:?}",
+            resolved.agent
+        );
+        // engine は休眠から戻る時に作り直されるので、選んだ mode を控えて同じ mode で起こす。
+        // 先に控える: 控えられないまま切り替えると、戻った時に前の（緩いかもしれない）mode で動く。
+        let default_agent = self.lanes.get(addr).map_or("", |info| &info.agent);
+        let save = |mode: Option<&str>| {
+            session_registry::set_permission_mode(
+                &addr.repo,
+                crate::repo::agent_spawner::lane_label(addr),
+                default_agent,
+                key,
+                mode,
+            )
+        };
+        save(Some(mode)).map_err(|e| {
+            anyhow::anyhow!(
+                "permission mode を保存できないため変更しません（addr={addr}, session={key}）: {e}"
+            )
+        })?;
+        if let Err(e) = slot.host.set_permission_mode(mode).await {
+            if let Err(undo) = save(resolved.permission_mode.as_deref()) {
+                tracing::warn!(
+                    "permission mode の巻き戻しに失敗（addr={addr}, session={key}）: {undo}"
+                );
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// ensure しない: pending 質問は質問した engine に紐づくので、engine が居なければ Err。
@@ -2084,6 +2222,43 @@ mod tests {
                 .filter(|m| *m == "session/set_config_option")
                 .count(),
             4
+        );
+
+        let grok = |model: &str, effort: Option<&str>| {
+            crate::conversation::EngineSettings::Grok(
+                crate::conversation::grok_settings::GrokSettings {
+                    model: Some(model.into()),
+                    reasoning_effort: effort.map(Into::into),
+                },
+            )
+        };
+        session_registry::set_settings(
+            &addr.repo,
+            "lead",
+            "claude",
+            session,
+            Some(grok("seeded", Some("high"))),
+        )
+        .unwrap();
+        dispatch_repo_method(
+            &state,
+            "conversation_set_settings",
+            json!({
+                "lane":addr.to_string(),"session":session,"settings":{"grok":{"model":"new"}}
+            }),
+        )
+        .await
+        .unwrap();
+        let saved = session_registry::load(&addr.repo, "lead", "claude");
+        assert_eq!(
+            saved
+                .sessions
+                .iter()
+                .find(|s| s.key == session)
+                .unwrap()
+                .settings,
+            Some(grok("new", Some("high"))),
+            "既定プロファイルで始めた session は選び直した model に揃える"
         );
     }
 
@@ -2811,6 +2986,152 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_new_session_starts_from_its_engine_profile() {
+        let _state = crate::test_env::state_dir_async().await;
+        crate::settings_file::set_for_test(concat!(
+            "engine-profiles {\n",
+            "    profile engine=claude model=opus effort=high mode=plan\n",
+            "    profile engine=agy model=gemini mode=accept-edits\n",
+            "}\n",
+        ));
+        let repo = "vptest-profile";
+        let addr = LaneAddress::root(repo);
+        let mut pool = LanePool::with_root_agent(repo, "/tmp", "claude");
+        let console = pool.create_console_session(&addr, Some("agy")).unwrap();
+        let chat = pool
+            .create_chat_session(&addr, Some("claude"), false)
+            .unwrap();
+        let root = pool.create_root_session(&addr, Some("agy")).unwrap();
+        let shell = pool.create_console_session(&addr, Some("shell")).unwrap();
+        let grok = pool
+            .create_chat_session(&addr, Some("grok"), false)
+            .unwrap();
+        let state_of = |key: SessionKey| {
+            let reg = session_registry::load(repo, "lead", "claude");
+            let entry = reg.sessions.into_iter().find(|s| s.key == key).unwrap();
+            (
+                serde_json::to_value(entry.settings).unwrap(),
+                entry.permission_mode,
+            )
+        };
+        let claude = (
+            serde_json::json!({"claude": {"model": "opus", "effort": "high"}}),
+            Some("plan".to_string()),
+        );
+        let agy = (
+            serde_json::json!({"agy": {"model": "gemini", "mode": "accept-edits"}}),
+            None,
+        );
+        assert_eq!(state_of(1), claude, "初回の root");
+        assert_eq!(state_of(chat), claude);
+        assert_eq!(state_of(console), agy);
+        assert_eq!(state_of(root), agy);
+        for untouched in [shell, grok] {
+            assert_eq!(state_of(untouched), (serde_json::Value::Null, None));
+        }
+
+        crate::settings_file::set_for_test(
+            "engine-profiles {\n    profile engine=claude model=sonnet\n}\n",
+        );
+        assert_eq!(state_of(chat), claude, "既存の session は変えない");
+        drop(LanePool::with_root_agent(repo, "/tmp", "claude"));
+        assert_eq!(state_of(1), claude, "再起動でも上書きしない");
+        pool.lanes.get_mut(&addr).unwrap().agent = "claude".into();
+        pool.reset_lane(&addr).unwrap();
+        assert_eq!(
+            state_of(1),
+            (serde_json::json!({"claude": {"model": "sonnet"}}), None),
+            "Reset は新しい会話なので今の既定で始める"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_codex_spawn_failure_warns_without_error_body() {
+        use tracing::instrument::WithSubscriber;
+        let isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr =
+            crate::repo::state::insert_test_lane(&state, "startup-log", SessionMode::Gui).await;
+        let mut pool = state.lane_pool.write().await;
+        let key = pool
+            .create_chat_session(&addr, Some("codex"), true)
+            .unwrap();
+        session_registry::set_conversation(
+            "startup-log",
+            "lead",
+            "claude",
+            key,
+            Some("saved-thread"),
+        )
+        .unwrap();
+        let mut lane = pool.get(&addr).unwrap().clone();
+        lane.cwd = isolated
+            .path()
+            .join("absent-cwd")
+            .to_string_lossy()
+            .into_owned();
+        pool.insert(lane);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let error = pool
+            .ensure_chat_engine_reported(&addr, Some(key), &state.topic_router)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_err();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            text.contains("chat engine spawn failed"),
+            "missing warning: {text}"
+        );
+        assert!(
+            text.contains("startup-log") && text.contains("saved-thread"),
+            "missing context: {text}"
+        );
+        assert!(
+            !text.contains(&error.to_string()),
+            "raw error body must not be logged"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_root_still_runs_with_the_profile_mode() {
+        let _state = crate::test_env::state_dir_async().await;
+        crate::settings_file::set_for_test(
+            "engine-profiles {\n    profile engine=claude mode=plan\n}\n",
+        );
+        let sessions = crate::config::vp_state_dir().join("conversation_sessions");
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        std::fs::write(&sessions, "").unwrap();
+        let addr = LaneAddress::root("vptest-unsaved");
+        let pool = LanePool::with_root_agent("vptest-unsaved", "/tmp", "claude");
+        let input = crate::repo::agent_spawner::build_agent_command(
+            "claude",
+            &addr,
+            std::path::Path::new("/tmp"),
+        )
+        .initial_input
+        .unwrap();
+        assert!(input.contains("--permission-mode plan"), "{input}");
+
+        std::fs::remove_file(&sessions).unwrap();
+        session_registry::set_session_mode("vptest-unsaved", "lead", "claude", 1, SessionMode::Gui)
+            .unwrap();
+        assert_eq!(
+            pool.resolve_chat_session(&addr, None)
+                .unwrap()
+                .permission_mode
+                .as_deref(),
+            Some("plan"),
+            "後から台帳ができても権限の指定は残る"
+        );
+    }
+
+    #[tokio::test]
     async fn with_root_leaves_unreadable_registry_untouched() {
         let _state = crate::test_env::state_dir_async().await;
         let path = crate::config::vp_state_dir()
@@ -3250,13 +3571,14 @@ mod tests {
             session_key: key,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some("/bin/cat".to_string()),
         })
         .expect("偽 engine の spawn");
         pool.chat_engines.entry(addr.clone()).or_default().insert(
             key,
             crate::conversation::ChatEngineSlot {
-                host: crate::conversation::ChatHost::Claude(host),
+                host: crate::conversation::ChatHost::Claude(Box::new(host)),
                 pump: tokio::spawn(async {}),
                 last_event_at: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 turn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

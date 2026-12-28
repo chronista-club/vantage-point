@@ -1,6 +1,6 @@
 // Creo Inspector Bundled Deck — Vantage Point (vp-app#0)
 // `~/.config/creo/decks/vp-app.kdl` に書き出す（Eject）と、再ビルドなしで Inspector 画面と
-// ROTO-CONTROL 4 バンク（1 Page = 1 Tab = 1 Bank、各 8 席以内）へ即時ホットリロード上書きされます。
+// ROTO-CONTROL 5 バンク（1 Page = 1 Tab = 1 Bank、各 8 席以内）へ即時ホットリロード上書きされます。
 deck "vp-app" title="Vantage Point" {
     page "layout" label="Layout" {
         fader "shell.lrail.width" bind="shell.lrail.width" lcd="LRAIL W" accent="cyan"
@@ -38,5 +38,17 @@ deck "vp-app" title="Vantage Point" {
         fader "status.height" bind="status.height" lcd="STATUS H" accent="cyan"
         fader "sidebar.card.padding" bind="sidebar.card.padding" lcd="CARD PAD" accent="mint"
         fader "sidebar.list.gap" bind="sidebar.list.gap" lcd="LIST GAP" accent="mint"
+    }
+    // Lane（サイドバー）を触るノブを 1 面に集める。同じ実フィールドは他ページにもあるが、parser は
+    // control id の重複を deck 全体で拒否するので、id は `lane.*` にして `bind` で実フィールドを指す。
+    page "lane" label="Lane" lcd="LANE" accent="cyan" {
+        fader "lane.sidebar.width" bind="shell.sidebar.width" lcd="SIDEBAR W" accent="cyan"
+        fader "lane.card.padding" bind="sidebar.card.padding" lcd="CARD PAD" accent="mint"
+        fader "lane.list.gap" bind="sidebar.list.gap" lcd="LIST GAP" accent="mint"
+        knob "lane.repo_icon.size" bind="sidebar.repo_icon.size" lcd="ICON SIZE" accent="mint"
+        toggle "lane.show.now_line" bind="sidebar.show.now_line" lcd="NOW LINE" accent="emerald"
+        toggle "lane.show.branch_meta" bind="sidebar.show.branch_meta" lcd="GIT META" accent="emerald"
+        knob "macro.lane_density" label="Sidebar Density" lcd="DENSITY" accent="mint" min=0.0 max=1.0 step=0.05 default=0.5
+        fader "lane.guide.opacity" bind="ambient.guide.opacity" lcd="TREE GUIDE" accent="violet"
     }
 }

@@ -100,7 +100,7 @@ module ChainSteps
       lower.include?('rerank')
   end
 
-  # `vp bokka status --json` の結果からローカル推論の準備状態を判定する。
+  # `vp bokka status --json` の結果から命名の準備状態を判定する。
   def diagnose_bokka_status_for_title(report)
     probe = report.is_a?(Hash) ? report['probe'] : nil
     models = probe.is_a?(Hash) ? Array(probe['models']) : []
@@ -108,6 +108,11 @@ module ChainSteps
     roles = report.is_a?(Hash) ? Array(report['roles']) : []
     naming_role = roles.find { |r| r.is_a?(Hash) && r['id'] == 'session-naming' }
     naming_disabled = naming_role && naming_role['effective'] == false
+    # クラウドの頭脳は常駐推論を使わないので、probe を条件にしない。
+    brain = naming_role && naming_role['brain']
+    if !naming_disabled && %w[haiku hydrogen].include?(brain)
+      return [true, "✓ 命名の頭脳: #{brain}（クラウド・外部送信あり: 会話の断片を送ります）"]
+    end
     diagnosis = report.is_a?(Hash) ? Array(report['diagnosis']).map(&:to_s) : []
     no_chat_diag = diagnosis.any? { |d| d.include?('チャットモデルが載っていません') }
 
@@ -586,7 +591,7 @@ module ChainSteps
 
     candidate = parse_proposed_title_output(out)
     unless candidate
-      warn '✗ ローカル SLM から候補タイトルを抽出できませんでした'
+      warn '✗ 候補タイトルを抽出できませんでした'
       return 1
     end
     if (path = session_title_candidate_path)

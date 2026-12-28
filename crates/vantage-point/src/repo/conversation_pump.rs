@@ -4,9 +4,9 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-use crate::conversation::ConversationEvent;
 use crate::conversation::replay_log::{self, ReplayLogTap};
 use crate::conversation::replay_source::{AttachFuture, ReplayAttach, ReplayPort};
+use crate::conversation::{ConversationEvent, PromptSuggestions, SendQueue};
 use crate::protocol::RepoMessage;
 use crate::repo::session_title_watcher::SessionTitleHandle;
 use crate::repo::topic_router::TopicRouter;
@@ -91,6 +91,8 @@ pub fn spawn_recovering_conversation_pump(
         replay,
         None,
         None,
+        None,
+        None,
     )
 }
 
@@ -108,8 +110,13 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     mut replay: Option<ReplayPort>,
     title_watcher: Option<Arc<SessionTitleHandle>>,
     context: Option<crate::conversation::ContextLink>,
+    suggestions: Option<PromptSuggestions>,
+    queue: Option<SendQueue>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
+    // 購読前の値は「変わった」と数えられない。task が動き出す前の候補を落とさないよう、先に購読する。
+    let mut suggestions = suggestions.map(|s| (s.subscribe(), s));
+    let mut queue = queue.map(|q| (q.subscribe(), q));
     tokio::spawn(async move {
         let mut tap = replay_log.map(ReplayTap::new);
         let mut replaying = false;
@@ -128,6 +135,15 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                         cards.answered.insert(request_id.clone());
                     }
                     Ok(ConversationEvent::PermissionCancelled { request_id })
+                }
+                // 会話の活動ではないので、活動時刻・進捗・turn の状態・控えには触れない。
+                suggestions = suggestion_changed(&mut suggestions) => {
+                    deliver_suggestion(&topic_router, &lane, session, &suggestions).await;
+                    continue;
+                }
+                queue = queue_changed(&mut queue) => {
+                    deliver_send_queue(&topic_router, &lane, session, &queue).await;
+                    continue;
                 }
                 request = next_replay_request(&mut replay), if attaching.is_none() => {
                     match (request, replay.as_mut()) {
@@ -247,6 +263,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                             session,
                             event,
                             context_breakdown,
+                            checkpoint: None,
                         })
                         .await;
                 }
@@ -338,6 +355,73 @@ async fn next_answered(
     std::future::pending().await
 }
 
+type SuggestionFeed = (
+    tokio::sync::watch::Receiver<crate::conversation::Offer>,
+    PromptSuggestions,
+);
+
+/// 候補が変わる（取り下げを含む）まで待つ。`suggestions` が送信側も持つので、待ちは閉じない。
+async fn suggestion_changed(feed: &mut Option<SuggestionFeed>) -> PromptSuggestions {
+    if let Some((rx, suggestions)) = feed
+        && rx.changed().await.is_ok()
+    {
+        return suggestions.clone();
+    }
+    std::future::pending().await
+}
+
+/// 今の候補を配る（`null` は取り下げ）。配る直前に順番を取って読むので、古い値が新しい値を追い越さない。
+pub(crate) async fn deliver_suggestion(
+    topic_router: &TopicRouter,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+    suggestions: &PromptSuggestions,
+) {
+    let _delivery = suggestions.delivery().await;
+    topic_router
+        .route(RepoMessage::PromptSuggestion {
+            lane: lane.to_string(),
+            session,
+            suggestion: suggestions.current(),
+        })
+        .await;
+}
+
+type QueueFeed = (
+    tokio::sync::watch::Receiver<crate::conversation::QueueState>,
+    SendQueue,
+);
+
+/// 待っている発話が変わるまで待つ。`queue` が送信側も持つので、待ちは閉じない。
+async fn queue_changed(feed: &mut Option<QueueFeed>) -> SendQueue {
+    if let Some((rx, queue)) = feed
+        && rx.changed().await.is_ok()
+    {
+        return queue.clone();
+    }
+    std::future::pending().await
+}
+
+/// 今待っている発話を配る。順序の守り方は [`deliver_suggestion`] と同じ。
+pub(crate) async fn deliver_send_queue(
+    topic_router: &TopicRouter,
+    lane: &str,
+    session: crate::lane::session_registry::SessionKey,
+    queue: &SendQueue,
+) {
+    let _delivery = queue.delivery().await;
+    let snapshot = queue.snapshot();
+    topic_router
+        .route(RepoMessage::ClaudeSendQueue {
+            lane: lane.to_string(),
+            session,
+            queued: snapshot.queued,
+            withdrawn: snapshot.withdrawn,
+            turn_starts: snapshot.turn_starts,
+        })
+        .await;
+}
+
 async fn next_replay_request(replay: &mut Option<ReplayPort>) -> Option<()> {
     match replay {
         Some(port) => port.requests.recv().await,
@@ -389,6 +473,7 @@ async fn deliver_replay(
                     session,
                     event,
                     context_breakdown: Vec::new(),
+                    checkpoint: None,
                 })
                 .await;
         }
@@ -1845,6 +1930,91 @@ mod tests {
         );
     }
 
+    /// pump の task が動き出す前に届いた候補も配る。
+    #[tokio::test]
+    async fn a_suggestion_offered_before_the_pump_first_runs_is_delivered() {
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router
+            .subscribe("repo/conversation/data/vp~lane~lead/event")
+            .await;
+        let (_tx, rx) = broadcast::channel::<ConversationEvent>(4);
+        let suggestions = PromptSuggestions::default();
+        let pump = spawn_recovering_conversation_pump_with_title_watcher(
+            "vp/lane/lead".into(),
+            1,
+            rx,
+            router,
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+            None,
+            None,
+            None,
+            Some(suggestions.clone()),
+            None,
+        );
+        // 単一 thread の runtime なので、次の await まで pump は一度も動かない。
+        suggestions.observe(&ConversationEvent::TurnCompleted {
+            session_id: "s".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        });
+        suggestions.offer("next".into());
+        let (_, message) = tokio::time::timeout(std::time::Duration::from_secs(5), topic.recv())
+            .await
+            .expect("候補が届かない")
+            .expect("router");
+        assert!(matches!(
+            message,
+            RepoMessage::PromptSuggestion { session: 1, suggestion: Some(text), .. } if text == "next"
+        ));
+        pump.abort();
+    }
+
+    /// pump の task が動き出す前に待ち始めた発話も配る。
+    #[tokio::test]
+    async fn a_message_queued_before_the_pump_first_runs_is_delivered() {
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router
+            .subscribe("repo/conversation/data/vp~lane~lead/event")
+            .await;
+        let (_tx, rx) = broadcast::channel::<ConversationEvent>(4);
+        let queue = SendQueue::default();
+        let pump = spawn_recovering_conversation_pump_with_title_watcher(
+            "vp/lane/lead".into(),
+            1,
+            rx,
+            router,
+            None,
+            Default::default(),
+            Default::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(queue.clone()),
+        );
+        // 単一 thread の runtime なので、次の await まで pump は一度も動かない。
+        queue.sending(crate::conversation::QueuedMessage {
+            id: "a".into(),
+            text: "t".into(),
+            image_count: 0,
+        });
+        queue.observe_line(r#"{"type":"command_lifecycle","command_uuid":"a","state":"queued"}"#);
+        let (_, message) = tokio::time::timeout(std::time::Duration::from_secs(5), topic.recv())
+            .await
+            .expect("待ち行列が届かない")
+            .expect("router");
+        assert!(matches!(
+            message,
+            RepoMessage::ClaudeSendQueue { session: 1, queued, .. } if queued[0].id == "a"
+        ));
+        pump.abort();
+    }
+
     #[tokio::test]
     async fn title_watcher_ignores_replay_and_triggers_on_live_turn_completed() {
         use crate::lane::session_registry as registry;
@@ -1911,6 +2081,8 @@ mod tests {
             None,
             None,
             Some(watcher),
+            None,
+            None,
             None,
         );
 

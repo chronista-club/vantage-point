@@ -1,8 +1,8 @@
-# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP・状態と背景 Bash
+# 101. Claude Chat の無再起動設定変更・カタログ投影・セッション名同期・Context 内訳・入力補完・MCP・状態と背景 Bash・次の発話の候補・送信の待ち行列・ファイルの巻き戻し
 
 > **Status**: Draft
 > **Related**: `mem_1Ci4SZf1LzuvRDKGDLWnKq`、`mem_1Ci4cNy8NQtjh7e7Yy9kmR`、`mem_1Ci62rUYVfY2SnLLxUaKfJ`、`mem_1Ci62rZQwNYKNzB2GSXaXG`
-> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/conversation/claude_shells.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `claude_tasks.rs` / `mcp_panel.rs` / `slash.rs` / `engine_strip.rs`）
+> **対象**: `crates/vantage-point/src/conversation/claude_settings.rs`、`crates/vantage-point/src/conversation/claude_context.rs`、`crates/vantage-point/src/conversation/claude_title_sync.rs`、`crates/vantage-point/src/conversation/host.rs`、`crates/vantage-point/src/conversation/claude_queries.rs`、`crates/vantage-point/src/conversation/claude_shells.rs`、`crates/vantage-point/src/conversation/claude_suggestion.rs`、`crates/vantage-point/src/conversation/claude_queue.rs`、`crates/vantage-point/src/conversation/claude_rewind.rs`、`crates/vantage-point/src/repo/conversation_ops.rs`、`crates/vantage-point/src/repo/claude_control_ops.rs`、`crates/vantage-point/src/repo/lane/`、`crates/vp-app/src/chat/`（`at_mention.rs` / `claude_control.rs` / `claude_queue.rs` / `claude_tasks.rs` / `mcp_panel.rs` / `prompt_suggestion.rs` / `slash.rs` / `engine_strip.rs`）
 
 ## Abstract
 
@@ -197,6 +197,87 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
   daemon が落ちて process だけが残った時に、subagent などを待ち続けないよう 600000（10 分）を明示する。利用者が daemon の
   環境で決めた値は変えない。
 
+### 11. 次の発話の候補
+
+`--prompt-suggestions` を付けると、turn の後に `{"type":"prompt_suggestion","suggestion":<string>,"uuid":…,"session_id":…}` が届く。
+
+| 観点 | 実測（2.1.355） |
+|---|---|
+| 届く時 | `result` の約 0.9〜1.3 秒後。**毎 turn ではない**（新しい会話の 1〜2 turn 目には届かなかった） |
+| 生成中に次の発話を送る | 前の turn の候補は届かず、次の turn の後に新しい候補が届いた |
+| 未対応の CLI | 知らない option として起動に失敗する。daemon ごとに最初の host 起動で 1 回だけ調べ、対応する時だけ渡す |
+
+- **運び方**: 共有語彙（`vendor/agent-chat`）には足さず、`RepoMessage::PromptSuggestion` で会話と同じ topic に流す。
+  `suggestion` の `null` は取り下げ。`event` を持たないので、知らない client は読み飛ばす。会話の活動・進捗・turn の状態・
+  replay log には触れない。
+- **受ける時**: host は、turn が終わってから次が始まるまでに届いた候補だけを受ける。発話の送信（別の client や wire の注入も
+  含む）、CLI が自分から始めた turn、engine の終了、lane の restart / reset で取り下げる。
+- **開き直し**: 出していた候補は `ReplayStart` で消え、配り直さない。直前の turn の候補がまだ届いていなければ、replay の後に届いた時に出す。
+- **表示**: Composer の上に 1 行のチップを出す。押すと入力欄に入るだけで、送信はしない。応答中・入力や添付がある間・
+  未回答のカードがある間は隠す。`ChatState` が session ごとに持つので、別の session には出ない。
+
+### 12. 送信の待ち行列
+
+応答中に「今すぐ送信」した発話は、すぐには Claude に渡らず、CLI の中で作業の区切りを待つ。`--replay-user-messages` を付け、
+発話に `uuid` を付けて送ると、その行方が届く。
+
+| 観点 | 実測（2.1.355） |
+|---|---|
+| 行方 | `{"type":"command_lifecycle","command_uuid":…,"state":"queued"\|"started"\|"completed"\|"cancelled"}` |
+| エコー | 渡る前後に `{"type":"user","uuid":…,"isReplay":true}`。`started` との前後で turn の始まりを見分けられる（§13） |
+| 渡る時 | ツールの結果の後など、今の turn の区切り。turn が先に終われば次の turn になる |
+| 取り消し | `cancel_async_message`（`message_uuid`）。待っていれば `cancelled: true`、渡った後や知らない id は `false`（どちらも `success`） |
+| 中断 | 待っている発話は残り、すぐ次の turn として始まる。**実行中だった発話にも `cancelled` が付く** |
+| `priority: "later"` | turn の終わりまで待つ。複数あると 1 つの turn にまとめて実行される |
+
+- **id**: GUI は Claude への発話の id を UUID にし、daemon はそれをそのまま `uuid` として渡す（UUID でなければ daemon が作る）。
+  この GUI で送った吹き出しの `client_id` が CLI の `uuid` と同じ値になり、`rewind_files` の `user_message_id` に使える（§13）。
+- **エコーは translator に渡さない**: 親の user 行は transcript の commit 境界に数えるので、渡すと生成中の本文が replay から落ちる。
+  発話が渡った合図としてだけ読む。
+- **取り消しの見分け**: 待っている発話に付いた `cancelled` だけを取り消しとして扱う。
+- **運び方**: `RepoMessage::ClaudeSendQueue` に今の一覧を丸ごと載せ、会話と同じ topic に流す（§11 と同じ理由で、共有語彙には足さない）。
+  `queued` から消えた発話は、`withdrawn` にあれば取り消し、無ければ渡ったか、engine と一緒に終わった（GUI はどちらも会話へ戻す）。
+  本文は VP の前置き（wire の未読など）を足す前の原文。replay の後に配り直し、engine の終了と lane の
+  restart / reset では空にする。VP の自動注入（wire など）は載せない。
+- **表示**: 待っている間は会話から外して Composer の上に出し、渡った時に会話の末尾へ戻す。「編集」は取り消せた時だけ入力欄へ戻す。
+  取り消しは `cancel_async_message` の応答と `withdrawn` のどちらでも成立する。応答を受け取れないまま後から成立した時と、
+  待つ間に足した添付があって戻せない時は、戻すボタンを出して本文と添付を残す。
+  添付の中身が手元に無い発話（開き直した GUI・別の client）は、取り消しだけができる。
+- **「応答後に送信」は GUI 側の待ちのまま**: `priority: "later"` に置き換えると、1 件ずつ別の turn で答える今の挙動と並べ替えが失われる。
+- **未対応の CLI**: 旗も `uuid` も付けず、待ち行列も出さない（従来どおり送るだけ）。
+
+### 13. ファイルの巻き戻し
+
+発話を送る前の状態へファイルを戻す。会話は変えず、engine も再起動しない。
+
+| 観点 | 実測（2.1.355） |
+|---|---|
+| 前提 | 起動時の `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`。戻す先は §12 の発話の `uuid` で指す |
+| 下見 | `rewind_files`（`user_message_id`、`dry_run: true`）→ `canRewind`、`filesChanged`（絶対パス）、`insertions`、`deletions` |
+| 実行 | `dry_run: false` → `canRewind`、`skippedLinks`。**`filesChanged` は無い** |
+| 戻せない時 | `subtype: "success"` のまま `canRewind: false` と `error`（`No file checkpoint found for this message.`）。知らない id も同じ |
+| 戻る範囲 | その発話より後の turn の変更もまとめて戻る。新しく作られたファイルは消える |
+| 利用者の編集 | Claude が触ったファイルなら、後から人が加えた編集も失われる |
+| シェルの変更 | Bash が変えたファイルは控えに入らず、戻らない |
+| 再開 | `--resume` で起こし直した process でも、前の process の発話へ戻せる |
+
+- **戻せるのは turn を始めた発話だけ**: turn の途中に入った発話と VP の自動注入（`isSynthetic`）には控えが無い。待っていた複数の発話が
+  1 つの turn にまとめられた時は、最後の発話だけにある。
+- **live での見分け**: turn を始めた発話は `started` がエコーより先に届き、それ以外はエコーが先に届く。観測した発話すべてで、
+  控えの有無と一致した。`ClaudeSendQueue` の `turn_starts` に載せ、GUI はその発話にだけ操作を出す。
+- **replay での見分け**: CLI は控えを取った発話ごとに、transcript へ `file-history-snapshot`（`messageId` が発話の `uuid`）を書く。
+  その発話の `user_message` に `checkpoint` を添える。共有語彙（event）には足さず、§4 の内訳と同じく `RepoMessage` の外側に置く。
+  稼働中の CLI が `uuid` を受け付けない時は添えない。
+- **RPC**: `conversation_rewind_files`（`user_message_id`、`dry_run`）。`dry_run` の省略は断る。確認を出した後に wire などが turn を
+  始めることがあるので、作業中の実行は daemon が `can_rewind: false` で断る。最初の出力が届くまでの間は作業中と数えないが、
+  まだファイルに触れていない。下見の応答に `filesChanged` が無ければ失敗とし、「変更なし」と読まない。
+- **GUI**: 必ず下見を先に呼び、変わるファイルと行数、失われるものを Composer の上に出す。「戻す」を押した時だけ 1 回実行する。
+  押した後にもう一度下見を取り、見せた内容と違えば実行せずに確認し直す（別の client・切れていた間の turn・利用者の編集など、
+  下見が古くなる道筋は数え上げられない）。turn が始まるか、その pane が画面から外れると確認を閉じる。質問や許可の確認に答えた後も
+  turn の途中とみなす。「戻す」を押した後は自動では閉じず、結果は利用者が閉じるか次の下見を始めるまで残す。
+  応答を受け取れなければ、戻ったとも戻らなかったとも言わない。
+- **未対応の CLI**: `--replay-user-messages` が無ければ控えを取らせず、操作も出さない。
+
 ## やってはいけない
 
 - `EngineKind::Claude` にモデルや effort の固定候補表を復活させない。
@@ -207,6 +288,8 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - `mcp_status` の応答をそのまま GUI やログへ流さない（`config` に秘密値が入り得る）。
 - `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` を `0`（無制限）にしない（daemon が落ちた後の process が居残り得る）。
 - `stop_task` の成功を「止まった」と扱わない（知らない id でも成功が返る）。
+- `command_lifecycle` の `cancelled` を、それだけで「取り消された」と読まない（中断した実行中の発話にも付く）。
+- `rewind_files` を `dry_run` の確認なしに実行しない。`dry_run` の省略を実行と読まない。
 - `session_title_changed` を受けた処理から `rename_session` を送らない。また、echo を `session_registry::set_title` で保存しない（`Auto` が `Manual` に変わる）。
 
 ## Status log
@@ -216,3 +299,6 @@ GUI の Claude chat（`ClaudeHost`）における model / effort の変更を、
 - 2026-12-24: §4 Context メーターと内訳を追加（`mem_1Ci62rQRBrARyuDGPAE4Ug`、2.1.355 で応答を実測）。GUI での表示は実機確認待ち。
 - 2026-12-24: §5〜§8 入力補完・output style・MCP を追加（`mem_1Ci62rUYVfY2SnLLxUaKfJ`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
 - 2026-12-25: §9 状態と turn の結果、§10 背景 Bash を追加（`mem_1Ci62rZQwNYKNzB2GSXaXG`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
+- 2026-12-26: §11 次の発話の候補を追加（`mem_1CiPgSyeGvQLB3zLcTHupw`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
+- 2026-12-26: §12 送信の待ち行列を追加（`mem_1CiPkm8FRb42wAdbjZmPEX`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。
+- 2026-12-26: §13 ファイルの巻き戻しを追加（`mem_1CiPqN9F8ptpjwhTAZJv4N`、2.1.355 で契約を実測）。GUI での表示と操作は実機確認待ち。

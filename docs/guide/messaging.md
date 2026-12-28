@@ -242,6 +242,10 @@ hub と話すのは **daemon のみ**。CLI / repo は daemon の wire channel �
 - **credentials は `vp auth login`** が保存する access_token（Creo ID の user-jwt）。federation 接続時に提示する（未ログインなら credential なしで graceful degrade、hub は現状 observe mode）。
 - **⚠ 罠（daemon bounce）**: credential は **接続時に一度だけ**読まれ、**live reload の機構が無い**。接続維持中の daemon に新しい `vp auth login` は反映されない。反映させるには **daemon を再起動**（= fresh connect で credentials 再読込）する必要がある。LaunchAgent 常駐下では特に、login 後に daemon bounce を忘れると古い（or 無い）credential のまま。
 
+- **Hub Room の `@` 宛て**: Credentialed で Register できた接続では、同じ接続で自機が在籍する Room を購読し、
+  Machine の所有者本人の `@machine` / `@<handle>` 宛ての発言を `hub-room@world` → `agent@world` の wire command にする。
+  Machine Agent が `reply_to` で返すと `body.message` が `rooms.SendMessage(as_machine)` で Room に出る（[design 105](../design/105-hub-room-machine-reply.md)）。
+
 ### 3.3 discover（相手 daemon の lane 列挙）
 
 ```bash
@@ -369,7 +373,7 @@ _この doc に古い記述を見つけたら、コード（上表の一次資�
 
 ## Machine Agent とマシン間連絡
 
-マシン固有の番頭 agent は、UI では **`Machine Agent`** と表示する（旧称 World Agent）。変わったのは表示名だけで、内部アドレスの正本は今も `agent@world`（別名 `agent@daemon`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。両アドレスは同じ inbox / cursor / ack 台帳を使う。
+マシン固有の番頭 agent は、UI では **`Machine Agent`** と表示する（旧称 World Agent）。変わったのは表示名だけで、内部アドレスの正本は今も `agent@world`（別名 `agent@daemon` / `agent@machine`）。代表 lane は `world/lane/lead`、cwd は VP の config ディレクトリ。通常 repo の登録一覧には含まれない。これらのアドレスは同じ inbox / cursor / thread / ack 台帳を使う。Hub Room の target `agent@machine` は在籍マシン全体宛てを意味し、wire のローカル別名とは区別する。
 
 ```bash
 vp wire send --to agent@world --body '各 repo の状況を確認してください'

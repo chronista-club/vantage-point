@@ -847,10 +847,16 @@ mod tests {
 
     #[test]
     fn title_outcome_reads_the_final_arrow_line_only() {
-        let applied = "▶ [2/3] Local SLM (JA)\n候補: ツール一覧\n▶ [3/3] Apply Title\n→ ツール一覧・存在と件数だけ確認\n";
+        let applied = "▶ [2/3] Generate Title (JA)\n候補: ツール一覧\n▶ [3/3] Apply Title\n→ ツール一覧・存在と件数だけ確認\n";
         assert_eq!(
             parse_title_outcome(applied),
             TitleOutcome::Applied("ツール一覧・存在と件数だけ確認".into())
+        );
+        // クラウドの頭脳では送信先の行が前に付く。結果は最後の行から読む。
+        let cloud = "外部送信あり: 頭脳 haiku に会話の断片を送りました\n[vp lane rename --auto] lead#1 → 設計の見直し\n";
+        assert_eq!(
+            parse_title_outcome(cloud),
+            TitleOutcome::Applied("設計の見直し".into())
         );
         let chain_applied = "▶ [3/3] Apply Title — ruby scripts/chains/steps.rb session-title-apply\n[vp lane rename --auto] lead#1 → 設計の見直し\n✓ [3/3] Apply Title (1.2s)\n⛓ link → next (r1)\n";
         assert_eq!(

@@ -687,6 +687,20 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .map(|r| crate::node::endpoint::local_advertised_endpoints(r.info.port))
             .unwrap_or_default();
 
+        // Hub Room の `@` 宛てに Machine Agent で返信する bridge（design 105）。wire store が無ければ起動しない。
+        let room_bridge = wiremsg_store
+            .clone()
+            .filter(|_| !node_id.is_empty())
+            .map(|store| {
+                std::sync::Arc::new(crate::daemon::hub_rooms::RoomBridgeDeps::new(
+                    node_id.clone(),
+                    &handle,
+                    store,
+                    wire_notifier.clone(),
+                    delivery_notify.clone(),
+                    crate::daemon::hub_rooms::default_cursor_path(),
+                ))
+            });
         let wire_store = wiremsg_store.clone();
         let wire_notifier = wire_notifier.clone();
         let wire_notify = delivery_notify.clone();
@@ -790,6 +804,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                     hub_auth,
                     shutdown_token.clone(),
                     on_relay,
+                    room_bridge,
                 ),
             )
             .map_err(anyhow::Error::msg)?;

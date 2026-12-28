@@ -160,7 +160,7 @@ pub struct SettingsSave {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
+    pub engine_profile: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,10 +268,7 @@ pub struct SettingsResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_timeout_minutes: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    pub default_agent_takes_model: bool,
+    pub engine_profiles: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_pane: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

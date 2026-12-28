@@ -6,13 +6,18 @@
 //! `vpcode` 側の「`~/.cache/vpcode/models/` を mmap で読むだけ・ダウンロード機構を持たない」境界を守り、
 //! ネットワーク取得・Range レジューム・SHA-256 検証・台帳（`.bokka.json`）管理を VP 側へ隔離する。
 
+pub mod chat;
+pub mod companions;
 pub mod config;
 pub mod error;
+pub mod frontier;
 pub mod hf;
 pub mod overview;
 pub mod repo_id;
 pub mod resident;
 pub mod roles;
+pub mod schedule;
+pub mod scheduler;
 pub mod store;
 
 use std::collections::BTreeSet;
@@ -29,7 +34,10 @@ pub use config::{
 pub use error::{BokkaError, Result};
 pub use hf::{DownloadedFile, HfClient, RemoteFileSpec, RemoteModelMeta};
 pub use repo_id::{DEFAULT_REVISION, RepoId, format_bytes, validate_revision};
-pub use roles::{BokkaRole, RoleEntry, RoleStates, load_role_states, set_role_enabled};
+pub use roles::{
+    BokkaRole, RoleEntry, RoleStates, SessionNamingBrain, load_role_states, set_role_enabled,
+    set_session_naming_brain,
+};
 pub use store::{
     LEDGER_FILE_NAME, LEDGER_SCHEMA_VERSION, LedgerFile, LocalModelEntry, ModelLedger, RmResult,
 };

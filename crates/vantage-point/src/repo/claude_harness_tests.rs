@@ -19,7 +19,9 @@ use crate::repo::unison_server::dispatch_repo_method;
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 case "$*" in *--input-format*) ;; *) exit 1 ;; esac
 printf '%s' "$CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" > '@DIR@/bg-ceiling'
+printf '%s' "$CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING" > '@DIR@/checkpointing'
 frame() { printf '{"type":"system","subtype":"session_title_changed","title":"%s","session_id":"s"}\n' "$1"; }
+lifecycle() { printf '{"type":"command_lifecycle","command_uuid":"%s","state":"%s","uuid":"x","session_id":"s"}\n' "$1" "$2"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> '@DIR@/stdin.log'
   rid=$(printf '%s\n' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
@@ -63,6 +65,21 @@ while IFS= read -r line; do
       printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Server not found: nope"}}\n' "$rid" ;;
     *'"subtype":"mcp_reconnect"'*|*'"subtype":"mcp_toggle"'*)
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+    *'"subtype":"cancel_async_message"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"message_uuid":"\([^"]*\)".*/\1/p')
+      if [ -f '@DIR@/too-late' ]; then
+        lifecycle "$id" started; done=false
+      else
+        lifecycle "$id" cancelled; done=true
+      fi
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"cancelled":%s}}}\n' "$rid" "$done" ;;
+    *'"subtype":"rewind_files"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$(cat '@DIR@/rewind.json')" ;;
+    *'take it now'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+      lifecycle "$id" queued; lifecycle "$id" started ;;
+    *'wait in line'*)
+      lifecycle "$(printf '%s\n' "$line" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')" queued ;;
     *'"text":"add-command"'*)
       printf '{"type":"system","subtype":"commands_changed","commands":[{"name":"clear"},{"name":"late","description":"new"}],"session_id":"s"}\n' ;;
     *'"text":"turn"'*)
@@ -130,6 +147,7 @@ impl Rig {
                 session_key: 1,
                 resume_session_id: None,
                 settings,
+                permission_mode: None,
                 claude_cli_path: Some(self.dir.join("fake-claude").to_string_lossy().into()),
             },
             None,
@@ -149,7 +167,7 @@ impl Rig {
                 &self.addr,
                 1,
                 ChatEngineSlot {
-                    host: ChatHost::Claude(host),
+                    host: ChatHost::Claude(Box::new(host)),
                     pump,
                     // 0 は「活動未観測」で、寝かせる対象にならない。
                     last_event_at: Arc::new(1.into()),
@@ -510,6 +528,8 @@ async fn start_with_feed(rig: &Rig) -> ContextFeed {
             None,
             None,
             Some(host.context_link()),
+            Some(host.prompt_suggestions()),
+            host.send_queue(),
         );
     rig.attach(host, pump).await;
     ContextFeed(rx)
@@ -926,6 +946,525 @@ async fn dropping_the_engine_closes_its_shells_on_the_client() {
     );
 }
 
+fn suggested(text: &str) -> Value {
+    json!({"type": "prompt_suggestion", "suggestion": text, "uuid": "u", "session_id": "s"})
+}
+
+fn turn_result() -> Value {
+    json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "s"})
+}
+
+/// GUI に渡る JSON で、次の候補（取り下げは null）を待つ。
+async fn next_suggestion(feed: &mut ContextFeed) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, message) = feed.0.recv().await.expect("router");
+            let message = serde_json::to_value(message).unwrap();
+            if message["type"] == "prompt_suggestion" {
+                assert_eq!(message["session"], 1);
+                assert!(message.get("event").is_none(), "会話の event に見せない");
+                return message["suggestion"].clone();
+            }
+        }
+    })
+    .await
+    .expect("prompt_suggestion が届かない")
+}
+
+fn assert_no_suggestion(feed: &mut ContextFeed) {
+    while let Ok((_, message)) = feed.0.try_recv() {
+        let message = serde_json::to_value(message).unwrap();
+        assert_ne!(message["type"], "prompt_suggestion", "{message}");
+    }
+}
+
+#[tokio::test]
+async fn prompt_suggestion_reaches_the_client_and_is_withdrawn_on_submit() {
+    let rig = Rig::new("suggest").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(
+        &rig,
+        &[turn_result(), suggested("  "), suggested("run tests")],
+    )
+    .await;
+    assert_eq!(next_suggestion(&mut feed).await, "run tests");
+
+    // 送信で取り下げ、行き違いで届いた前の turn の候補は配らない。
+    emit_frames(&rig, &[suggested("late")]).await;
+    assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+    rig.settle().await;
+    assert_no_suggestion(&mut feed);
+}
+
+/// 開き直した GUI に、前の候補を配り直さない。
+#[tokio::test]
+async fn prompt_suggestion_is_not_replayed() {
+    let rig = Rig::new("suggest-replay").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(&rig, &[turn_result(), suggested("old")]).await;
+    assert_eq!(next_suggestion(&mut feed).await, "old");
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    rig.settle().await;
+    assert_no_suggestion(&mut feed);
+
+    // 開き直した後に届いた候補は、直前の turn のものなので出す。
+    let suggestions = rig
+        .state
+        .lane_pool
+        .read()
+        .await
+        .prompt_suggestions_for_test(&rig.addr, 1);
+    suggestions.offer("fresh".into());
+    assert_eq!(next_suggestion(&mut feed).await, "fresh");
+}
+
+/// restart / reset は pump ごと落とすので、候補も個別に取り下げる。
+#[tokio::test]
+async fn dropping_the_engine_withdraws_the_prompt_suggestion() {
+    let rig = Rig::new("suggest-drop").await;
+    let mut feed = start_with_feed(&rig).await;
+    emit_frames(&rig, &[turn_result(), suggested("next")]).await;
+    assert_eq!(next_suggestion(&mut feed).await, "next");
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |_| ()).await;
+    assert_no_suggestion(&mut feed);
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+}
+
+/// engine を落とし始めてから届いた候補も残さない。
+#[tokio::test]
+async fn a_suggestion_arriving_while_the_engine_is_dropped_is_withdrawn() {
+    let rig = Rig::new("suggest-race").await;
+    let mut feed = start_with_feed(&rig).await;
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        let suggestions = pool.prompt_suggestions_for_test(&rig.addr, 1);
+        suggestions.observe(&crate::conversation::ConversationEvent::TurnCompleted {
+            session_id: "s".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        });
+        suggestions.offer("late".into());
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    let mut last = next_suggestion(&mut feed).await;
+    while let Ok((_, message)) = feed.0.try_recv() {
+        let message = serde_json::to_value(message).unwrap();
+        if message["type"] == "prompt_suggestion" {
+            last = message["suggestion"].clone();
+        }
+    }
+    assert_eq!(last, Value::Null);
+}
+
+/// pump が配信の途中にいても、取り下げは必ずその後に届く。
+#[tokio::test]
+async fn the_withdrawal_waits_for_a_delivery_in_progress() {
+    let rig = Rig::new("suggest-order").await;
+    let mut feed = start_with_feed(&rig).await;
+    let suggestions = rig
+        .state
+        .lane_pool
+        .read()
+        .await
+        .prompt_suggestions_for_test(&rig.addr, 1);
+    let delivering = suggestions.delivery().await;
+    let (state, addr) = (Arc::clone(&rig.state), rig.addr.clone());
+    let dropping = tokio::spawn(async move {
+        crate::repo::lane::lifecycle::drop_closing_shells(&state, &addr, |pool| {
+            pool.drop_root_entities(&addr)
+        })
+        .await;
+    });
+    rig.settle().await;
+    assert_no_suggestion(&mut feed);
+    drop(delivering);
+    assert_eq!(next_suggestion(&mut feed).await, Value::Null);
+    dropping.await.unwrap();
+}
+
+const FIRST: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d11";
+const SECOND: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d12";
+
+/// GUI に渡る JSON で、次の待ち行列（待っている id と、取り消した id）を待つ。
+async fn next_queue(feed: &mut ContextFeed) -> (Vec<Value>, Vec<Value>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, message) = feed.0.recv().await.expect("router");
+            let message = serde_json::to_value(message).unwrap();
+            if message["type"] == "claude_send_queue" {
+                assert_eq!(message["session"], 1);
+                assert!(message.get("event").is_none(), "会話の event に見せない");
+                return (
+                    message["queued"].as_array().unwrap().clone(),
+                    message["withdrawn"].as_array().unwrap().clone(),
+                );
+            }
+        }
+    })
+    .await
+    .expect("claude_send_queue が届かない")
+}
+
+async fn send_waiting(rig: &Rig, id: &str) {
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": "wait in line", "client_user_message_id": id}),
+    )
+    .await;
+}
+
+fn waiting(id: &str) -> Value {
+    json!({"id": id, "text": "wait in line", "image_count": 0})
+}
+
+#[tokio::test]
+async fn a_queued_message_can_be_cancelled_until_claude_takes_it() {
+    let rig = Rig::new("queue").await;
+    let mut feed = start_with_feed(&rig).await;
+    let cancel = |id: &str| json!({"session": 1, "message_id": id});
+    send_waiting(&rig, FIRST).await;
+    assert_eq!(next_queue(&mut feed).await, (vec![waiting(FIRST)], vec![]));
+    assert_eq!(rig.users()[0]["uuid"], FIRST, "client の id をそのまま渡す");
+
+    let result = rig.call("conversation_cancel_queued", cancel(FIRST)).await;
+    assert_eq!(result, json!({"cancelled": true}));
+    assert_eq!(next_queue(&mut feed).await, (vec![], vec![json!(FIRST)]));
+
+    send_waiting(&rig, SECOND).await;
+    assert_eq!(next_queue(&mut feed).await.0, [waiting(SECOND)]);
+    std::fs::write(rig.dir.join("too-late"), "").unwrap();
+    let result = rig.call("conversation_cancel_queued", cancel(SECOND)).await;
+    assert_eq!(result, json!({"cancelled": false}));
+    assert_eq!(
+        next_queue(&mut feed).await,
+        (vec![], vec![json!(FIRST)]),
+        "渡った発話は取り消しに数えない"
+    );
+    assert!(
+        rig.try_call("conversation_cancel_queued", json!({"session": 1}))
+            .await
+            .is_err()
+    );
+}
+
+/// GUI は、turn を始めたと知らされた発話にだけ「ファイルを戻す」を出す。
+#[tokio::test]
+async fn a_message_that_starts_a_turn_is_announced() {
+    let rig = Rig::new("turn-start").await;
+    let mut feed = start_with_feed(&rig).await;
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": "take it now", "client_user_message_id": FIRST}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, message) = feed.0.recv().await.expect("router");
+            let message = serde_json::to_value(message).unwrap();
+            if message["turn_starts"] == json!([FIRST]) {
+                assert_eq!(message["type"], "claude_send_queue");
+                assert_eq!(message["queued"], json!([]));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn_starts が届かない");
+}
+
+fn rewind(dry_run: bool) -> Value {
+    json!({"session": 1, "user_message_id": FIRST, "dry_run": dry_run})
+}
+
+#[tokio::test]
+async fn files_are_previewed_and_rewound_without_restarting_the_engine() {
+    let rig = Rig::new("rewind").await;
+    rig.start().await;
+    let checkpointing = std::fs::read_to_string(rig.dir.join("checkpointing")).unwrap();
+    assert_eq!(checkpointing, "1");
+    let reply = |v: Value| std::fs::write(rig.dir.join("rewind.json"), v.to_string()).unwrap();
+    let method = "conversation_rewind_files";
+
+    reply(json!({"canRewind": true, "filesChanged": ["/w/a.rs"], "insertions": 3, "deletions": 1}));
+    assert_eq!(
+        rig.call(method, rewind(true)).await,
+        json!({"can_rewind": true, "files_changed": ["/w/a.rs"],
+            "insertions": 3, "deletions": 1, "skipped_links": 0})
+    );
+    reply(json!({"canRewind": true, "skippedLinks": 2}));
+    let done = rig.call(method, rewind(false)).await;
+    assert_eq!(
+        (&done["can_rewind"], &done["skipped_links"]),
+        (&json!(true), &json!(2))
+    );
+    reply(json!({"canRewind": false, "error": "No file checkpoint found for this message."}));
+    let refused = rig.call(method, rewind(true)).await;
+    assert_eq!(
+        refused["error"],
+        "No file checkpoint found for this message."
+    );
+    reply(json!({"canRewind": true}));
+    assert!(
+        rig.try_call(method, rewind(true)).await.is_err(),
+        "変更なしと読まない"
+    );
+
+    assert_eq!(
+        rig.requests("rewind_files"),
+        [true, false, true, true].map(|dry_run| json!({
+            "subtype": "rewind_files", "user_message_id": FIRST, "dry_run": dry_run
+        }))
+    );
+    assert_eq!(rig.requests("initialize").len(), 1, "再起動しない");
+}
+
+/// 省略を実行と読むと、確認していないファイルを書き換える。
+#[tokio::test]
+async fn an_incomplete_rewind_request_never_reaches_the_engine() {
+    let rig = Rig::new("rewind-invalid").await;
+    let method = "conversation_rewind_files";
+    assert!(
+        rig.try_call(method, rewind(true)).await.is_err(),
+        "眠っている engine は起こさない"
+    );
+    rig.start().await;
+    for payload in [
+        json!({"session": 1, "user_message_id": FIRST}),
+        json!({"session": 1, "user_message_id": FIRST, "dry_run": "false"}),
+        json!({"session": 1, "user_message_id": "", "dry_run": true}),
+        json!({"session": 1, "dry_run": true}),
+        json!({"user_message_id": FIRST, "dry_run": true}),
+    ] {
+        assert!(
+            rig.try_call(method, payload.clone()).await.is_err(),
+            "{payload}"
+        );
+    }
+    assert!(rig.requests("rewind_files").is_empty());
+}
+
+/// 確認を出した後に、別の client や wire が turn を始めることがある。
+#[tokio::test]
+async fn files_are_not_rewound_while_claude_is_working() {
+    use crate::conversation::ConversationEvent as E;
+    let rig = Rig::new("rewind-busy").await;
+    rig.start().await;
+    std::fs::write(
+        rig.dir.join("rewind.json"),
+        r#"{"canRewind":true,"filesChanged":[]}"#,
+    )
+    .unwrap();
+    let progress = &rig.state.topic_router.conversation_progress;
+    let lane = rig.addr.canonical();
+    progress.observe(&lane, 1, &E::MessageChunk { text: "x".into() });
+    let method = "conversation_rewind_files";
+    let refused = rig.call(method, rewind(false)).await;
+    assert_eq!(refused["can_rewind"], false);
+    assert!(refused["error"].is_string());
+    assert!(rig.requests("rewind_files").is_empty());
+    assert_eq!(
+        rig.call(method, rewind(true)).await["can_rewind"],
+        true,
+        "下見はできる"
+    );
+
+    progress.observe(
+        &lane,
+        1,
+        &E::TurnCompleted {
+            session_id: "s".into(),
+            cost_usd: None,
+            context_tokens: None,
+            context_window: None,
+        },
+    );
+    assert_eq!(rig.call(method, rewind(false)).await["can_rewind"], true);
+}
+
+/// 応答を待つ間に lock を握ると、同じ repo の全 lane が止まる。
+#[tokio::test]
+async fn waiting_for_a_rewind_does_not_hold_the_lane_pool() {
+    let rig = Rig::new("rewind-lock").await;
+    rig.start().await;
+    let fifo = rig.dir.join("rewind.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let call = async { rig.call("conversation_rewind_files", rewind(false)).await };
+    let meanwhile = async {
+        rig.until("request", |r| r.requests("rewind_files").len() == 1)
+            .await;
+        let free = tokio::time::timeout(Duration::from_secs(5), rig.state.lane_pool.write()).await;
+        assert!(free.is_ok(), "lane_pool が空かない");
+        drop(free);
+        tokio::fs::write(&fifo, r#"{"canRewind":true}"#)
+            .await
+            .unwrap();
+    };
+    let (done, ()) = tokio::join!(call, meanwhile);
+    assert_eq!(done["can_rewind"], true);
+}
+
+/// 開き直した GUI は、送った発話の控えを持たない。
+#[tokio::test]
+async fn queued_messages_are_redelivered_after_replay_and_closed_with_the_engine() {
+    let rig = Rig::new("queue-replay").await;
+    let mut feed = start_with_feed(&rig).await;
+    send_waiting(&rig, FIRST).await;
+    assert_eq!(next_queue(&mut feed).await.0, [waiting(FIRST)]);
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    assert_eq!(next_queue(&mut feed).await.0, [waiting(FIRST)]);
+    crate::repo::lane::lifecycle::drop_closing_shells(&rig.state, &rig.addr, |pool| {
+        pool.drop_root_entities(&rig.addr)
+    })
+    .await;
+    assert_eq!(
+        next_queue(&mut feed).await,
+        (vec![], vec![]),
+        "engine と一緒に終わった発話は取り消しではない"
+    );
+}
+
+/// 順番を待つ間に進んだ状態を配る。先に読んでおくと、古い一覧が最後に届く。
+#[tokio::test]
+async fn a_queue_delivery_reads_the_list_after_its_turn_comes() {
+    let rig = Rig::new("queue-order").await;
+    let mut feed = start_with_feed(&rig).await;
+    let queue = rig.state.lane_pool.read().await.lane_send_queues(&rig.addr)[0]
+        .1
+        .clone();
+    let delivering = queue.delivery().await;
+    send_waiting(&rig, FIRST).await;
+    rig.settle().await;
+    queue.observe_line(
+        &json!({"type": "command_lifecycle", "command_uuid": FIRST, "state": "cancelled"})
+            .to_string(),
+    );
+    drop(delivering);
+    assert_eq!(next_queue(&mut feed).await, (vec![], vec![json!(FIRST)]));
+}
+
+/// 一覧の本文は「編集」で入力欄へ戻るので、VP の前置きを含まず、人が書いたタグは削らない。
+#[tokio::test]
+async fn the_listed_text_is_exactly_what_was_typed() {
+    let rig = Rig::new("queue-text").await;
+    *rig.state.wire_unread_override.lock().unwrap() =
+        Some(Arc::new(|_| Box::pin(async { (2, None) })));
+    let mut feed = start_with_feed(&rig).await;
+    let typed = "wait in line: <system-reminder> の扱い";
+    rig.call(
+        "conversation_submit",
+        json!({"session": 1, "prompt": typed, "client_user_message_id": FIRST}),
+    )
+    .await;
+    assert_eq!(next_queue(&mut feed).await.0[0]["text"], typed);
+    let sent = rig.users()[0]["message"]["content"][0]["text"].clone();
+    assert!(sent.as_str().unwrap().contains("[VP wire]"), "{sent}");
+}
+
+/// VP の自動注入を、人が取り消せる発話として見せない。
+#[tokio::test]
+async fn injected_messages_are_not_listed_as_queued() {
+    let rig = Rig::new("queue-synthetic").await;
+    rig.start().await;
+    crate::repo::conversation_ops::ensure_and_submit_chat(
+        &rig.state,
+        "nudge",
+        &rig.addr.canonical(),
+        Some(1),
+        "wait in line",
+        Default::default(),
+        crate::conversation::SubmitOrigin::Synthetic,
+    )
+    .await
+    .unwrap();
+    rig.until("発話", |r| !r.users().is_empty()).await;
+    rig.settle().await;
+    assert!(rig.users()[0]["uuid"].is_string());
+    let queues = rig.state.lane_pool.read().await.lane_send_queues(&rig.addr);
+    assert!(queues[0].1.snapshot().queued.is_empty());
+}
+
+/// エコーを transcript の commit と数えると、生成中の本文が replay から落ちる。
+#[tokio::test]
+async fn an_echo_keeps_the_reply_in_progress_for_replay() {
+    use crate::conversation::ConversationEvent as E;
+    let rig = Rig::new("queue-echo").await;
+    let host = rig.spawn_host();
+    let mut events = host.subscribe();
+    let delta = |text: &str| {
+        json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}})
+    };
+    let frames = [
+        json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}}),
+        delta("one"),
+        json!({"type": "user", "uuid": FIRST, "isReplay": true, "parent_tool_use_id": null,
+            "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user"}]}}),
+        delta("two"),
+    ];
+    let lines: String = frames.iter().map(|f| format!("{f}\n")).collect();
+    std::fs::write(rig.dir.join("turn.jsonl"), lines).unwrap();
+    host.submit("turn").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                E::UserMessage { text } => panic!("二重表示になる: {text}"),
+                E::MessageChunk { text } if text == "two" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("本文が届かない");
+    assert_eq!(
+        host.in_flight().tail,
+        ["one", "two"].map(|t| E::MessageChunk { text: t.into() })
+    );
+}
+
+/// 知らない option を渡すと CLI は起動しないので、対応する CLI にだけ渡す。
+#[tokio::test]
+async fn unknown_option_is_told_apart_from_other_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, stderr, supported) in [
+        ("old", "error: unknown option '--prompt-suggestions'", false),
+        (
+            "new",
+            "Error: --prompt-suggestions requires --print and --output-format=stream-json",
+            true,
+        ),
+    ] {
+        let script = dir.path().join(name);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"{stderr}\" >&2\nexit 1\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            crate::conversation::host::probe_flag(
+                &script.to_string_lossy(),
+                "--prompt-suggestions"
+            ),
+            supported,
+            "{name}"
+        );
+    }
+}
+
 /// 無音の背景 Bash が走る engine を寝かせると、その Bash の結果が失われる。
 #[tokio::test]
 async fn background_shell_keeps_the_idle_engine_awake() {
@@ -1057,6 +1596,57 @@ async fn commands_follow_the_changes_the_cli_announces() {
 }
 
 #[tokio::test]
+async fn permission_mode_survives_the_engine_and_later_setting_changes() {
+    let rig = Rig::new("perm").await;
+    rig.start().await;
+    rig.call(
+        "conversation_set_permission_mode",
+        json!({"session": 1, "mode": "plan"}),
+    )
+    .await;
+    assert_eq!(rig.entry().permission_mode.as_deref(), Some("plan"));
+    rig.call(
+        "conversation_set_settings",
+        json!({"session": 1, "settings": {"claude": {"output_style": "Concise"}}}),
+    )
+    .await;
+    assert_eq!(rig.entry().permission_mode.as_deref(), Some("plan"));
+}
+
+#[tokio::test]
+async fn a_permission_mode_that_cannot_be_saved_is_not_applied() {
+    let rig = Rig::new("permfail").await;
+    rig.start().await;
+    let sessions = crate::config::vp_state_dir().join("conversation_sessions");
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = rig
+        .try_call(
+            "conversation_set_permission_mode",
+            json!({"session": 1, "mode": "plan"}),
+        )
+        .await;
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "保存できなければ成功と返さない");
+    // 先に頼んだものが届いていれば、後の要求より前に stdin に載っている。
+    rig.call(
+        "conversation_set_permission_mode",
+        json!({"session": 1, "mode": "auto"}),
+    )
+    .await;
+    rig.until("mode の要求", |r| {
+        !r.requests("set_permission_mode").is_empty()
+    })
+    .await;
+    let sent: Vec<Value> = rig
+        .requests("set_permission_mode")
+        .into_iter()
+        .map(|r| r["mode"].clone())
+        .collect();
+    assert_eq!(sent, [json!("auto")]);
+    assert_eq!(rig.entry().permission_mode.as_deref(), Some("auto"));
+}
+
+#[tokio::test]
 async fn output_style_switches_live_and_returns_to_the_inherited_one() {
     let rig = Rig::new("style").await;
     rig.start().await;
@@ -1145,6 +1735,7 @@ async fn real_cli_answers_the_control_requests_we_depend_on() {
         r#"{"enableAllProjectMcpServers":true,"outputStyle":"Concise"}"#,
     );
     let host = ClaudeHost::spawn(ClaudeHostConfig {
+        permission_mode: None,
         cwd: dir.path().to_string_lossy().into_owned(),
         repo: "real-cli".into(),
         lane: "lead".into(),
@@ -1203,6 +1794,7 @@ async fn real_cli_background_bash_is_tracked_read_and_stopped() {
     let _state = crate::test_env::state_dir_async().await;
     let dir = tempfile::tempdir().unwrap();
     let host = ClaudeHost::spawn(ClaudeHostConfig {
+        permission_mode: None,
         cwd: dir.path().to_string_lossy().into_owned(),
         repo: "real-cli-shell".into(),
         lane: "lead".into(),

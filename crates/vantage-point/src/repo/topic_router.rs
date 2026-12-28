@@ -98,7 +98,9 @@ impl TopicRouter {
             RepoMessage::LaneTerminalOutput { lane, .. } => {
                 format!("repo/terminal/data/{}/out", Self::terminal_lane_key(lane))
             }
-            RepoMessage::ConversationEvent { lane, .. } => {
+            RepoMessage::ConversationEvent { lane, .. }
+            | RepoMessage::PromptSuggestion { lane, .. }
+            | RepoMessage::ClaudeSendQueue { lane, .. } => {
                 format!(
                     "repo/conversation/data/{}/event",
                     Self::terminal_lane_key(lane)
@@ -398,6 +400,7 @@ mod tests {
                 text: "hi".to_string(),
             },
             context_breakdown: Vec::new(),
+            checkpoint: None,
         };
         let topic = TopicRouter::message_to_topic(&msg);
         assert_eq!(topic, "repo/conversation/data/vp~sub~foo/event");

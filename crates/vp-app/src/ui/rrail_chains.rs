@@ -2142,6 +2142,13 @@ fn render_entry_row(
             .border_b_1()
             .border_color(to_rgba(theme.surface_border_subtle));
     }
+    // 先頭と末尾の行の地（選択中）は、一覧の枠の内縁の半径で丸める
+    if index == 0 {
+        row_box = row_box.rounded_t(logical_px(tokens::RADIUS_M - 1.0));
+    }
+    if !has_divider {
+        row_box = row_box.rounded_b(logical_px(tokens::RADIUS_M - 1.0));
+    }
 
     match entry {
         ChainLoadEntry::Broken { path, error } => row_box

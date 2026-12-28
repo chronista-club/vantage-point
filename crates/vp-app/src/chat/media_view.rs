@@ -387,7 +387,12 @@ pub(crate) fn render_zoomed_attachment(
             .w(logical_px(ZOOM_MEDIUM_W_PX))
             .max_h(logical_px(ZOOM_MEDIUM_MAX_H_PX)),
     };
-    frame.child(img(image).size_full().object_fit(ObjectFit::Contain))
+    frame.child(
+        img(image)
+            .size_full()
+            .object_fit(ObjectFit::Contain)
+            .rounded(logical_px(tokens::RADIUS_S - 1.0)),
+    )
 }
 
 fn icon_button(
@@ -411,7 +416,7 @@ fn icon_button(
 }
 
 fn board_icon(theme: &CreoTheme) -> CreoIcon {
-    // Center 右上の Board トグルと同じ正本アイコン（Phosphor `chalkboard-simple`）
+    // Center 右上の Board トグルと同じ正本アイコン（Twin-Leg Billboard）
     CreoIcon::from_svg_bytes(crate::ui::board_pane::board_icon_svg())
         .size(CreoIconSize::Xs)
         .color(to_hsla(theme.text_tertiary))
@@ -487,6 +492,7 @@ fn render_image_card(
         Some(image) => img(image)
             .size_full()
             .object_fit(ObjectFit::Contain)
+            .rounded_b(logical_px(tokens::RADIUS_S - 1.0))
             .into_any_element(),
         None => div()
             .size_full()

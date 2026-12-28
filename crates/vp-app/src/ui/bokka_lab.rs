@@ -35,11 +35,10 @@ use vp_bokka::resident::{
     probe_models, read_status, resolve_infer_base_url, touch, validate_loopback_url,
 };
 
+use vp_bokka::chat::{build_chat_completions_url, resolve_chat_model_with_hint};
+
 use super::VpShell;
-use super::bokka_chat::{
-    LAB_UNLOADED_MODEL_HINT, build_chat_completions_url, format_elapsed_ms,
-    resolve_chat_model_with_hint,
-};
+use super::bokka_chat::{LAB_UNLOADED_MODEL_HINT, format_elapsed_ms};
 use super::bokka_models::{BokkaBaseTab, model_lab_key};
 use super::world_center::split_models_by_kind;
 
@@ -3392,6 +3391,11 @@ fn render_comparison_grid(
                         .flex()
                         .items_center()
                         .justify_between()
+                        // 箱の隅に接する hover の地は、枠の内縁の半径で丸める
+                        .rounded_t(logical_px(tokens::RADIUS_S - 1.0))
+                        .when(!expanded, |d| {
+                            d.rounded_b(logical_px(tokens::RADIUS_S - 1.0))
+                        })
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(move |shell, _ev, _win, cx| {
                             shell.bokka_lab.core.toggle_thought_expanded(toggle_idx);

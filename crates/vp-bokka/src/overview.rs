@@ -61,6 +61,9 @@ pub struct RoleView {
     pub label: String,
     pub enabled: bool,
     pub effective: bool,
+    /// 命名の頭脳（`session-naming` の行だけ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain: Option<crate::roles::SessionNamingBrain>,
 }
 
 #[must_use]
@@ -72,6 +75,7 @@ pub fn role_views(states: RoleStates) -> Vec<RoleView> {
             label: r.label_ja().to_string(),
             enabled: states.is_enabled(r),
             effective: states.is_effective(r),
+            brain: (r == BokkaRole::SessionNaming).then_some(states.session_naming_brain),
         })
         .collect()
 }
@@ -328,6 +332,9 @@ impl BokkaOverview {
         for v in &self.roles {
             if let Some(r) = BokkaRole::parse(&v.id) {
                 s.set(r, v.enabled);
+                if let Some(brain) = v.brain {
+                    s.session_naming_brain = brain;
+                }
             }
         }
         s
@@ -465,6 +472,18 @@ mod tests {
         assert!(ov.resident.is_none());
         assert!(ov.config_error.is_none());
         assert!(!ov.role_states().topic_shift);
+        assert_eq!(ov.roles[0].brain, Some(Default::default()));
+        assert_eq!(ov.roles[1].brain, None);
+        crate::roles::set_session_naming_brain(
+            &env.config_path,
+            crate::roles::SessionNamingBrain::Hydrogen,
+        )
+        .unwrap();
+        let cloud = load_overview(&env, tmp.path(), None);
+        assert_eq!(
+            cloud.role_states().session_naming_brain,
+            crate::roles::SessionNamingBrain::Hydrogen
+        );
     }
 
     #[cfg(unix)]

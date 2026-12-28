@@ -11,13 +11,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::claude_context::ClaudeContext;
 use super::claude_queries::{McpServerStatus, mcp_servers, suggested_paths};
+use super::claude_queue::{QueuedMessage, SendQueue};
+use super::claude_rewind::RewindFilesResult;
 use super::claude_settings::{
     ClaudeCatalog, ClaudeSettings, commands_changed, normalized_effort,
     normalized_non_default_model, normalized_output_style,
 };
 use super::claude_shells::{RunningShells, ShellOutput};
+use super::claude_suggestion::{PromptSuggestions, prompt_suggestion};
 use super::claude_title_sync::{TitleSync, title_changed};
 use super::claude_translate::ClaudeTranslator;
+use super::engine::SubmitOrigin;
 use super::event::{ConversationEvent, QuestionOption, QuestionSpec};
 
 const INIT_REQUEST_ID: &str = "vp-init-1";
@@ -27,6 +31,8 @@ const CONTROL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 // 応答しない MCP server への再接続は、CLI が 30 秒で諦めて理由を返す（実測）。それを受け取れる長さにする。
 const MCP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+// 戻すファイルの数だけ読み書きする。途中で諦めると、戻ったかどうかが分からなくなる。
+const REWIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 type ControlReceiver = oneshot::Receiver<Result<serde_json::Value, String>>;
@@ -79,6 +85,9 @@ fn fold_in_flight(f: &mut InFlight, out: &super::claude_translate::Ingested) {
 
 pub const RESUME_INTERRUPTED_TURN_ENV: &str = "CLAUDE_CODE_RESUME_INTERRUPTED_TURN";
 
+/// `rewind_files` が戻せるよう、turn ごとにファイルの控えを取らせる。
+const FILE_CHECKPOINTING_ENV: &str = "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING";
+
 /// stdin が閉じた後、`claude -p` が残った背景の仕事を待つ上限（ミリ秒）。
 ///
 /// VP は stdin を開いたまま使うので、稼働中の会話には効かない。効くのは daemon が落ちて process が残った
@@ -96,6 +105,8 @@ pub struct ClaudeHostConfig {
     pub session_key: crate::lane::session_registry::SessionKey,
     pub resume_session_id: Option<String>,
     pub settings: super::claude_settings::ClaudeSettings,
+    /// `None` は VP の既定（`bypassPermissions`）。
+    pub permission_mode: Option<String>,
     pub claude_cli_path: Option<String>,
 }
 
@@ -182,6 +193,9 @@ pub struct ClaudeHost {
     query_gate: Arc<tokio::sync::Mutex<()>>,
     // transcript に無いので、GUI 再接続用に保持する。
     shells: RunningShells,
+    suggestions: PromptSuggestions,
+    /// `None` は、発話の行方を伝えない古い CLI。
+    queue: Option<SendQueue>,
 }
 
 /// Context の最新値と、取り直しの合図。
@@ -443,6 +457,32 @@ impl ClaudeConfigHandle {
             .map(|_| ())
     }
 
+    /// 順番を待っている発話を取り消す。`false` は、もう Claude に渡っていて取り消せない。
+    pub async fn cancel_queued(&self, message_id: &str) -> Result<bool, String> {
+        let response = self
+            .query(serde_json::json!({
+                "subtype": "cancel_async_message", "message_uuid": message_id,
+            }))
+            .await?;
+        response["cancelled"]
+            .as_bool()
+            .ok_or_else(|| "cancel_async_message の応答に結果がありません".to_string())
+    }
+
+    /// `user_message_id` の発話の直前までファイルを戻す。`dry_run` なら何が変わるかだけを返す。
+    pub async fn rewind_files(
+        &self,
+        user_message_id: &str,
+        dry_run: bool,
+    ) -> Result<RewindFilesResult, String> {
+        let request = serde_json::json!({
+            "subtype": "rewind_files", "user_message_id": user_message_id, "dry_run": dry_run,
+        });
+        let response = self.query_within(request, REWIND_TIMEOUT).await?;
+        RewindFilesResult::from_response(&response, dry_run)
+            .ok_or_else(|| "rewind_files の応答を読めません".to_string())
+    }
+
     async fn query(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
         self.query_within(request, QUERY_TIMEOUT).await
     }
@@ -595,27 +635,91 @@ impl ClaudeConfigHandle {
     }
 }
 
+/// 別の mode で始めた会話も、後から GUI で bypass に切り替えられるようにしておく（CLI は、
+/// 起動時に許していない会話の bypass への切替を拒否する）。
+fn permission_mode_args(mode: Option<&str>) -> Vec<&str> {
+    const BYPASS: &str = "bypassPermissions";
+    let mode = mode.unwrap_or(BYPASS);
+    let mut args = vec!["--permission-mode", mode];
+    if mode != BYPASS {
+        args.push("--allow-dangerously-skip-permissions");
+    }
+    args
+}
+
+/// 起動する CLI が受け付ける option（古い CLI は知らない option で起動に失敗する）。
+#[derive(Clone, Copy)]
+struct CliFlags {
+    forward_subagent_text: bool,
+    prompt_suggestions: bool,
+    replay_user_messages: bool,
+}
+
+impl CliFlags {
+    fn args(self) -> Vec<&'static str> {
+        let mut args = Vec::new();
+        if self.forward_subagent_text {
+            args.push("--forward-subagent-text");
+        }
+        if self.prompt_suggestions {
+            // 値は省略できる。後ろは必ず `--` で始まる option にする（位置引数だと値に食われる）。
+            args.push("--prompt-suggestions");
+        }
+        if self.replay_user_messages {
+            args.push("--replay-user-messages");
+        }
+        args
+    }
+
+    /// 戻す先は発話の `uuid` で指す。それを渡せない CLI では、ファイルの控えを取っても使えない。
+    fn envs(self) -> Option<(&'static str, &'static str)> {
+        self.replay_user_messages
+            .then_some((FILE_CHECKPOINTING_ENV, "1"))
+    }
+}
+
 // --help / --version は未知 option を黙殺するため probe に使わない。
 // 既知・未知とも非ゼロ終了するので stderr の unknown option で判定する。
-fn supports_forward_subagent_text(claude_path: &str) -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn supported_cli_flags(claude_path: &str) -> CliFlags {
+    static SUPPORTED: std::sync::OnceLock<CliFlags> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        let supported = probe_forward_subagent_text(claude_path);
-        if !supported {
+        // 呼び手は pool の write lock を持つので、並べて調べて待ちを 1 回分にする。
+        let flags = std::thread::scope(|scope| {
+            let suggestions = scope.spawn(|| probe_flag(claude_path, "--prompt-suggestions"));
+            let replay = scope.spawn(|| probe_flag(claude_path, "--replay-user-messages"));
+            CliFlags {
+                forward_subagent_text: probe_flag(claude_path, "--forward-subagent-text"),
+                prompt_suggestions: suggestions.join().unwrap_or(false),
+                replay_user_messages: replay.join().unwrap_or(false),
+            }
+        });
+        if !flags.forward_subagent_text {
             tracing::warn!(
                 "claude CLI が --forward-subagent-text 未対応（2.1.211 未満）— \
                  フラグ無しで起動します（gui に subagent 発話は出ません。claude update で解消）"
             );
         }
-        supported
+        if !flags.prompt_suggestions {
+            tracing::warn!(
+                "claude CLI が --prompt-suggestions 未対応 — フラグ無しで起動します\
+                 （次の発話の候補は出ません。claude update で解消）"
+            );
+        }
+        if !flags.replay_user_messages {
+            tracing::warn!(
+                "claude CLI が --replay-user-messages 未対応 — フラグ無しで起動します\
+                 （応答中に送った発話は取り消せません。claude update で解消）"
+            );
+        }
+        flags
     })
 }
 
 // probe は pool の write lock 内で走るため、無期限に待つと repo 全体の操作が止まる。
-fn probe_forward_subagent_text(claude_path: &str) -> bool {
+pub(crate) fn probe_flag(claude_path: &str, flag: &str) -> bool {
     const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
     let Ok(mut child) = std::process::Command::new(claude_path)
-        .args(["-p", "--forward-subagent-text"])
+        .args(["-p", flag])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -720,11 +824,11 @@ impl ClaudeHost {
             .arg("--include-partial-messages")
             .arg("--verbose");
 
-        if supports_forward_subagent_text(&claude_path) {
-            cmd.arg("--forward-subagent-text");
-        }
+        let flags = supported_cli_flags(&claude_path);
+        cmd.args(flags.args());
+        cmd.envs(flags.envs());
 
-        cmd.arg("--permission-mode").arg("bypassPermissions");
+        cmd.args(permission_mode_args(config.permission_mode.as_deref()));
 
         cmd.arg("--permission-prompt-tool").arg("stdio");
 
@@ -838,6 +942,10 @@ impl ClaudeHost {
         let pump_context = context.clone();
         let shells = RunningShells::default();
         let pump_shells = shells.clone();
+        let suggestions = PromptSuggestions::default();
+        let pump_suggestions = suggestions.clone();
+        let queue = flags.replay_user_messages.then(SendQueue::default);
+        let pump_queue = queue.clone();
         tokio::spawn(async move {
             let mut translator = ClaudeTranslator::new();
             let mut docs_memo: Option<std::collections::HashMap<String, String>> = None;
@@ -880,12 +988,24 @@ impl ClaudeHost {
                     }
                     continue;
                 }
+                if let Some(text) = prompt_suggestion(&line) {
+                    pump_suggestions.offer(text);
+                    continue;
+                }
+                // エコーを translator に渡すと、親の user 行として transcript の commit 境界に数えられ、
+                // 生成中の本文が replay から落ちる。
+                if let Some(queue) = &pump_queue
+                    && queue.observe_line(&line)
+                {
+                    continue;
+                }
                 crate::usage::passive::observe_claude_line(&line);
                 let out = translator.ingest(&line);
                 // 配信済みだが tail に無い増分を replay が取りこぼさないよう、tail を broadcast より先に更新する。
                 fold_in_flight(&mut pump_in_flight.lock().expect("in_flight lock"), &out);
                 for mut event in out.events {
                     pump_shells.observe(&event);
+                    pump_suggestions.observe(&event);
                     if let ConversationEvent::SessionInit {
                         session_id,
                         command_docs,
@@ -944,6 +1064,10 @@ impl ClaudeHost {
             pump_in_flight.lock().expect("in_flight lock").reset();
             pump_pending.lock().clear();
             pump_shells.clear();
+            pump_suggestions.close();
+            if let Some(queue) = &pump_queue {
+                queue.clear();
+            }
             // stdout EOF と stderr の最終行の race を避ける。stderr が開いたままでも
             // 通知を止めないよう 100ms で打ち切る（drain task は終了までログを読み続ける）。
             let _ =
@@ -981,6 +1105,8 @@ impl ClaudeHost {
             context,
             query_gate: Arc::default(),
             shells,
+            suggestions,
+            queue,
         };
         // 休眠中に VP で変えた名前を渡す。
         host.config_handle().spawn_title_sync();
@@ -1060,26 +1186,49 @@ impl ClaudeHost {
 
     #[cfg(test)]
     pub async fn submit(&self, prompt: &str) -> anyhow::Result<()> {
-        self.submit_with_images(prompt, &[], false).await
+        self.submit_with_images(prompt, &[], SubmitOrigin::HUMAN)
+            .await
     }
 
     pub async fn submit_with_images(
         &self,
         prompt: &str,
         images: &[ImageInput],
-        is_synthetic: bool,
+        origin: SubmitOrigin<'_>,
     ) -> anyhow::Result<()> {
-        let json = user_message_json_with_images(prompt, images, is_synthetic);
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(json.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        Ok(())
+        self.suggestions.close();
+        let mut frame = user_message_json_with_images(prompt, images, origin.is_synthetic());
+        let Some(queue) = &self.queue else {
+            return write_json_line(&self.stdin, &frame).await;
+        };
+        let id = message_uuid(origin.client_id());
+        frame["uuid"] = id.as_str().into();
+        // VP の自動注入は人の発話ではないので、待っていても見せない。
+        if !origin.is_synthetic() {
+            queue.sending(QueuedMessage {
+                id: id.clone(),
+                text: origin.typed().unwrap_or(prompt).to_string(),
+                image_count: images.len(),
+            });
+        }
+        let sent = write_json_line(&self.stdin, &frame).await;
+        if sent.is_err() {
+            queue.unsent(&id);
+        }
+        sent
     }
 
     /// 回答を待っている `Question` / `PermissionRequest`（届いた順）。
     pub fn pending_interaction_events(&self) -> Vec<ConversationEvent> {
         self.pending_permissions.events()
+    }
+
+    pub(crate) fn prompt_suggestions(&self) -> PromptSuggestions {
+        self.suggestions.clone()
+    }
+
+    pub(crate) fn send_queue(&self) -> Option<SendQueue> {
+        self.queue.clone()
     }
 
     pub(crate) fn shells(&self) -> &RunningShells {
@@ -1118,7 +1267,19 @@ impl ClaudeHost {
     }
 }
 
-fn user_message_json_with_images(text: &str, images: &[ImageInput], is_synthetic: bool) -> String {
+/// 発話の id。client が UUID を付けていればそのまま使い、client の手元の発話と CLI の発話を同じ id で指す。
+fn message_uuid(client_id: Option<&str>) -> String {
+    client_id
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .unwrap_or_else(uuid::Uuid::new_v4)
+        .to_string()
+}
+
+fn user_message_json_with_images(
+    text: &str,
+    images: &[ImageInput],
+    is_synthetic: bool,
+) -> serde_json::Value {
     let mut content: Vec<serde_json::Value> = images
         .iter()
         .map(|img| {
@@ -1141,7 +1302,7 @@ fn user_message_json_with_images(text: &str, images: &[ImageInput], is_synthetic
         // CLI が読むのは frame のトップレベルだけ（`message` の中に置くと無視される）。
         frame["isSynthetic"] = true.into();
     }
-    frame.to_string()
+    frame
 }
 
 fn record_session(repo: &str, lane: &str, session_id: &str) {
@@ -1388,6 +1549,7 @@ fn handle_control_frame(
                 if let Ok(ref payload) = result
                     && let Some(parsed) = ClaudeCatalog::from_initialize_response(payload)
                 {
+                    super::engine_profile::observe_claude(&parsed);
                     *catalog.lock().expect("catalog lock") = Some(parsed.clone());
                     if let Some(sink) = catalog_sink {
                         *sink.lock().expect("catalog_sink lock") = Some(parsed);
@@ -1436,6 +1598,7 @@ mod tests {
                 session_key: 1,
                 resume_session_id: None,
                 settings: Default::default(),
+                permission_mode: None,
                 claude_cli_path: Some(script.to_string_lossy().into_owned()),
             })
             .unwrap(),
@@ -1549,7 +1712,8 @@ mod tests {
             media_type: "image/png".to_string(),
             data_base64: "aGk=".to_string(),
         };
-        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img), false);
+        let json = user_message_json_with_images("これは？", std::slice::from_ref(&img), false)
+            .to_string();
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         let content = v["message"]["content"].as_array().expect("content 配列");
         assert_eq!(content.len(), 2);
@@ -1563,7 +1727,7 @@ mod tests {
 
     #[test]
     fn user_message_json_is_valid_stream_json() {
-        let json = user_message_json_with_images("こんにちは", &[], false);
+        let json = user_message_json_with_images("こんにちは", &[], false).to_string();
         let v: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(v["type"], "user");
         assert_eq!(v["message"]["role"], "user");
@@ -1574,7 +1738,7 @@ mod tests {
     #[test]
     fn user_message_json_escapes_quotes_and_newlines() {
         let tricky = "say \"hi\"\nnext\tline \\ end";
-        let json = user_message_json_with_images(tricky, &[], false);
+        let json = user_message_json_with_images(tricky, &[], false).to_string();
         assert!(
             !json.contains('\n'),
             "serialized JSON は 1 行（生改行なし）"
@@ -1584,11 +1748,76 @@ mod tests {
     }
 
     #[test]
+    fn a_message_keeps_the_uuid_of_the_client() {
+        const ID: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d11";
+        assert_eq!(message_uuid(Some(ID)), ID);
+        for other in [None, Some("gpui-req-1")] {
+            assert!(uuid::Uuid::parse_str(&message_uuid(other)).is_ok());
+        }
+    }
+
+    #[test]
     fn interrupt_request_json_is_wellformed() {
         let v = interrupt_request_json("interrupt-7");
         assert_eq!(v["type"], "control_request");
         assert_eq!(v["request_id"], "interrupt-7");
         assert_eq!(v["request"]["subtype"], "interrupt");
+    }
+
+    #[test]
+    fn files_are_checkpointed_only_when_messages_can_be_named() {
+        let envs = |replay_user_messages| {
+            CliFlags {
+                forward_subagent_text: true,
+                prompt_suggestions: true,
+                replay_user_messages,
+            }
+            .envs()
+        };
+        assert_eq!(
+            envs(true),
+            Some(("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1"))
+        );
+        assert_eq!(envs(false), None);
+    }
+
+    #[test]
+    fn only_supported_flags_are_passed() {
+        let args = |forward_subagent_text, prompt_suggestions, replay_user_messages| {
+            CliFlags {
+                forward_subagent_text,
+                prompt_suggestions,
+                replay_user_messages,
+            }
+            .args()
+        };
+        assert!(args(false, false, false).is_empty());
+        assert_eq!(args(false, true, false), ["--prompt-suggestions"]);
+        assert_eq!(args(false, false, true), ["--replay-user-messages"]);
+        assert_eq!(
+            args(true, true, true),
+            [
+                "--forward-subagent-text",
+                "--prompt-suggestions",
+                "--replay-user-messages"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_bypass_start_still_allows_switching_to_bypass() {
+        assert_eq!(
+            permission_mode_args(None),
+            ["--permission-mode", "bypassPermissions"]
+        );
+        assert_eq!(
+            permission_mode_args(Some("plan")),
+            [
+                "--permission-mode",
+                "plan",
+                "--allow-dangerously-skip-permissions"
+            ]
+        );
     }
 
     #[test]
@@ -1809,6 +2038,7 @@ mod tests {
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().to_string()),
         })
         .expect("spawn");
@@ -1948,6 +2178,7 @@ mod tests {
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().to_string()),
         })
         .expect("spawn");
@@ -1990,6 +2221,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
             cwd: tmp.path().to_string_lossy().to_string(),
             repo: "vp-test".to_string(),
             lane: "spike".to_string(),
@@ -2042,6 +2274,258 @@ mod tests {
         );
     }
 
+    /// 実 CLI が出した候補が、送信で取り下げられるまで出ている。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、数 turn）"]
+    async fn real_cli_offers_a_prompt_suggestion() {
+        use std::time::Duration;
+
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let suggestions = host.prompt_suggestions();
+        let mut offers = suggestions.subscribe();
+        let mut offered = None;
+        // 会話の始めの turn には届かないので、届くまで数 turn 回す。
+        for prompt in [
+            "Create a.txt containing hello, then tell me in one sentence.",
+            "Now change it to world.",
+            "Now add a second line foo.",
+            "Read a.txt.",
+            "Delete the second line.",
+        ] {
+            let mut rx = host.subscribe();
+            host.submit(prompt).await.expect("submit");
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while !matches!(
+                    rx.recv().await.expect("event"),
+                    ConversationEvent::TurnCompleted { .. }
+                ) {}
+            })
+            .await
+            .expect("TurnCompleted");
+            let _ = tokio::time::timeout(Duration::from_secs(5), offers.changed()).await;
+            offers.mark_unchanged();
+            offered = suggestions.current();
+            if offered.is_some() {
+                break;
+            }
+        }
+        println!("offered: {offered:?}");
+        assert!(offered.is_some(), "候補が届かない");
+        host.submit("Reply with exactly: PONG")
+            .await
+            .expect("submit");
+        assert_eq!(suggestions.current(), None, "送信で取り下げる");
+        host.stop().await.ok();
+    }
+
+    /// 実 CLI が待っている発話を取り消せて、渡った後は取り消せない。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、1 turn）"]
+    async fn real_cli_cancels_a_queued_message() {
+        use std::time::Duration;
+
+        const RUN: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d11";
+        const DROP: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d12";
+        const KEEP: &str = "0b0f6a5e-6c1d-4f43-9f6e-2f1f1c0a9d13";
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let queue = host.send_queue().expect("--replay-user-messages 対応");
+        let mut changes = queue.subscribe();
+        let mut events = host.subscribe();
+        let send = |id, text| {
+            host.submit_with_images(
+                text,
+                &[],
+                SubmitOrigin::Human {
+                    client_id: Some(id),
+                    typed: None,
+                },
+            )
+        };
+        send(
+            RUN,
+            "Run bash `sleep 6` in the foreground, then reply with one word: ALPHA",
+        )
+        .await
+        .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(90), async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                ConversationEvent::ToolCall { .. }
+            ) {}
+            send(DROP, "Also say the word BRAVO.").await.unwrap();
+            send(KEEP, "Also say the word CHARLIE.").await.unwrap();
+            while queue.snapshot().queued.len() < 2 {
+                changes.changed().await.unwrap();
+            }
+            let handle = host.config_handle();
+            assert_eq!(handle.cancel_queued(DROP).await, Ok(true));
+            assert_eq!(handle.cancel_queued(DROP).await, Ok(false));
+            assert_eq!(handle.cancel_queued(RUN).await, Ok(false));
+            let snapshot = queue.snapshot();
+            assert_eq!(snapshot.withdrawn, [DROP]);
+            assert_eq!(snapshot.queued.len(), 1);
+            assert_eq!(snapshot.queued[0].id, KEEP);
+            let mut text = String::new();
+            loop {
+                match events.recv().await.unwrap() {
+                    ConversationEvent::MessageChunk { text: t } => text.push_str(&t),
+                    ConversationEvent::UserMessage { text } => panic!("二重表示になる: {text}"),
+                    ConversationEvent::TurnCompleted { .. } => break text,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("turn が終わらない");
+        println!("reply: {text}");
+        assert!(queue.snapshot().queued.is_empty());
+        assert!(
+            text.contains("CHARLIE") && !text.contains("BRAVO"),
+            "{text}"
+        );
+        host.stop().await.ok();
+    }
+
+    /// 実 CLI が、turn を始めた発話の直前までファイルを戻す。途中に入った発話へは戻せない。
+    #[tokio::test]
+    #[ignore = "実 claude を起動する（haiku、2 turn）"]
+    async fn real_cli_rewinds_files_to_the_message_that_started_the_turn() {
+        use std::time::Duration;
+
+        let [start, steer, next] = [(); 3].map(|()| uuid::Uuid::new_v4().to_string());
+        let _state = crate::test_env::state_dir_async().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (file, created) = (tmp.path().join("f.txt"), tmp.path().join("new.txt"));
+        std::fs::write(&file, "before\n").unwrap();
+        let mut host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: Some("bypassPermissions".to_string()),
+            cwd: tmp.path().to_string_lossy().to_string(),
+            repo: "vp-test".to_string(),
+            lane: "spike".to_string(),
+            lane_label: "spike".to_string(),
+            session_key: 1,
+            resume_session_id: None,
+            settings: crate::conversation::claude_settings::ClaudeSettings {
+                model: Some("haiku".to_string()),
+                ..Default::default()
+            },
+            claude_cli_path: None,
+        })
+        .expect("spawn host");
+        let queue = host.send_queue().expect("--replay-user-messages 対応");
+        let mut events = host.subscribe();
+        let send = |id: &str, text: &'static str| {
+            let id = id.to_string();
+            let host = &host;
+            async move {
+                let origin = SubmitOrigin::Human {
+                    client_id: Some(&id),
+                    typed: None,
+                };
+                host.submit_with_images(text, &[], origin).await.unwrap();
+            }
+        };
+        let handle = host.config_handle();
+        let session = tokio::time::timeout(Duration::from_secs(150), async {
+            send(
+                &start,
+                "Do these in order: 1) Read f.txt. 2) Use the Edit tool to replace before with after \
+                 in f.txt. 3) Use the Write tool to create new.txt containing hi. \
+                 4) Run bash `sleep 5` in the foreground. 5) Reply DONE.",
+            )
+            .await;
+            loop {
+                if let ConversationEvent::ToolCall { name, .. } = events.recv().await.unwrap()
+                    && name == "Bash"
+                {
+                    break;
+                }
+            }
+            send(&steer, "Also say BRAVO.").await;
+            let mut turns = 0;
+            loop {
+                if let ConversationEvent::TurnCompleted { session_id, .. } =
+                    events.recv().await.unwrap()
+                {
+                    turns += 1;
+                    if turns == 2 {
+                        break session_id;
+                    }
+                    send(&next, "Reply only: hi").await;
+                }
+            }
+        })
+        .await
+        .expect("turn が終わらない");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+
+        let steered = handle.rewind_files(&steer, true).await.unwrap();
+        assert!(
+            !steered.can_rewind && steered.error.is_some(),
+            "{steered:?}"
+        );
+        let unchanged = handle.rewind_files(&next, true).await.unwrap();
+        assert_eq!(unchanged.files_changed, Some(vec![]));
+
+        let preview = handle.rewind_files(&start, true).await.unwrap();
+        println!("preview: {preview:?}");
+        assert_eq!(preview.files_changed.as_ref().map(Vec::len), Some(2));
+        assert_eq!((preview.insertions, preview.deletions), (1, 2));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "after\n",
+            "下見は変えない"
+        );
+
+        let done = handle.rewind_files(&start, false).await.unwrap();
+        println!("rewound: {done:?}");
+        assert!(done.can_rewind);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+        assert!(!created.exists(), "新しく作られたファイルは消える");
+        assert!(!host.is_finished(), "engine は動いたまま");
+
+        // live と replay のどちらから見ても、戻せる発話は同じ。
+        assert_eq!(queue.snapshot().turn_starts, [start.clone(), next.clone()]);
+        let replayed: Vec<String> = crate::conversation::transcript::replay_events(&session)
+            .into_iter()
+            .filter_map(|e| e.checkpoint)
+            .collect();
+        assert_eq!(replayed, [start, next]);
+        host.stop().await.ok();
+    }
+
     #[tokio::test]
     #[ignore = "requires claude CLI + subscription"]
     async fn conversation_host_question_roundtrip() {
@@ -2049,6 +2533,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let host = ClaudeHost::spawn(ClaudeHostConfig {
+            permission_mode: None,
             cwd: tmp.path().to_string_lossy().to_string(),
             repo: "vp-test".to_string(),
             lane: "spike-q".to_string(),
@@ -2176,6 +2661,7 @@ done
             session_key: 1,
             resume_session_id: None,
             settings: Default::default(),
+            permission_mode: None,
             claude_cli_path: Some(script.to_string_lossy().to_string()),
         })
         .expect("spawn");

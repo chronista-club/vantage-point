@@ -149,6 +149,11 @@ GFP 側には次の契約実装が必要。
 
 ## Status log
 
+- 2026-12-28: VP の Codex host は `dead` を終了判定に使い、通常の EOF 後は次の attach で
+  回収・再作成する。初期化 / resume 失敗（起動完了前の EOF を含む）は原因を host に保持し、受動的な履歴 demand では
+  同じ起動を繰り返さず、明示的な submit の既存 retry 経路で再作成する。保存済みの会話 ID は
+  削除しない。`willRetry: true` の error 通知はログに留め、Error pill を発行しない。
+  Error のログは発行元・lane・thread ID・状態を記録し、上流の本文や生 JSON は載せない。
 - 2026-11-20: **ACP engine（agy / grok / opencode）の host を共有 crate `agent-chat-acp` に切り替えた**
   （task `mem_1ChDFn6LxUfPDFsqeXvcyr`、Stage 2。設計は agent-chat `docs/design/01-acp-client-host.md`、
   VP の側の決めごとは design 88 §8）。process を共有側が持つ最初の host で、本書の残りに挙げていた

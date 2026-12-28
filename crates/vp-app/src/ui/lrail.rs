@@ -18,7 +18,7 @@ use super::{NavSection, VpShell};
 use crate::pane::SidebarState;
 
 pub(crate) const LRAIL_BUTTON_SIZE_PX: f32 = 36.0;
-pub(crate) const LRAIL_BUTTON_RADIUS_PX: f32 = tokens::RADIUS_M;
+pub(crate) const LRAIL_BUTTON_RADIUS_PX: f32 = tokens::RADIUS_S;
 pub(crate) const LRAIL_BUTTON_GAP_PX: f32 = 6.0;
 pub(crate) const LRAIL_BADGE_DOT_DIAMETER_PX: f32 = 7.0;
 pub(crate) const LRAIL_BADGE_DOT_INSET_PX: f32 = 4.0;

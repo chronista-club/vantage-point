@@ -25,6 +25,25 @@ GPUI 版 vp-app（[design 95](95-vp-app-gpui.md)）の Lanes サイドバー。�
 World の Repo は専用の Peek が持つので、どちらにも出さない。`partition_repos_and_lanes`（`lanes_panel.rs`）が
 この 2 つに分ける。lane はどれも一覧に 1 回だけ出る（ピンや Atlas の所属で重複も引き剥がしもしない）。
 
+## ヘッダーとインライン検索（`lanes_search.rs`）
+
+ヘッダーは 1 行で、左から `Lanes`、検索欄 `[🔍 検索… (件数)]`、`+`（フォルダを選んで Repo を追加）。
+件数は 2 層に出している Repo の総数で、検索欄に文字がある間は `×`（クリア。フォーカスは検索欄に残す）に替わる。
+
+検索欄に文字がある間（空白だけなら除く）、一覧の本体を検索結果に差し替える。`Paused` の Repo も結果に出るので、
+下の引き出しは出さない。
+
+- **対象**: 2 層と同じ分け方（`is_repo_effectively_current`）で、稼働中の全 lane と `Paused` の Repo。World は出さない。
+  起動中で lane がまだ届いていない Repo は `起動中` として出す
+- **照合と順位**は `⌘K` と共有する（`collect_candidates_by` / `filter_switcher_candidates`）。Repo の表示名と slug、
+  lane 名、session 名、`#1`〜`#8`、branch などに当たる
+- **見分け**: 起動していない Repo は、消灯した dot・控えめな文字色・`Paused` のバッジ。0 件なら
+  「一致する Lane / Repo がありません」
+- **キー**（検索欄にフォーカスがある間。変換中は無効）: `↑` / `↓`・`Ctrl+P` / `Ctrl+N` で候補を移り、`Enter` で確定、
+  `Esc` で検索を消してフォーカスを外す（選択は変えない）
+- **確定**（クリックか `Enter`）: 検索を消して一覧へ戻り、稼働中の lane なら移る。`Paused` なら
+  `resume_repo_and_focus` で起こし、lane が届き次第移る。移った行は縦中央へ寄せる（下の「中央へ寄せる」）
+
 ## 並び — `#1–#8` 固定 → 状況 → 熱量
 
 Repo 単位（Lead と sub-lane は一体）で並べる（`live_band_of` → `order_live_repos`）。
@@ -70,6 +89,10 @@ Repo の中は Lead → sub-lane（名前順）。
 - **視界外だけ寄せる**: 選択が別の lane へ移ったら、次のコマで**選択中の行そのもの**の位置（`selected_row_probe`）を測り、
   その行の 1 行目が見えていなければ寄せる（`reveal_scroll_offset`）。sub-lane の多い Repo の下の方の行でも届く。
   最初の描画では寄せない。測れないまま 8 コマ続いたら諦める
+- **中央へ寄せる**: インライン検索から選んだ時だけは、見えていても行を縦中央へ置く（`center_scroll_offset`、
+  `RevealAlign::Center`）。上端・下端ではスクロールできる範囲に収め、viewport より高い行は上端を合わせる。
+  選択の反映は後のコマになりうるので、選んだ address を控え（`processings_center_target`）、選択中になったコマで
+  予約する。検索中は一覧を描かず行を測れないので、寄せる処理は一覧へ戻るまで待つ
 
 ## 行 — 選択中の 1 lane だけ詳しく
 
@@ -537,7 +560,7 @@ live lane が無いピン先・切替先はアドレス末尾の lane 名で決�
 
 ## 検証
 
-calculation は `lanes_atlases.rs` / `lanes_layers.rs` / `lanes_tree.rs` / `lanes_panel.rs` / `actions_panel.rs` / `session_state.rs` / `lane_switcher.rs` の単体テスト。
+calculation は `lanes_atlases.rs` / `lanes_layers.rs` / `lanes_tree.rs` / `lanes_panel.rs` / `actions_panel.rs` / `session_state.rs` / `lane_switcher.rs` / `lanes_search.rs` の単体テスト。
 WKWebView ではなく GPUI の描画なので、実機での見た目（行の密度・席替え・ホバー凍結・ポップオーバー）は別途確認する。
 
 ## Status log
@@ -570,3 +593,5 @@ WKWebView ではなく GPUI の描画なので、実機での見た目（行の�
   GPUI 実機での見た目は未確認
 - 2026-12-24: `#1–#8` を帯より優先して先頭に固定し、sub-lane が見えている Repo は見出し行 + Lead の子行に分けた
   （mem_1CiLSGWs3H64X3p1DbBTeM）。GPUI 実機での見た目は未確認
+- 2026-12-26: ヘッダーを `Lanes [検索] [+]` の 1 行にし、一覧をその場で絞り込むインライン検索と、選んだ行を中央へ寄せる
+  スクロールを追加（mem_1CiPtTCLubL1pkEd6G98mR）。GPUI 実機での見た目は未確認

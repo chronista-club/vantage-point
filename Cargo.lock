@@ -1933,8 +1933,8 @@ dependencies = [
 
 [[package]]
 name = "creo-ui"
-version = "0.12.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+version = "0.15.0"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=41bfee3f63af6103a7af2227d11d22fae5f976b3#41bfee3f63af6103a7af2227d11d22fae5f976b3"
 dependencies = [
  "kdl",
 ]
@@ -1942,7 +1942,7 @@ dependencies = [
 [[package]]
 name = "creo-ui-gpui"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=41bfee3f63af6103a7af2227d11d22fae5f976b3#41bfee3f63af6103a7af2227d11d22fae5f976b3"
 dependencies = [
  "async-channel",
  "creo-ui",
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "creo-ui-inspector"
 version = "0.1.0"
-source = "git+https://github.com/chronista-club/creo-ui.git?rev=43b00c827a2cb615bf077ce7e15daf83d0cb9f6d#43b00c827a2cb615bf077ce7e15daf83d0cb9f6d"
+source = "git+https://github.com/chronista-club/creo-ui.git?rev=41bfee3f63af6103a7af2227d11d22fae5f976b3#41bfee3f63af6103a7af2227d11d22fae5f976b3"
 dependencies = [
  "anyhow",
  "creo-ui",
@@ -11578,7 +11578,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vantage-point"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "agent-chat-acp",
  "agent-chat-host",
@@ -11673,7 +11673,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vp-app"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -11718,6 +11718,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "uuid",
  "vp-bokka",
  "vp-chains",
  "vp-local-urls",
@@ -11731,8 +11732,9 @@ dependencies = [
 
 [[package]]
 name = "vp-bokka"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
+ "async-channel",
  "axum",
  "chrono",
  "club-kdl",
@@ -11749,13 +11751,14 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "vp-paths",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "vp-chains"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "club-kdl",
  "club-nostos",
@@ -11772,7 +11775,7 @@ dependencies = [
 
 [[package]]
 name = "vp-cli"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -11789,7 +11792,7 @@ dependencies = [
 
 [[package]]
 name = "vp-local-urls"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -11800,7 +11803,7 @@ dependencies = [
 
 [[package]]
 name = "vp-midi-script"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "mlua",
  "serde",
@@ -11812,7 +11815,7 @@ dependencies = [
 
 [[package]]
 name = "vp-paths"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "club-kdl",
  "dirs",
@@ -11824,7 +11827,7 @@ dependencies = [
 
 [[package]]
 name = "vpw"
-version = "0.115.0"
+version = "0.116.0"
 dependencies = [
  "dunce",
  "tempfile",

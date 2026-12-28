@@ -1,7 +1,8 @@
 //! ローカル SLM / Embedding を使ったセッションタイトルの裏監視・自動命名・フェーズ追従更新。
 //!
-//! - 完全ローカル保証: 接続先は loopback（`127.0.0.1` / `localhost` / `::1`）のみ許可し、
-//!   プロキシと HTTP リダイレクトも無効化してクラウドへの会話漏洩を構造的に防ぐ。
+//! - 既定は完全ローカル: 推論の接続先は loopback（`127.0.0.1` / `localhost` / `::1`）のみ許可し、
+//!   プロキシと HTTP リダイレクトも無効化する。会話が外へ出るのは、`bokka.kdl` で命名の頭脳に
+//!   クラウドを選んだ時だけ（[`brain`]）。
 //! - Manual 保護: `TitleOrigin::Manual`（および `title_origin: None` の旧 JSON タイトル）は
 //!   推論前チェックと `session_registry::set_auto_title_in` のロック内再確認の二重防壁で保護する。
 
@@ -18,9 +19,11 @@ use tokio_util::sync::CancellationToken;
 use crate::conversation::{ClaudeConfigHandle, ConversationEvent};
 use crate::lane::session_registry::{self, SessionKey, TitleOrigin};
 
+mod brain;
+
 pub(crate) const DEFAULT_INFER_BASE_URL: &str = "http://127.0.0.1:1234";
-/// 自動タイトルの表示幅上限（ASCII = 1、非 ASCII = 2。日本語のみ 18 文字相当、英単語混じりでも途中で切れにくくする）。
-pub(crate) const MAX_AUTO_TITLE_DISPLAY_WIDTH: usize = 36;
+/// 自動タイトルの表示幅上限（ASCII = 1、非 ASCII = 2。日本語のみ 22 文字相当、英単語混じりでも途中で切れにくくする）。
+pub(crate) const MAX_AUTO_TITLE_DISPLAY_WIDTH: usize = 44;
 
 pub(crate) const MODELS_TIMEOUT: Duration = Duration::from_millis(1500);
 pub(crate) const EMBEDDINGS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -33,9 +36,12 @@ const MAX_PENDING_ASSISTANT_CHARS: usize = 1600;
 const MAX_PENDING_USER_ITEMS: usize = 4;
 
 const SYSTEM_PROMPT: &str = "\
-あなたは開発セッションのタイトルを付けるアシスタントです。\
-与えられた会話内容から、現在の作業テーマを表す15文字前後・体言止めの自然な日本語タイトルを1行だけ出力してください。\
-括弧・引用符・バッククォート・Markdown装飾・句点・説明文・思考過程は出力せず、タイトル文字列のみを返してください。";
+会話の作業対象と作業内容を、簡潔な日本語の体言止めで表してください。\n\
+タイトル本文を1行だけ出力してください。\n\
+例:\n\
+右レールのショートカット追加\n\
+Codex 起動時エラーの調査\n\
+agent@machine 別名受理の実装\n";
 
 /// 1 回目が英語だけだった時の補強指示（日本語必須ガード）。
 const JAPANESE_REINFORCEMENT: &str = "\
@@ -177,6 +183,14 @@ pub(crate) trait LocalTitleInfer: Send + Sync {
             .ok_or_else(|| "推論先から使えるタイトルが返りませんでした".to_string())
     }
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>>;
+    /// 次の命名に使う頭脳。クラウドは失敗を再送せず、航跡にも送信先を出す。
+    fn brain(&self) -> vp_bokka::SessionNamingBrain {
+        vp_bokka::SessionNamingBrain::Local
+    }
+    /// 命名 1 回分の頭脳と締め切りを固定した推論器。固定する必要が無ければ `None`。
+    fn pin(&self) -> Option<Arc<dyn LocalTitleInfer>> {
+        None
+    }
 }
 
 struct ValidatedHttpEndpoint {
@@ -543,9 +557,9 @@ pub(crate) fn build_title_user_prompt(
     strict_japanese: bool,
 ) -> String {
     let ask = if strict_japanese {
-        "15文字以内・体言止めの日本語タイトル（必ず日本語を含める）:"
+        "作業対象と作業内容が伝わる簡潔な体言止めのタイトル（必ず日本語を含める）:"
     } else {
-        "15文字以内・体言止めの日本語タイトル:"
+        "作業対象と作業内容が伝わる簡潔な体言止めの日本語タイトル:"
     };
     match current_title {
         Some(cur) if !cur.trim().is_empty() => {
@@ -594,6 +608,8 @@ pub(crate) async fn generate_japanese_title_diag(
     {
         Ok(first) if contains_japanese(&first) => return Ok(first),
         Ok(first) => format!("日本語を含まない応答: {}", truncate_for_log(&first, 80)),
+        // クラウドの失敗（未ログイン・期限切れ等）は、同じ会話を送り直さない。
+        Err(e) if infer.brain().is_cloud() => return Err(e),
         Err(e) => e,
     };
     match infer
@@ -768,6 +784,26 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
         if s == before {
             break;
         }
+    }
+
+    // クランプで隠れる前に自己紹介文と壊れた接頭辞を除外する。
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact = compact.to_ascii_lowercase();
+    if ["aiアシスタント", "このai", "アシスタントです"]
+        .iter()
+        .any(|phrase| compact.contains(phrase))
+    {
+        return None;
+    }
+    // 英単語・識別子・ファイル名は残し、短い ASCII トークン中の comma / semicolon に限定する。
+    if let Some((prefix, _)) = s.split_once(':')
+        && (3..=16).contains(&prefix.len())
+        && prefix.contains([',', ';'])
+        && prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b",.;_-".contains(&c))
+    {
+        return None;
     }
 
     let normalized = session_registry::normalize_session_title(Some(&s))?;
@@ -1088,7 +1124,7 @@ fn is_spec_meta_line(line: &str) -> bool {
 }
 
 /// SLM を待たずに付ける種タイトル（calculation）。task_spec の最初の「日本語を含む本文の行」を
-/// 15 文字に詰める。`## 目的` のような見出しや、メタ行・コードは飛ばす。日本語が無ければ `None`。
+/// `MAX_AUTO_TITLE_DISPLAY_WIDTH` に詰める。`## 目的` のような見出しや、メタ行・コードは飛ばす。日本語が無ければ `None`。
 pub(crate) fn heuristic_seed_title(seed: &str) -> Option<String> {
     let mut in_code = false;
     for raw in seed.lines() {
@@ -1269,7 +1305,7 @@ impl Drop for InFlightGuard {
 /// `session:title` Chain の 3 phase（R-Peek Chains / Bottom Edge に航跡として出る）。
 pub(crate) const TITLE_CHAIN_ID: &str = "session:title";
 pub(crate) const TITLE_CHAIN_PHASES: [&str; 3] =
-    ["Collect Context", "Local SLM (JA)", "Apply Title"];
+    ["Collect Context", "Generate Title (JA)", "Apply Title"];
 /// 1 回の命名は数秒で終わる。止まった run を長く Running に残さない。
 const TITLE_CHAIN_LEASE_SECS: u64 = 120;
 
@@ -1398,8 +1434,11 @@ impl SessionTitleHandle {
         let config = WatcherConfig::from_env();
         let enabled = config.enabled
             && (config.follow_resident || validate_loopback_base_url(&config.base_url).is_some());
-        let infer: Arc<dyn LocalTitleInfer> = Arc::new(LocalHttpInferClient::new(config));
         let roles_path = vp_bokka::BokkaEnv::from_env().ok().map(|e| e.config_path);
+        let infer: Arc<dyn LocalTitleInfer> = Arc::new(brain::BrainSwitchingInfer::new(
+            Arc::new(LocalHttpInferClient::new(config)),
+            roles_path.clone(),
+        ));
         Self::with_components(target, WatcherPolicy::default(), infer, on_updated, enabled)
             .with_roles_path(roles_path)
             .with_chain_store(Some(vp_chains::ChainStore::from_env()))
@@ -1452,6 +1491,11 @@ impl SessionTitleHandle {
         }
     }
 
+    /// 次の命名に使う頭脳。
+    pub(crate) fn naming_brain(&self) -> vp_bokka::SessionNamingBrain {
+        self.infer.brain()
+    }
+
     fn roles(&self) -> vp_bokka::RoleStates {
         self.roles_path
             .as_deref()
@@ -1479,7 +1523,7 @@ impl SessionTitleHandle {
         TitleTrace::begin(store, &self.trace_root(), &label, &note)
     }
 
-    /// 背景の自動命名（初回命名 / 話題変化・ブランチの段の変化 / handoff の種まき）で SLM が答えられなかった時の畳み方。
+    /// 背景の自動命名（初回命名 / 話題変化・ブランチの段の変化 / handoff の種まき）で頭脳が答えられなかった時の畳み方。
     /// 既存タイトルを維持し、理由だけ chain ログに残して成功終了する
     /// （`Failed` にすると bottom direct に赤く居座り、ユーザーの作業ノイズになる）。
     fn skip_quietly(&self, trace: Option<TitleTrace>, why: &str) {
@@ -1492,18 +1536,28 @@ impl SessionTitleHandle {
         }
     }
 
-    /// 航跡付きで日本語タイトルを生成する（Collect Context → Local SLM (JA)）。
+    /// 航跡付きで日本語タイトルを生成する（Collect Context → Generate Title (JA)）。
     async fn generate_traced(
         &self,
         trace: Option<&TitleTrace>,
         snapshot: &CompletedTurnSnapshot,
         current_title: Option<&str>,
     ) -> Result<String, String> {
+        // ログ・送信・再試行が同じ頭脳を見るよう、開始時に 1 回だけ決める。
+        let pinned = self.infer.pin();
+        let infer = pinned.as_deref().unwrap_or(self.infer.as_ref());
         if let Some(t) = trace {
-            t.step("ローカル SLM に日本語タイトルを問い合わせます");
+            let brain = infer.brain();
+            if brain.is_cloud() {
+                t.step(&format!(
+                    "クラウドの {} に会話の断片を送って日本語タイトルを問い合わせます（外部送信あり）",
+                    brain.label()
+                ));
+            } else {
+                t.step("ローカル SLM に日本語タイトルを問い合わせます");
+            }
         }
-        generate_japanese_title_diag(self.infer.as_ref(), &snapshot.window_text, current_title)
-            .await
+        generate_japanese_title_diag(infer, &snapshot.window_text, current_title).await
     }
 
     /// engine drop / lane remove / reset 時に進行中の裏推論を中断し、
@@ -1722,7 +1776,7 @@ impl SessionTitleHandle {
             Ok(title) => title,
             Err(why) => {
                 let reason = format!(
-                    "ローカル SLM から日本語タイトルを得られません: {why}（vp bokka status で推論先を確認）"
+                    "日本語タイトルを得られません: {why}（vp bokka status で推論先と頭脳を確認）"
                 );
                 if quiet_on_infer_failure {
                     self.skip_quietly(trace, &why);
@@ -2247,7 +2301,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_generated_title_strips_think_quotes_punctuation_and_clamps_to_15_chars() {
+    fn sanitize_generated_title_strips_think_quotes_punctuation_and_clamps_to_display_width() {
         assert_eq!(
             sanitize_generated_title(
                 "<think>まず考える\n長い思考</think>\n「セッション自動命名の実装。」"
@@ -2870,6 +2924,76 @@ mod tests {
     }
 
     #[test]
+    fn title_quality_preserves_development_titles() {
+        for title in [
+            "creo-ui PR #298 追従",
+            "Codex: 起動時エラー調査",
+            "PR #1526 レビュー",
+            "debug.log ローテ化",
+            "agent@machine 別名受理",
+        ] {
+            assert_eq!(sanitize_generated_title(title).as_deref(), Some(title));
+        }
+    }
+
+    #[test]
+    fn title_quality_rejects_meta_sentences() {
+        for title in [
+            "rccn,n0m: このAIはAIアシスタント",
+            "AIアシスタントです",
+            "このAIは作業を支援します",
+            "開発を手伝うアシスタントです",
+            "AI アシスタントです",
+        ] {
+            assert_eq!(sanitize_generated_title(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn title_quality_rejects_corrupt_prefixes() {
+        for title in ["rccn,n0m: 起動時エラー調査", "abc;123: 起動時エラー調査"] {
+            assert_eq!(sanitize_generated_title(title), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn title_quality_allows_44_columns_and_clamps_overflow() {
+        let title = "あ".repeat(22);
+        assert_eq!(
+            sanitize_generated_title(&title).as_deref(),
+            Some(title.as_str())
+        );
+        assert_eq!(
+            sanitize_generated_title(&"あ".repeat(23)).as_deref(),
+            Some(title.as_str())
+        );
+        let mixed = format!("Codex {}", "あ".repeat(19));
+        assert_eq!(
+            sanitize_generated_title(&mixed).as_deref(),
+            Some(mixed.as_str())
+        );
+    }
+
+    #[test]
+    fn title_quality_prompt_uses_examples_without_15_character_limit() {
+        for prompt in [
+            SYSTEM_PROMPT.to_string(),
+            build_title_user_prompt("会話", None, false),
+            build_title_user_prompt("会話", None, true),
+        ] {
+            assert!(!prompt.contains("15文字"), "{prompt}");
+        }
+        for example in [
+            "右レールのショートカット追加",
+            "Codex 起動時エラーの調査",
+            "agent@machine 別名受理の実装",
+        ] {
+            assert!(SYSTEM_PROMPT.contains(example));
+        }
+        assert!(!SYSTEM_PROMPT.contains("アシスタント"));
+    }
+
+    #[test]
     fn strict_prompt_asks_for_japanese_explicitly() {
         let normal = build_title_user_prompt("会話", Some("旧名"), false);
         let strict = build_title_user_prompt("会話", None, true);
@@ -3044,7 +3168,7 @@ mod tests {
             sanitize_generated_title("`World Agent` と **Bokka Base** の画面設計").as_deref(),
             Some("World Agent と Bokka Base の画面設計")
         );
-        // 表示幅上限（36）を超える場合は助詞・空白の手前で自然に切る。
+        // 表示幅上限を超える場合は助詞・空白の手前で自然に切る。
         assert_eq!(
             sanitize_generated_title(
                 "`World Agent` と `Bokka Base` のセッション切り替え機能の設計と実装"

@@ -1117,7 +1117,12 @@ fn render_node<V: 'static>(
                             .child(entity),
                     );
                 }
-                table = table.child(head_row);
+                let (top, bottom) = md_table_row_radii(true, rows.is_empty());
+                table = table.child(
+                    head_row
+                        .rounded_t(logical_px(top))
+                        .rounded_b(logical_px(bottom)),
+                );
             }
 
             for (r_idx, row) in rows.iter().enumerate() {
@@ -1157,6 +1162,11 @@ fn render_node<V: 'static>(
                             .child(entity),
                     );
                 }
+                let (top, bottom) =
+                    md_table_row_radii(headers.is_empty() && r_idx == 0, r_idx + 1 == rows.len());
+                let body_row = body_row
+                    .rounded_t(logical_px(top))
+                    .rounded_b(logical_px(bottom));
                 table = table.child(body_row);
             }
 
@@ -1186,6 +1196,7 @@ fn render_node<V: 'static>(
                 .px(logical_px(tokens::SPACING_S))
                 .py(logical_px(4.0))
                 .bg(to_rgba(theme.surface_bg_emphasis))
+                .rounded_t(logical_px(tokens::RADIUS_S - 1.0))
                 .border_b_1()
                 .border_color(to_rgba(theme.surface_border_subtle))
                 .flex()
@@ -1276,9 +1287,26 @@ fn render_memory_chips(refs: &[String]) -> AnyElement {
     row.into_any_element()
 }
 
+/// 表の行の地に付ける角丸 `(上, 下)`。表の枠は `RADIUS_S` だが、gpui の切り抜きは矩形なので、
+/// 隅に接する行は枠の内縁の半径で自分の地を丸める。
+fn md_table_row_radii(is_first: bool, is_last: bool) -> (f32, f32) {
+    let inner = tokens::RADIUS_S - 1.0;
+    let radius = |edge: bool| if edge { inner } else { 0.0 };
+    (radius(is_first), radius(is_last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_table_rows_touching_the_border_get_the_inner_radius() {
+        let inner = tokens::RADIUS_S - 1.0;
+        assert_eq!(md_table_row_radii(true, false), (inner, 0.0));
+        assert_eq!(md_table_row_radii(false, false), (0.0, 0.0));
+        assert_eq!(md_table_row_radii(false, true), (0.0, inner));
+        assert_eq!(md_table_row_radii(true, true), (inner, inner));
+    }
 
     #[test]
     fn loose_ordered_list_and_nested_children_preserve_numbering() {

@@ -4,9 +4,11 @@ pub mod actions_panel;
 mod activity;
 pub mod agent_skills;
 pub mod ambient_path;
+pub mod board_kanban;
 pub mod board_pane;
 pub mod bokka_bot;
 pub mod bokka_chat;
+pub mod bokka_companion;
 pub mod bokka_lab;
 pub mod bokka_models;
 pub mod bokka_recall;
@@ -14,12 +16,14 @@ pub mod buffer;
 pub mod code_highlight;
 pub mod devices_panel;
 pub mod editor_host;
+mod engine_profiles_card;
 pub mod lane_hud;
 pub mod lane_rack;
 pub mod lane_switcher;
 pub mod lanes_atlases;
 pub mod lanes_layers;
 pub mod lanes_panel;
+pub mod lanes_search;
 pub mod lanes_tree;
 pub mod lrail;
 pub mod midi_navigation;
@@ -82,6 +86,14 @@ actions!(
         ToggleRrail,
         FocusPrevRrailTool,
         FocusNextRrailTool,
+        ToggleRrailPrs,
+        ToggleRrailCode,
+        ToggleRrailSkills,
+        ToggleRrailSubagents,
+        ToggleRrailChains,
+        ToggleRrailLogs,
+        ToggleRrailInspector,
+        ToggleRrailPlugins,
         ToggleBoard,
         OpenInTerminal,
         ToggleLaneSummary,
@@ -211,23 +223,34 @@ fn rebind_shifted_pin_keys(cx: &mut App, is_jis: bool) {
     ));
 }
 
-/// Build keybindings scoped to the open Lane Switcher overlay (`"LaneSwitcher"` key context).
-/// Registered after `cx.init_creo_ui()`: binding `"enter"` for both `"LaneSwitcher"` and
-/// `"LaneSwitcher > CreoInput"` ensures `SwitcherConfirm` wins at `CreoInput`'s descendant depth
-/// ahead of `creo_input::Submit` (single confirmation path, zero double-fire, full editing & IME
-/// guard intact).
+/// `⌘K` の overlay（`"LaneSwitcher"`）と、Lanes サイドバーのインライン検索欄（`"LanesSearch"`）のキー割り当て。
+/// `cx.init_creo_ui()` の後に登録する。`"enter"` は context 自身と `"<context> > CreoInput"` の両方に
+/// 割り当て、`CreoInput` の深さでも `SwitcherConfirm` が `creo_input::Submit` より先に当たるようにする
+/// （確定は 1 経路だけで、文字の編集と変換中のガードはそのまま）。
 fn switcher_context_keybindings() -> Vec<KeyBinding> {
-    const SWITCHER_CTX: &str = lane_switcher::LANE_SWITCHER_KEY_CONTEXT;
-    const SWITCHER_INPUT_CTX: &str = "LaneSwitcher > CreoInput";
-    vec![
-        KeyBinding::new("up", SwitcherUp, Some(SWITCHER_CTX)),
-        KeyBinding::new("ctrl-p", SwitcherUp, Some(SWITCHER_CTX)),
-        KeyBinding::new("down", SwitcherDown, Some(SWITCHER_CTX)),
-        KeyBinding::new("ctrl-n", SwitcherDown, Some(SWITCHER_CTX)),
-        KeyBinding::new("enter", SwitcherConfirm, Some(SWITCHER_CTX)),
-        KeyBinding::new("enter", SwitcherConfirm, Some(SWITCHER_INPUT_CTX)),
-        KeyBinding::new("escape", SwitcherCancel, Some(SWITCHER_CTX)),
+    [
+        (
+            lane_switcher::LANE_SWITCHER_KEY_CONTEXT,
+            "LaneSwitcher > CreoInput",
+        ),
+        (
+            lanes_search::LANES_SEARCH_KEY_CONTEXT,
+            "LanesSearch > CreoInput",
+        ),
     ]
+    .into_iter()
+    .flat_map(|(ctx, input_ctx)| {
+        [
+            KeyBinding::new("up", SwitcherUp, Some(ctx)),
+            KeyBinding::new("ctrl-p", SwitcherUp, Some(ctx)),
+            KeyBinding::new("down", SwitcherDown, Some(ctx)),
+            KeyBinding::new("ctrl-n", SwitcherDown, Some(ctx)),
+            KeyBinding::new("enter", SwitcherConfirm, Some(ctx)),
+            KeyBinding::new("enter", SwitcherConfirm, Some(input_ctx)),
+            KeyBinding::new("escape", SwitcherCancel, Some(ctx)),
+        ]
+    })
+    .collect()
 }
 
 fn section_keybindings(is_macos: bool) -> Vec<KeyBinding> {
@@ -298,6 +321,29 @@ fn rrail_focus_keybindings(is_macos: bool) -> Vec<KeyBinding> {
     }
 }
 
+/// R-Peek の各タブのショートカット。鍵は `RrailTab::shortcut_keystroke` が正本。
+/// Windows / Linux は Terminal に渡す。
+fn rrail_tab_keybindings(is_macos: bool) -> Vec<KeyBinding> {
+    use rrail::RrailTab;
+    let ctx = (!is_macos).then_some(NOT_TERMINAL_PANE_CONTEXT);
+    RrailTab::ALL
+        .into_iter()
+        .map(|tab| {
+            let key = tab.shortcut_keystroke(is_macos);
+            match tab {
+                RrailTab::Prs => KeyBinding::new(key, ToggleRrailPrs, ctx),
+                RrailTab::Code => KeyBinding::new(key, ToggleRrailCode, ctx),
+                RrailTab::Skills => KeyBinding::new(key, ToggleRrailSkills, ctx),
+                RrailTab::Subagents => KeyBinding::new(key, ToggleRrailSubagents, ctx),
+                RrailTab::Chains => KeyBinding::new(key, ToggleRrailChains, ctx),
+                RrailTab::Logs => KeyBinding::new(key, ToggleRrailLogs, ctx),
+                RrailTab::Inspector => KeyBinding::new(key, ToggleRrailInspector, ctx),
+                RrailTab::Plugins => KeyBinding::new(key, ToggleRrailPlugins, ctx),
+            }
+        })
+        .collect()
+}
+
 /// Center 右上ヘッダの Board / Open in Terminal / Lane Summary のショートカット。
 /// 鍵と案内の文字は `workspace::HeaderShortcut` が正本（ヘッダの表示とずれない）。
 /// 非 macOS の新設 2 つは TerminalPane 内では奪わない（`ctrl-shift-b` は既存どおりどこでも効く）。
@@ -332,7 +378,7 @@ fn promote_lead_keybindings(is_macos: bool) -> Vec<KeyBinding> {
 }
 
 /// Register top-level GPUI keyboard shortcuts (`Cmd+Q`, `Cmd+[`, `Cmd+]`, `Cmd+Shift+B/T/O`, `Cmd+D`,
-/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Cmd+Shift+L/M/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
+/// `Cmd+Shift+P`, `Cmd+K` / `Cmd+S`, `Option+Cmd+P/E/S/A/C/L/I/U`, `Cmd+Shift+L/M/A/D`, `Cmd+,`, `Cmd+1..8`, `Ctrl+Cmd+1..8`)
 /// and native macOS menus.
 pub fn bind_shell_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
@@ -473,6 +519,7 @@ pub fn bind_shell_keys(cx: &mut App) {
     cx.bind_keys(section_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(promote_lead_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(rrail_focus_keybindings(cfg!(target_os = "macos")));
+    cx.bind_keys(rrail_tab_keybindings(cfg!(target_os = "macos")));
     cx.bind_keys(switcher_context_keybindings());
     buffer::bind_rich_text_keys(cx);
 
@@ -631,6 +678,7 @@ pub struct VpShell {
     pub(crate) world_panel: world_panel::WorldPanelState,
     pub(crate) world_center: world_center::WorldCenterState,
     pub(crate) bokka_chat: bokka_chat::BokkaChatState,
+    pub(crate) bokka_companions: bokka_companion::BokkaCompanionsState,
     pub(crate) bokka_lab: bokka_lab::BokkaLabState,
     pub(crate) bokka_models: bokka_models::BokkaModelsState,
     pub(crate) installed_fonts: Vec<String>,
@@ -747,6 +795,7 @@ impl VpShell {
             .detach();
         let settings_panel = settings_panel::SettingsPanelState::new(cx);
         let bokka_chat = bokka_chat::BokkaChatState::new(cx);
+        let bokka_companions = bokka_companion::BokkaCompanionsState::new(cx);
         let bokka_lab = bokka_lab::BokkaLabState::new(cx);
         let bokka_models = bokka_models::BokkaModelsState::new(cx);
 
@@ -874,6 +923,7 @@ impl VpShell {
             world_panel: world_panel::WorldPanelState::default(),
             world_center: world_center::WorldCenterState::default(),
             bokka_chat,
+            bokka_companions,
             bokka_lab,
             bokka_models,
             installed_fonts,
@@ -1152,6 +1202,9 @@ impl VpShell {
         self.actions_panel.scoped_repo_notice = None;
         self.settings_panel.confirm_daemon_restart = false;
         self.bokka_models.core.cancel_rm();
+        if next == NavSection::World {
+            self.sync_companions(cx);
+        }
         if prev == NavSection::Devices && next != NavSection::Devices {
             self.devices_panel.pending_takeover = None;
             self.send_sidebar_ipc(r#"{"t":"devices:close"}"#);
@@ -2196,6 +2249,30 @@ impl Render for VpShell {
             .on_action(cx.listener(Self::on_toggle_rrail))
             .on_action(cx.listener(Self::on_focus_prev_rrail_tool))
             .on_action(cx.listener(Self::on_focus_next_rrail_tool))
+            .on_action(cx.listener(|shell, _: &ToggleRrailPrs, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Prs, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailCode, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Code, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailSkills, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Skills, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailSubagents, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Subagents, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailChains, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Chains, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailLogs, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Logs, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailInspector, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Inspector, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleRrailPlugins, _win, cx| {
+                shell.press_rrail_tab_shortcut(rrail::RrailTab::Plugins, cx);
+            }))
             .on_action(cx.listener(Self::on_toggle_board))
             .on_action(cx.listener(Self::on_open_in_terminal))
             .on_action(cx.listener(Self::on_toggle_lane_summary))
@@ -2947,10 +3024,7 @@ mod tests {
         keymap.add_bindings(switcher_context_keybindings());
 
         let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
-        let switcher_ctx =
-            gpui::KeyContext::parse(lane_switcher::LANE_SWITCHER_KEY_CONTEXT).expect("switcher");
         let input_ctx = gpui::KeyContext::parse(CREO_INPUT_KEY_CONTEXT).expect("CreoInput");
-        let stack = [shell_ctx.clone(), switcher_ctx, input_ctx.clone()];
 
         let first_action = |key: &'static str, ctx: &[gpui::KeyContext]| -> Option<&'static str> {
             let ks = gpui::Keystroke::parse(key).expect("valid keystroke");
@@ -2958,36 +3032,44 @@ mod tests {
             matched.first().map(|b| b.action().name())
         };
 
-        assert_eq!(
-            first_action("up", &stack),
-            Some(gpui::Action::name(&SwitcherUp))
-        );
-        assert_eq!(
-            first_action("ctrl-p", &stack),
-            Some(gpui::Action::name(&SwitcherUp))
-        );
-        assert_eq!(
-            first_action("down", &stack),
-            Some(gpui::Action::name(&SwitcherDown))
-        );
-        assert_eq!(
-            first_action("ctrl-n", &stack),
-            Some(gpui::Action::name(&SwitcherDown))
-        );
-        assert_eq!(
-            first_action("enter", &stack),
-            Some(gpui::Action::name(&SwitcherConfirm))
-        );
-        assert_eq!(
-            first_action("escape", &stack),
-            Some(gpui::Action::name(&SwitcherCancel))
-        );
-        assert_eq!(
-            first_action("backspace", &stack),
-            Some(gpui::Action::name(&CreoInputBackspace))
-        );
+        // `⌘K` と、Lanes サイドバーのインライン検索は同じキーで動く
+        for ctx in [
+            lane_switcher::LANE_SWITCHER_KEY_CONTEXT,
+            lanes_search::LANES_SEARCH_KEY_CONTEXT,
+        ] {
+            let search_ctx = gpui::KeyContext::parse(ctx).expect("search ctx");
+            let stack = [shell_ctx.clone(), search_ctx, input_ctx.clone()];
+            assert_eq!(
+                first_action("up", &stack),
+                Some(gpui::Action::name(&SwitcherUp))
+            );
+            assert_eq!(
+                first_action("ctrl-p", &stack),
+                Some(gpui::Action::name(&SwitcherUp))
+            );
+            assert_eq!(
+                first_action("down", &stack),
+                Some(gpui::Action::name(&SwitcherDown))
+            );
+            assert_eq!(
+                first_action("ctrl-n", &stack),
+                Some(gpui::Action::name(&SwitcherDown))
+            );
+            assert_eq!(
+                first_action("enter", &stack),
+                Some(gpui::Action::name(&SwitcherConfirm))
+            );
+            assert_eq!(
+                first_action("escape", &stack),
+                Some(gpui::Action::name(&SwitcherCancel))
+            );
+            assert_eq!(
+                first_action("backspace", &stack),
+                Some(gpui::Action::name(&CreoInputBackspace))
+            );
+        }
 
-        // Outside `LaneSwitcher`, `CreoInput` keeps its normal `Submit` binding on Enter.
+        // どちらの context の外でも、`CreoInput` の Enter は通常の `Submit` のまま。
         let outside_stack = [shell_ctx, input_ctx];
         assert_eq!(
             first_action("enter", &outside_stack),
@@ -3369,6 +3451,59 @@ mod tests {
             ctrl_matched.is_empty(),
             "ctrl-shift-p must remain unbound on non-macOS"
         );
+    }
+
+    #[test]
+    fn rrail_tab_keybindings_resolve_uniquely_against_all_shell_keys() {
+        let shell_ctx = gpui::KeyContext::parse(SHELL_KEY_CONTEXT).expect("VpShell ctx");
+        let term_ctx =
+            gpui::KeyContext::parse(crate::terminal::TERMINAL_PANE_KEY_CONTEXT).expect("term ctx");
+
+        let action_name = |tab: rrail::RrailTab| {
+            use rrail::RrailTab;
+            match tab {
+                RrailTab::Prs => gpui::Action::name(&ToggleRrailPrs),
+                RrailTab::Code => gpui::Action::name(&ToggleRrailCode),
+                RrailTab::Skills => gpui::Action::name(&ToggleRrailSkills),
+                RrailTab::Subagents => gpui::Action::name(&ToggleRrailSubagents),
+                RrailTab::Chains => gpui::Action::name(&ToggleRrailChains),
+                RrailTab::Logs => gpui::Action::name(&ToggleRrailLogs),
+                RrailTab::Inspector => gpui::Action::name(&ToggleRrailInspector),
+                RrailTab::Plugins => gpui::Action::name(&ToggleRrailPlugins),
+            }
+        };
+
+        for is_macos in [true, false] {
+            let mut keymap = gpui::Keymap::default();
+            keymap.add_bindings(base_shell_bindings_for_test(is_macos));
+            keymap.add_bindings(header_shortcut_keybindings(is_macos));
+            keymap.add_bindings(section_keybindings(is_macos));
+            keymap.add_bindings(promote_lead_keybindings(is_macos));
+            keymap.add_bindings(rrail_focus_keybindings(is_macos));
+            keymap.add_bindings(switcher_context_keybindings());
+            keymap.add_bindings(rrail_tab_keybindings(is_macos));
+
+            for tab in rrail::RrailTab::ALL {
+                let key = tab.shortcut_keystroke(is_macos);
+                let ks = gpui::Keystroke::parse(key).expect("valid rail keystroke");
+                let resolve = |ctx: &[gpui::KeyContext]| -> Vec<&'static str> {
+                    let (matched, _) = keymap.bindings_for_input(std::slice::from_ref(&ks), ctx);
+                    matched.iter().map(|b| b.action().name()).collect()
+                };
+                assert_eq!(
+                    resolve(std::slice::from_ref(&shell_ctx)),
+                    vec![action_name(tab)],
+                    "{key} must resolve uniquely (macos={is_macos})"
+                );
+                // macOS は Terminal 内でも効き、Windows / Linux は Terminal に渡す
+                let in_term = resolve(&[shell_ctx.clone(), term_ctx.clone()]);
+                assert_eq!(
+                    !in_term.is_empty(),
+                    is_macos,
+                    "{key} inside TerminalPane (macos={is_macos})"
+                );
+            }
+        }
     }
 
     #[test]

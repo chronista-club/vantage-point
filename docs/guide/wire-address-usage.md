@@ -412,6 +412,8 @@ A. **見えない** (Phase 4+)。 payload は receiver pubkey で NaCl `crypto_b
 
 ## Machine Agent（`agent@world`）の代表アドレス
 
-`agent@world` は各マシンに組み込みの agent で、UI では **`Machine Agent`** と表示する（旧称 World Agent）。アドレスは表示名に合わせて変えず、`agent@world` / `world/lane/lead` のまま使う。`agent@daemon`、`daemon/lead`、`daemon/lane/lead` と旧 root 名は同じ代表 inbox の別名となる。`daemon/worker` 等の sub 名は別名化しない。
+`agent@world` は各マシンに組み込みの agent で、UI では **`Machine Agent`** と表示する（旧称 World Agent）。アドレスは表示名に合わせて変えず、`agent@world` / `world/lane/lead` のまま使う。`agent@daemon` / `agent@machine` と、それぞれの `/lead`、`/lane/lead`、旧 root 名は同じ代表 inbox の別名となる。`daemon/worker` / `machine/worker` 等の sub 名は別名化しない。
 
-別マシンへは `vp wire send --to agent@mito-mac.local/world --body '依頼内容'`、または `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` を使う。MCP `wire_send` も host 付き宛先で同じ federation routing を使う。返信には受信した ID を `reply_to` に指定する。`--to agent@daemon` でも同じ Machine Agent に届く。FQDN 付きの `agent@<fqdn>/daemon/lane/lead` は host を維持した `agent@<fqdn>/world` に正規化する。詳しい操作は [messaging](messaging.md) の「Machine Agent とマシン間連絡」節を参照。
+別マシンへは `vp wire send --to agent@mito-mac.local/world --body '依頼内容'`、または `vp wire send --node <peer-handle> --to agent@world --body '依頼内容'` を使う。MCP `wire_send` も host 付き宛先で同じ federation routing を使う。返信には受信した ID を `reply_to` に指定する。`--to agent@daemon` / `--to agent@machine` でも同じ Machine Agent に届く。FQDN 付きの `agent@<fqdn>/daemon/lane/lead` / `agent@<fqdn>/machine/lane/lead` は host を維持した `agent@<fqdn>/world` に正規化する。詳しい操作は [messaging](messaging.md) の「Machine Agent とマシン間連絡」節を参照。
+
+Hub Room の target `agent@machine` は在籍マシン全体宛てを意味する。wire のローカル Machine Agent 別名とは別の契約である。

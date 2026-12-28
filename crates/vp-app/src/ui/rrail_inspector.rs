@@ -15,7 +15,7 @@
 //!
 //! 1 ライナーの LNX Select（`[● LNX] [コントローラ ▾] [接続/解除]`）と `InspectRack`
 //! （ROTO ⇄ LPD8、1U 折りたたみ、LPD8 感圧 Pad）は pane が描く。VP は faceplate の役割名 `INSPECT` と
-//! 縦 Peek 用の `2×4` 配置（[`vp_inspect_rack_layout`]）を明示して渡す（上流の既定値も同じだが、VP の語彙と
+//! 幅追従の配置 `Auto`（[`vp_inspect_rack_layout`]）を明示して渡す（上流の既定値も同じだが、VP の語彙と
 //! 配置を上流の既定の変更から切り離すため）。機材ごとの lease（Select で選ぶ・「接続/解除」）は pane が
 //! `GearBridge` へ直接送る。VP の hardware toggle handler に届くのは `[● LNX]` バッジと、bridge が無い時の
 //! ON スイッチだけ。bridge の起動と、終了時の同期解放（`SharedGearShutdownSlot`）は VP 側のまま。
@@ -514,8 +514,9 @@ pub(crate) fn inspect_target_chip(
 }
 
 /// R-Peek に埋め込む `InspectRack`（ROTO ⇄ LPD8）の VP 側の見せ方（calculation）。
-/// faceplate の役割名は VP 語彙の `INSPECT`（上流の既定値と同じ値を、VP の契約として明示する）。R-Peek は縦の Peek（drawer 幅 320〜560px）なので、
-/// ROTO の 8 capsule は `2×4` に畳む（`1×8` は横長・下段の Peek 向け）。
+/// faceplate の役割名は VP 語彙の `INSPECT`（上流の既定値と同じ値を、VP の契約として明示する）。
+/// ノブの列数は上流の `Auto`（実幅が 268px 未満で `4×2`、600px 以上で `1×8`、その間は `2×4`）に任せる。
+/// drawer 幅は 320〜560px なので、今の R-Peek では `2×4` になる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VpInspectRackLayout {
     pub(crate) role_label: &'static str,
@@ -526,7 +527,7 @@ pub(crate) struct VpInspectRackLayout {
 pub(crate) const fn vp_inspect_rack_layout() -> VpInspectRackLayout {
     VpInspectRackLayout {
         role_label: VP_INSPECT_RACK_ROLE,
-        columns: InspectRackColumns::Grid2x4,
+        columns: InspectRackColumns::Auto,
     }
 }
 
@@ -1210,10 +1211,10 @@ mod tests {
     }
 
     #[test]
-    fn inspect_rack_uses_vp_vocabulary_and_vertical_peek_grid() {
+    fn inspect_rack_uses_vp_vocabulary_and_width_adaptive_grid() {
         let layout = vp_inspect_rack_layout();
         assert_eq!(layout.role_label, "INSPECT");
-        assert_eq!(layout.columns, InspectRackColumns::Grid2x4);
+        assert_eq!(layout.columns, InspectRackColumns::Auto);
         assert!(!layout.role_label.to_ascii_lowercase().contains("tune"));
     }
 

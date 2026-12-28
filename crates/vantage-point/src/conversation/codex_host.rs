@@ -19,7 +19,7 @@ mod children;
 #[path = "codex_queue.rs"]
 mod native_queue;
 #[path = "codex_permission_menu.rs"]
-mod permissions;
+pub(crate) mod permissions;
 #[path = "codex_runtime.rs"]
 mod runtime;
 
@@ -123,6 +123,10 @@ impl std::fmt::Display for CodexSelectionRejected {
 impl std::error::Error for CodexSelectionRejected {}
 
 struct RpcInner {
+    /// 新しい thread を始める時の権限。再開した thread は自分の権限を覚えているので使わない。
+    start_mode: Option<String>,
+    /// 新しい thread を始める時の model（effort と組にできた設定は `selection` が持つ）。
+    start_model: Option<String>,
     question_session: CodexQuestionSession,
     event_tx: broadcast::Sender<ConversationEvent>,
     repo: String,
@@ -158,11 +162,13 @@ impl RpcInner {
             error: None,
         }
     }
+    #[track_caller]
     fn fail_startup(&self, message: String) {
         let mut st = self.state.lock().expect("rpc state lock");
         self.fail_startup_locked(&mut st, message);
     }
 
+    #[track_caller]
     fn fail_startup_locked(&self, st: &mut RpcState, message: String) {
         let message = format!("{message}\n送信内容は実行されていません。再送すると再試行します。");
         st.dead = true;
@@ -194,12 +200,23 @@ impl RpcInner {
         }
     }
 
+    #[track_caller]
     fn emit(&self, event: ConversationEvent) {
         let mut st = self.state.lock().expect("rpc state lock");
         self.emit_locked(&mut st, event);
     }
 
+    #[track_caller]
     fn emit_locked(&self, st: &mut RpcState, mut event: ConversationEvent) {
+        if matches!(event, ConversationEvent::Error { .. }) {
+            // 上流の error 本文には会話や秘密が混ざり得る。発行元と状態だけを記録する。
+            tracing::warn!(
+                repo = %self.repo, lane = %self.lane, thread_id = ?st.thread_id,
+                origin = %std::panic::Location::caller(),
+                startup_failed = st.startup_error.is_some(), dead = st.dead,
+                "Codex conversation error emitted"
+            );
+        }
         if let ConversationEvent::CodexHistory {
             thread_id,
             events,
@@ -378,27 +395,38 @@ pub struct CodexAgentHost {
 }
 
 impl CodexAgentHost {
-    pub async fn codex_input(
+    pub fn exited(&self) -> bool {
+        self.inner.state.lock().expect("rpc state lock").dead
+    }
+
+    pub(crate) fn startup_failed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("rpc state lock")
+            .startup_error
+            .is_some()
+    }
+
+    /// 返す future は host を借りない。呼び手は lane の lock を放してから待てる。
+    pub fn codex_input(
         &self,
         thread: &str,
         action: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        if matches!(
-            action["kind"].as_str(),
-            Some("permissions" | "permission_options")
-        ) {
-            return permissions::control(self.inner.clone(), thread.to_owned(), action.clone())
-                .await;
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static {
+        let (inner, thread, action) = (self.inner.clone(), thread.to_owned(), action.clone());
+        async move {
+            match action["kind"].as_str() {
+                Some("permissions" | "permission_options") => {
+                    permissions::control(inner, thread, action).await
+                }
+                Some("mode") => {
+                    let mode = action["mode"].as_str().unwrap_or("").to_owned();
+                    runtime::change_mode(inner, thread, mode).await
+                }
+                _ => native_queue::control(inner, thread, action).await,
+            }
         }
-        if action["kind"] == "mode" {
-            return runtime::change_mode(
-                self.inner.clone(),
-                thread.to_owned(),
-                action["mode"].as_str().unwrap_or("").to_owned(),
-            )
-            .await;
-        }
-        native_queue::control(self.inner.clone(), thread.to_owned(), action.clone()).await
     }
     pub async fn respond_permission(
         &self,
@@ -489,18 +517,21 @@ impl CodexAgentHost {
         let stderr = child.stderr.take();
         let child_pid = child.id();
 
-        let selection =
+        let (settings, start_mode, start_model) =
             crate::lane::session_registry::load(&config.repo, &config.lane_label, "codex")
                 .sessions
                 .into_iter()
                 .find(|entry| entry.key == config.session_key)
-                .and_then(|entry| entry.settings)
-                .and_then(|settings| match settings {
-                    crate::conversation::EngineSettings::Codex(sel) => Some(sel),
-                    _ => None,
-                });
+                .map(|entry| (entry.settings, entry.permission_mode, entry.start_model))
+                .unwrap_or_default();
+        let selection = settings.and_then(|settings| match settings {
+            crate::conversation::EngineSettings::Codex(sel) => Some(sel),
+            _ => None,
+        });
         let (event_tx, _rx) = broadcast::channel::<ConversationEvent>(256);
         let inner = Arc::new(RpcInner {
+            start_mode,
+            start_model,
             event_tx,
             repo: config.repo,
             lane: config.lane,
@@ -852,9 +883,12 @@ fn build_initialized() -> String {
     serde_json::json!({ "method": "initialized", "params": {} }).to_string()
 }
 
-fn build_thread_start(id: i64, cwd: &str) -> String {
-    let mut params = thread_permission_fields();
+fn build_thread_start(id: i64, cwd: &str, mode: Option<&str>, model: Option<&str>) -> String {
+    let mut params = mode.map_or_else(thread_permission_fields, permissions::thread_start_fields);
     params["cwd"] = serde_json::json!(cwd);
+    if let Some(model) = model {
+        params["model"] = serde_json::json!(model);
+    }
     serde_json::json!({ "id": id, "method": "thread/start", "params": params }).to_string()
 }
 
@@ -945,8 +979,9 @@ fn build_image_turn_start(
 }
 
 fn error_message(err: &serde_json::Value) -> String {
-    err.get("message")
+    err.pointer("/error/message")
         .and_then(|v| v.as_str())
+        .or_else(|| err.get("message").and_then(|v| v.as_str()))
         .map(str::to_string)
         .unwrap_or_else(|| err.to_string())
 }
@@ -1017,6 +1052,13 @@ async fn run_reader(
 
     let (stopping, stderr_tail) = {
         let mut st = inner.state.lock().expect("rpc state lock");
+        // initialize / resume の完了前に EOF になっても、受動 demand で起動をループさせない。
+        if !st.stopping && st.thread_id.is_none() && st.startup_error.is_none() {
+            inner.fail_startup_locked(
+                &mut st,
+                "Codex app-server が起動完了前に終了しました。".into(),
+            );
+        }
         st.dead = true;
         st.clear_turn();
         st.interactions.clear();
@@ -1225,6 +1267,11 @@ fn process_notification(
             return true;
         }
         "error" => {
+            if params["willRetry"].as_bool() == Some(true) {
+                tracing::warn!(repo = %inner.repo, lane = %inner.lane, thread_id = ?st.thread_id,
+                    "Codex transient error: app-server will retry");
+                return false;
+            }
             inner.emit_locked(
                 &mut st,
                 ConversationEvent::Error {
@@ -1430,7 +1477,12 @@ async fn handle_response(
                     }
                     None => {
                         let id = st.alloc(ReqKind::ThreadStart);
-                        build_thread_start(id, &inner.cwd)
+                        build_thread_start(
+                            id,
+                            &inner.cwd,
+                            inner.start_mode.as_deref(),
+                            inner.start_model.as_deref(),
+                        )
                     }
                 }
             };
@@ -1441,9 +1493,15 @@ async fn handle_response(
                 let reason = error_message(err);
                 let recovery = if reason.contains("active writer") {
                     "\n同じ会話を開いている Codex Console で処理を完了または中断し、/quit で終了してから再試行してください。更新前の共有 daemon に戻る場合は、Console の shell で codex resume '<元の会話 ID>'（--no-daemon なし）を実行してください。入力は自動再送しません。"
+                } else if reason.contains("no rollout found") {
+                    "\nこの Codex 環境に保存済みの会話が見つかりません。別エンジンの会話 ID、または別環境の履歴の可能性があります。元の環境の履歴を確認するか、新しい Codex session を作成してください。"
                 } else {
                     ""
                 };
+                tracing::warn!(repo = %inner.repo, lane = %inner.lane, thread_id = ?resume_target,
+                    cause = if reason.contains("no rollout found") { "missing_rollout" }
+                        else if reason.contains("active writer") { "active_writer" } else { "resume_rejected" },
+                    "Codex thread/resume failed; saved conversation retained");
                 inner.fail_startup(format!(
                     "Codex の会話を再開できませんでした。元の会話 ID は保持しています: {reason}{recovery}"
                 ));
@@ -1497,7 +1555,16 @@ async fn handle_response(
         }
         ReqKind::ThreadStart => {
             if let Some(err) = error {
-                inner.fail_startup(format!("codex thread/start 失敗: {}", error_message(err)));
+                // 指定より緩い権限で黙って始めない。
+                let hint = inner.start_mode.as_deref().map_or(String::new(), |mode| {
+                    format!(
+                        "\n設定 ＞ 動作 ＞ Agent & Model の Codex の Mode（{mode}）を見直し、新しい session で始めてください。"
+                    )
+                });
+                inner.fail_startup(format!(
+                    "codex thread/start 失敗: {}{hint}",
+                    error_message(err)
+                ));
                 return;
             }
             if let Some(tid) = msg.pointer("/result/thread/id").and_then(|v| v.as_str()) {
@@ -1601,6 +1668,7 @@ async fn handle_response(
                             st.catalog_pages.clear();
                             Vec::new()
                         };
+                        super::engine_profile::observe_codex_models(&st.config.models);
                         st.config.error = result.err().or_else(|| {
                             st.config.selection.as_ref().and_then(|selection| {
                                 super::codex_settings::validate(&st.config.models, selection).err()
@@ -1626,6 +1694,31 @@ async fn handle_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_thread_starts_with_the_chosen_permissions() {
+        let params = |mode| {
+            serde_json::from_str::<serde_json::Value>(&build_thread_start(1, "/w", mode, None))
+                .unwrap()["params"]
+                .clone()
+        };
+        assert_eq!(params(None), serde_json::json!({"cwd": "/w"}));
+        let with_model: serde_json::Value =
+            serde_json::from_str(&build_thread_start(1, "/w", None, Some("gpt-z"))).unwrap();
+        assert_eq!(
+            with_model["params"],
+            serde_json::json!({"cwd": "/w", "model": "gpt-z"})
+        );
+        assert_eq!(
+            params(Some("auto-review")),
+            serde_json::json!({"cwd": "/w", "permissions": ":workspace",
+                "approvalPolicy": "on-request", "approvalsReviewer": "auto_review"})
+        );
+        assert_eq!(
+            params(Some("profile:team")),
+            serde_json::json!({"cwd": "/w", "permissions": "team"})
+        );
+    }
+
     #[tokio::test]
     async fn codex_startup_queue_keeps_images_and_request_identity() {
         let host = response_test_host();
@@ -2290,7 +2383,7 @@ for line in sys.stdin: pass
     #[test]
     fn interactions_preserve_native_permission_settings() {
         for line in [
-            build_thread_start(1, "/work"),
+            build_thread_start(1, "/work", None, None),
             build_thread_resume(2, "thread", "/work"),
         ] {
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -2575,11 +2668,266 @@ for line in sys.stdin:
         );
         {
             let state = host.inner.state.lock().unwrap();
-            assert!(state.config.runtime.is_none());
+            assert_eq!(
+                state.config.runtime.as_ref().unwrap().profile.as_deref(),
+                Some("team")
+            );
             assert!(!state.queue_busy && !state.dead);
         }
         reader.abort();
         child.kill().await.unwrap();
+    }
+
+    /// 権限の試験用 app-server。`on_update` は `thread/settings/update` を受けた時の python。
+    #[cfg(unix)]
+    async fn permission_fixture(
+        host: &CodexAgentHost,
+        list_ok: bool,
+        on_update: &str,
+    ) -> (tokio::process::Child, tokio::task::JoinHandle<()>) {
+        let script = r#"import json,sys
+updates=0
+current=(':read-only','on-request','user')
+def send(v): print(json.dumps(v),flush=True)
+def applied(profile,approval,reviewer):
+    global current
+    # 実物の app-server は、値が変わった時だけ通知する。
+    if (profile,approval,reviewer)!=current:
+        current=(profile,approval,reviewer)
+        send({'method':'thread/settings/updated','params':{'threadId':'thread','threadSettings':{'approvalPolicy':approval,'approvalsReviewer':reviewer,'sandboxPolicy':{'type':'workspaceWrite','networkAccess':False,'writableRoots':[],'excludeTmpdirEnvVar':False,'excludeSlashTmp':False},'activePermissionProfile':{'id':profile}}}})
+    send({'id':r['id'],'result':{}})
+for line in sys.stdin:
+    r=json.loads(line)
+    if r.get('method')=='configRequirements/read':
+        send({'id':r['id'],'result':{'requirements':None}})
+    elif r.get('method')=='permissionProfile/list':
+        assert r['params']['cwd']=='/workspace', r
+        if LIST_OK:
+            send({'id':r['id'],'result':{'data':[{'id':':workspace','allowed':True},{'id':':read-only','allowed':True},{'id':'team','allowed':True}],'nextCursor':None}})
+        else:
+            send({'id':r['id'],'error':{'code':-32600,'message':'fixture list failed'}})
+    elif r.get('method')=='thread/queue/list':
+        send({'id':r['id'],'result':{'data':[],'nextCursor':None}})
+    elif r.get('method')=='thread/settings/update':
+        updates+=1
+ON_UPDATE
+"#
+        .replace("LIST_OK", if list_ok { "True" } else { "False" })
+        .replace("ON_UPDATE", on_update);
+        let mut child = tokio::process::Command::new(if cfg!(target_os = "macos") {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        })
+        .args(["-u", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+        *host.inner.stdin.lock().await = child.stdin.take();
+        let reader = tokio::spawn(run_reader(
+            host.inner.clone(),
+            child.stdout.take().unwrap(),
+            None,
+        ));
+        (child, reader)
+    }
+
+    #[cfg(unix)]
+    fn permission_test_host() -> CodexAgentHost {
+        let host = response_test_host();
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.thread_id = Some("thread".into());
+            st.native_queue.ready = true;
+        }
+        host
+    }
+
+    #[cfg(unix)]
+    async fn permission_action(host: &CodexAgentHost, choice: Option<&str>) -> anyhow::Result<()> {
+        let action = match choice {
+            Some(choice) => serde_json::json!({"kind":"permissions","choice":choice}),
+            None => serde_json::json!({"kind":"permission_options"}),
+        };
+        host.codex_input("thread", &action).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_read_does_not_wait_for_the_turn_or_queue() {
+        let host = permission_test_host();
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.turn_active = true;
+            st.queue_dirty = true;
+            st.queue_refreshing = true;
+            st.native_queue.ready = false;
+        }
+        let _fixture = permission_fixture(&host, true, "        pass").await;
+        permission_action(&host, None)
+            .await
+            .expect("読取りは応答中でも通る");
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            assert!(st.config.permission_choices.is_some());
+            assert!(!st.queue_busy);
+            st.queue_busy = true;
+        }
+        assert!(permission_action(&host, None).await.is_err());
+        assert!(
+            host.inner.state.lock().unwrap().queue_busy,
+            "他の操作の排他を解除しない"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_failed_read_keeps_the_previous_choices() {
+        let host = permission_test_host();
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.config.permission_choices = Some(Vec::new());
+            st.config.runtime = Some(Box::new(runtime::parse(
+                &serde_json::json!({"cwd":"/workspace"}),
+            )));
+        }
+        let _fixture = permission_fixture(&host, false, "        pass").await;
+        assert!(permission_action(&host, None).await.is_err());
+        assert!(
+            host.inner
+                .state
+                .lock()
+                .unwrap()
+                .config
+                .permission_choices
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    fn read_only_permissions_host() -> CodexAgentHost {
+        let host = permission_test_host();
+        host.inner.state.lock().unwrap().config.runtime =
+            Some(Box::new(runtime::parse(&serde_json::json!({
+                "approvalPolicy":"on-request","approvalsReviewer":"user",
+                "sandboxPolicy":{"type":"readOnly","networkAccess":false},
+                "activePermissionProfile":{"id":":read-only"}
+            }))));
+        host
+    }
+
+    #[cfg(unix)]
+    fn current_preset(host: &CodexAgentHost) -> Option<String> {
+        let st = host.inner.state.lock().unwrap();
+        st.config.runtime.as_ref().and_then(|r| r.preset.clone())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_rejected_update_keeps_the_confirmed_value() {
+        let host = read_only_permissions_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        assert updates==1, 'confirmed value must not be resent'\n        send({'id':r['id'],'error':{'code':-32600,'message':'fixture rejected'}})",
+        )
+        .await;
+        assert!(
+            permission_action(&host, Some("profile:team"))
+                .await
+                .is_err()
+        );
+        assert_eq!(current_preset(&host).as_deref(), Some("read-only"));
+        permission_action(&host, None)
+            .await
+            .expect("候補は読み直せる");
+        permission_action(&host, Some("read-only"))
+            .await
+            .expect("拒否の後に元の権限を選び直せる");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_unconfirmed_update_is_not_trusted_and_can_be_retried() {
+        let host = read_only_permissions_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        if updates==1: send({'id':r['id'],'result':{}})\n        else: applied(':workspace','on-request','user')",
+        )
+        .await;
+        // 受理されても通知が無ければ成功にせず、古い値も現在値として残さない。
+        assert!(permission_action(&host, Some("auto-review")).await.is_err());
+        assert!(host.inner.state.lock().unwrap().config.runtime.is_none());
+        permission_action(&host, Some("standard"))
+            .await
+            .expect("再試行できる");
+        assert_eq!(current_preset(&host).as_deref(), Some("standard"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_named_profile_is_confirmed_by_its_id() {
+        let host = permission_test_host();
+        host.inner.state.lock().unwrap().config.runtime =
+            Some(Box::new(runtime::parse(&serde_json::json!({
+                "approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/workspace",
+                "activePermissionProfile":{"id":":workspace"}
+            }))));
+        let _fixture =
+            permission_fixture(&host, true, "        applied('team','never','auto_review')").await;
+        permission_action(&host, Some("profile:team"))
+            .await
+            .expect("profile が切り替われば成功");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_wait_for_a_waking_host_to_resume_its_thread() {
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(200));
+        let host = response_test_host();
+        let _fixture = permission_fixture(
+            &host,
+            true,
+            "        applied(':workspace','on-request','user')",
+        )
+        .await;
+        let read = permission_action(&host, None);
+        let change = permission_action(&host, Some("standard"));
+        let resume = async {
+            pause().await;
+            {
+                let mut st = host.inner.state.lock().unwrap();
+                st.thread_id = Some("thread".into());
+                st.queue_dirty = true;
+            }
+            host.inner.request_history();
+            pause().await;
+            {
+                let mut st = host.inner.state.lock().unwrap();
+                st.queue_dirty = false;
+                st.native_queue.ready = true;
+            }
+            host.inner.request_history();
+        };
+        let (read, change, ()) = tokio::join!(read, change, resume);
+        read.expect("再開を待って読む");
+        change.expect("待機一覧の初回読込を待って変更する");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn permissions_report_why_a_waking_host_failed_to_start() {
+        let host = response_test_host();
+        let fail = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            host.inner.fail_startup("fixture startup failed".into());
+        };
+        let (result, ()) = tokio::join!(permission_action(&host, None), fail);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("fixture startup failed"), "{error}");
     }
 
     #[tokio::test]
@@ -3517,6 +3865,8 @@ for line in sys.stdin:
         let (event_tx, _) = broadcast::channel(32);
         CodexAgentHost {
             inner: Arc::new(RpcInner {
+                start_mode: None,
+                start_model: None,
                 question_session: question_session.clone(),
                 event_tx,
                 repo: "codex-resume-test".into(),
@@ -3611,6 +3961,10 @@ for line in sys.stdin:
                 panic!("resume failure must be visible");
             };
             assert!(message.contains(reason));
+            if reason == "no rollout found" {
+                assert!(message.contains("別エンジン"));
+                assert!(message.contains("新しい Codex session"));
+            }
             if reason.contains("active writer") {
                 assert!(message.contains("Console"));
                 assert!(message.contains("/quit"));
@@ -3693,7 +4047,8 @@ for line in sys.stdin:
             "jsonrpc field は wire で省略（README 準拠）"
         );
 
-        let start: serde_json::Value = serde_json::from_str(&build_thread_start(2, "/w")).unwrap();
+        let start: serde_json::Value =
+            serde_json::from_str(&build_thread_start(2, "/w", None, None)).unwrap();
         assert_eq!(start["method"], "thread/start");
         assert_eq!(start["params"]["cwd"], "/w");
         assert!(start["params"].get("approvalPolicy").is_none());
@@ -3723,7 +4078,7 @@ for line in sys.stdin:
         for line in [
             build_initialize(1),
             build_initialized(),
-            build_thread_start(2, "/w"),
+            build_thread_start(2, "/w", None, None),
             build_thread_resume(3, "t", "/w"),
             build_turn_start(4, "t", "複数\n行の\nprompt"),
             build_turn_interrupt(5, "t", "u"),
@@ -3738,6 +4093,10 @@ for line in sys.stdin:
     #[test]
     fn error_message_extraction_is_lenient() {
         assert_eq!(
+            error_message(&serde_json::json!({"error":{"message":"retrying"},"message":"outer"})),
+            "retrying"
+        );
+        assert_eq!(
             error_message(&serde_json::json!({"code": -32001, "message": "overloaded"})),
             "overloaded"
         );
@@ -3745,6 +4104,124 @@ for line in sys.stdin:
             error_message(&serde_json::json!({"code": 1})),
             r#"{"code":1}"#
         );
+    }
+
+    // Memory: mem_1CiTMH4UGQ1GfD8c86EDkg
+    #[test]
+    fn retrying_notification_does_not_emit_engine_error() {
+        for retry in [Some(true), Some(false), None] {
+            let host = response_test_host();
+            let mut rx = host.subscribe();
+            let mut params = serde_json::json!({"error":{"message":"temporary failure"}});
+            if let Some(retry) = retry {
+                params["willRetry"] = retry.into();
+            }
+            process_notification(
+                &host.inner,
+                &mut CodexRpcTranslator::new(),
+                "error",
+                &params,
+            );
+            if retry == Some(true) {
+                assert!(
+                    rx.try_recv().is_err(),
+                    "automatic retry must not create an error pill"
+                );
+            } else {
+                assert!(
+                    matches!(rx.try_recv().unwrap(), ConversationEvent::Error {message} if message == "codex: temporary failure")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dead_codex_host_is_visible_through_chat_host() {
+        let host = response_test_host();
+        host.inner.state.lock().unwrap().dead = true;
+        assert!(crate::conversation::engine::ChatHost::Codex(host).exited());
+    }
+
+    #[tokio::test]
+    async fn ensure_codex_host_replaces_eof_but_retains_startup_failure() {
+        use crate::conversation::{ChatEngineSlot, ChatHost};
+        use crate::lane::session_registry::SessionMode;
+        let isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr =
+            crate::repo::state::insert_test_lane(&state, "codex-recovery", SessionMode::Gui).await;
+        let mut pool = state.lane_pool.write().await;
+        let key = pool
+            .create_chat_session(&addr, Some("codex"), true)
+            .unwrap();
+        let mut lane = pool.get(&addr).unwrap().clone();
+        lane.cwd = isolated
+            .path()
+            .join("absent-cwd")
+            .to_string_lossy()
+            .into_owned();
+        pool.insert(lane);
+        for startup_failure in [true, false] {
+            let host = response_test_host();
+            let inner = host.inner.clone();
+            if startup_failure {
+                inner.fail_startup("resume failed".into());
+            } else {
+                inner.state.lock().unwrap().dead = true;
+            }
+            pool.insert_chat_engine_for_test(
+                &addr,
+                key,
+                ChatEngineSlot {
+                    host: ChatHost::Codex(host),
+                    pump: tokio::spawn(async {}),
+                    last_event_at: Default::default(),
+                    turn_active: Default::default(),
+                },
+            );
+            for _ in 0..3 {
+                let result = pool.ensure_chat_engine(&addr, Some(key), &state.topic_router);
+                if startup_failure {
+                    assert!(result.is_ok(), "passive attach must retain startup failure");
+                    assert_eq!(pool.chat_engine_sessions(&addr), [key]);
+                    assert!(
+                        !inner.state.lock().unwrap().stopping,
+                        "original host must remain"
+                    );
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "EOF host must be replaced; nonexistent cwd prevents spawn"
+                    );
+                    assert!(pool.chat_engine_sessions(&addr).is_empty());
+                }
+            }
+            pool.drop_chat_engine(&addr, Some(key));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reader_eof_before_startup_requires_explicit_retry() {
+        for initialized in [false, true] {
+            let host = response_test_host();
+            if initialized {
+                host.inner.state.lock().unwrap().thread_id = Some("thread".into());
+            }
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            run_reader(host.inner.clone(), child.stdout.take().unwrap(), None).await;
+            child.wait().await.unwrap();
+            assert!(host.exited());
+            assert_eq!(
+                host.startup_failed(),
+                !initialized,
+                "startup EOF must not respawn on every passive demand"
+            );
+        }
     }
 
     #[tokio::test]
