@@ -483,14 +483,14 @@ fn format_auto_rename(lane: &str, resp: &serde_json::Value) -> String {
     } else {
         format!("[vp lane rename --auto] {lane}{session} 候補: {title}（保存していません）")
     };
-    // 送信先は別の行に出す（1 行目は Chain が候補の抽出に使う）。
+    // 送信先は結果の前の行に出す（GUI は最後の行で結果を読む）。
     match resp
         .get("brain")
         .and_then(serde_json::Value::as_str)
         .and_then(vp_bokka::SessionNamingBrain::parse)
     {
         Some(brain) if brain.is_cloud() => format!(
-            "{line}\n外部送信あり: 頭脳 {} に会話の断片を送りました",
+            "外部送信あり: 頭脳 {} に会話の断片を送りました\n{line}",
             brain.id()
         ),
         _ => line,
@@ -640,7 +640,7 @@ mod tests {
         );
         assert_eq!(
             cloud,
-            "[vp lane rename --auto] vp/lead#1 候補: 候補名（保存していません）\n外部送信あり: 頭脳 haiku に会話の断片を送りました"
+            "外部送信あり: 頭脳 haiku に会話の断片を送りました\n[vp lane rename --auto] vp/lead#1 候補: 候補名（保存していません）"
         );
         let local = format_auto_rename(
             "vp/lead",

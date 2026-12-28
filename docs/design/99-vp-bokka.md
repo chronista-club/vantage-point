@@ -87,7 +87,7 @@ role "session-naming" enabled=#true brain="haiku"   // "local"（既定） | "ha
 - 失敗・期限切れ・未ログインではその回の命名を見送る。同じ会話の再送も、ローカルへの切り替えもしない。
 - 日本語を含まない応答の 1 回だけの再試行は、クラウドでも行う（会話は 2 回送られる）。
 - 頭脳は命名の開始時に 1 回読むので、切り替えは次の命名から効く（実行中の命名は元の頭脳のまま）。話題の検知（embedding）は頭脳に依らずローカル。
-- 送信先は、自動命名では航跡の step の本文に、`vp lane rename --auto`（Chain `session:title` の infer 段を含む）では出力の 2 行目に出る。
+- 送信先は、自動命名では航跡の step の本文に、`vp lane rename --auto`（Chain `session:title` の infer 段を含む）では成功時の出力の結果の行の前に出る（失敗時はエラー文に頭脳の名前が入る場合がある）。
 - `hydrogen`（`agy`）は送った会話を `agy` 自身の履歴（`~/.gemini`）にも残す。`haiku` は `--no-session-persistence` で呼ぶ。
 - GUI の状態表示は、クラウドの CLI が入っているか・ログイン済みかを確かめない。失敗は命名の見送りとして現れる。
 

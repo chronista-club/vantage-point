@@ -99,7 +99,7 @@ pub enum BokkaCommands {
         /// on = 任せる / off = 解除
         #[arg(value_enum)]
         switch: Option<RoleSwitch>,
-        /// 命名の頭脳（session-naming のみ）。haiku / hydrogen は会話の断片を外部へ送る
+        /// 命名の頭脳（session-naming のみ）。haiku / hydrogen は会話の断片を外部へ送る（hydrogen は agy の履歴にも残る）
         #[arg(long, value_enum)]
         brain: Option<BrainArg>,
         /// JSON 形式で出力する

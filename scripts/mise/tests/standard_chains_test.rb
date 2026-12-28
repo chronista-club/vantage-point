@@ -251,7 +251,6 @@ class StandardChainsTest < Minitest::Test
     refute role_off_ok, role_off_msg
     assert_includes role_off_msg, 'session-naming'
 
-    # `--lane` は VP_SESSION_TITLE_LANE 明示時のみ渡し、通常時は vp 側の Config 解決（vp repos rename 対応）に任せる
     # クラウドの頭脳は常駐推論なしで命名できる。ローカルとは表示しない
     cloud_ok, cloud_msg = ChainSteps.diagnose_bokka_status_for_title(
       'roles' => [{ 'id' => 'session-naming', 'effective' => true, 'brain' => 'haiku' }],
@@ -266,6 +265,7 @@ class StandardChainsTest < Minitest::Test
     )
     refute cloud_off
 
+    # `--lane` は VP_SESSION_TITLE_LANE 明示時のみ渡し、通常時は vp 側の Config 解決（vp repos rename 対応）に任せる
     assert_equal [], ChainSteps.session_title_lane_args({})
     assert_equal [], ChainSteps.session_title_lane_args({ 'VP_REPO' => 'custom-name', 'VP_LANE' => 'lead' })
     assert_equal ['--lane', 'custom-name/lane/sub1'], ChainSteps.session_title_lane_args({ 'VP_SESSION_TITLE_LANE' => 'custom-name/lane/sub1' })
