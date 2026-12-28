@@ -162,11 +162,13 @@ impl RpcInner {
             error: None,
         }
     }
+    #[track_caller]
     fn fail_startup(&self, message: String) {
         let mut st = self.state.lock().expect("rpc state lock");
         self.fail_startup_locked(&mut st, message);
     }
 
+    #[track_caller]
     fn fail_startup_locked(&self, st: &mut RpcState, message: String) {
         let message = format!("{message}\n送信内容は実行されていません。再送すると再試行します。");
         st.dead = true;
@@ -198,12 +200,23 @@ impl RpcInner {
         }
     }
 
+    #[track_caller]
     fn emit(&self, event: ConversationEvent) {
         let mut st = self.state.lock().expect("rpc state lock");
         self.emit_locked(&mut st, event);
     }
 
+    #[track_caller]
     fn emit_locked(&self, st: &mut RpcState, mut event: ConversationEvent) {
+        if matches!(event, ConversationEvent::Error { .. }) {
+            // 上流の error 本文には会話や秘密が混ざり得る。発行元と状態だけを記録する。
+            tracing::warn!(
+                repo = %self.repo, lane = %self.lane, thread_id = ?st.thread_id,
+                origin = %std::panic::Location::caller(),
+                startup_failed = st.startup_error.is_some(), dead = st.dead,
+                "Codex conversation error emitted"
+            );
+        }
         if let ConversationEvent::CodexHistory {
             thread_id,
             events,
@@ -382,6 +395,19 @@ pub struct CodexAgentHost {
 }
 
 impl CodexAgentHost {
+    pub fn exited(&self) -> bool {
+        self.inner.state.lock().expect("rpc state lock").dead
+    }
+
+    pub(crate) fn startup_failed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("rpc state lock")
+            .startup_error
+            .is_some()
+    }
+
     /// 返す future は host を借りない。呼び手は lane の lock を放してから待てる。
     pub fn codex_input(
         &self,
@@ -953,8 +979,9 @@ fn build_image_turn_start(
 }
 
 fn error_message(err: &serde_json::Value) -> String {
-    err.get("message")
+    err.pointer("/error/message")
         .and_then(|v| v.as_str())
+        .or_else(|| err.get("message").and_then(|v| v.as_str()))
         .map(str::to_string)
         .unwrap_or_else(|| err.to_string())
 }
@@ -1025,6 +1052,13 @@ async fn run_reader(
 
     let (stopping, stderr_tail) = {
         let mut st = inner.state.lock().expect("rpc state lock");
+        // initialize / resume の完了前に EOF になっても、受動 demand で起動をループさせない。
+        if !st.stopping && st.thread_id.is_none() && st.startup_error.is_none() {
+            inner.fail_startup_locked(
+                &mut st,
+                "Codex app-server が起動完了前に終了しました。".into(),
+            );
+        }
         st.dead = true;
         st.clear_turn();
         st.interactions.clear();
@@ -1233,6 +1267,11 @@ fn process_notification(
             return true;
         }
         "error" => {
+            if params["willRetry"].as_bool() == Some(true) {
+                tracing::warn!(repo = %inner.repo, lane = %inner.lane, thread_id = ?st.thread_id,
+                    "Codex transient error: app-server will retry");
+                return false;
+            }
             inner.emit_locked(
                 &mut st,
                 ConversationEvent::Error {
@@ -1454,9 +1493,15 @@ async fn handle_response(
                 let reason = error_message(err);
                 let recovery = if reason.contains("active writer") {
                     "\n同じ会話を開いている Codex Console で処理を完了または中断し、/quit で終了してから再試行してください。更新前の共有 daemon に戻る場合は、Console の shell で codex resume '<元の会話 ID>'（--no-daemon なし）を実行してください。入力は自動再送しません。"
+                } else if reason.contains("no rollout found") {
+                    "\nこの Codex 環境に保存済みの会話が見つかりません。別エンジンの会話 ID、または別環境の履歴の可能性があります。元の環境の履歴を確認するか、新しい Codex session を作成してください。"
                 } else {
                     ""
                 };
+                tracing::warn!(repo = %inner.repo, lane = %inner.lane, thread_id = ?resume_target,
+                    cause = if reason.contains("no rollout found") { "missing_rollout" }
+                        else if reason.contains("active writer") { "active_writer" } else { "resume_rejected" },
+                    "Codex thread/resume failed; saved conversation retained");
                 inner.fail_startup(format!(
                     "Codex の会話を再開できませんでした。元の会話 ID は保持しています: {reason}{recovery}"
                 ));
@@ -3916,6 +3961,10 @@ for line in sys.stdin:
                 panic!("resume failure must be visible");
             };
             assert!(message.contains(reason));
+            if reason == "no rollout found" {
+                assert!(message.contains("別エンジン"));
+                assert!(message.contains("新しい Codex session"));
+            }
             if reason.contains("active writer") {
                 assert!(message.contains("Console"));
                 assert!(message.contains("/quit"));
@@ -4044,6 +4093,10 @@ for line in sys.stdin:
     #[test]
     fn error_message_extraction_is_lenient() {
         assert_eq!(
+            error_message(&serde_json::json!({"error":{"message":"retrying"},"message":"outer"})),
+            "retrying"
+        );
+        assert_eq!(
             error_message(&serde_json::json!({"code": -32001, "message": "overloaded"})),
             "overloaded"
         );
@@ -4051,6 +4104,124 @@ for line in sys.stdin:
             error_message(&serde_json::json!({"code": 1})),
             r#"{"code":1}"#
         );
+    }
+
+    // Memory: mem_1CiTMH4UGQ1GfD8c86EDkg
+    #[test]
+    fn retrying_notification_does_not_emit_engine_error() {
+        for retry in [Some(true), Some(false), None] {
+            let host = response_test_host();
+            let mut rx = host.subscribe();
+            let mut params = serde_json::json!({"error":{"message":"temporary failure"}});
+            if let Some(retry) = retry {
+                params["willRetry"] = retry.into();
+            }
+            process_notification(
+                &host.inner,
+                &mut CodexRpcTranslator::new(),
+                "error",
+                &params,
+            );
+            if retry == Some(true) {
+                assert!(
+                    rx.try_recv().is_err(),
+                    "automatic retry must not create an error pill"
+                );
+            } else {
+                assert!(
+                    matches!(rx.try_recv().unwrap(), ConversationEvent::Error {message} if message == "codex: temporary failure")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dead_codex_host_is_visible_through_chat_host() {
+        let host = response_test_host();
+        host.inner.state.lock().unwrap().dead = true;
+        assert!(crate::conversation::engine::ChatHost::Codex(host).exited());
+    }
+
+    #[tokio::test]
+    async fn ensure_codex_host_replaces_eof_but_retains_startup_failure() {
+        use crate::conversation::{ChatEngineSlot, ChatHost};
+        use crate::lane::session_registry::SessionMode;
+        let isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr =
+            crate::repo::state::insert_test_lane(&state, "codex-recovery", SessionMode::Gui).await;
+        let mut pool = state.lane_pool.write().await;
+        let key = pool
+            .create_chat_session(&addr, Some("codex"), true)
+            .unwrap();
+        let mut lane = pool.get(&addr).unwrap().clone();
+        lane.cwd = isolated
+            .path()
+            .join("absent-cwd")
+            .to_string_lossy()
+            .into_owned();
+        pool.insert(lane);
+        for startup_failure in [true, false] {
+            let host = response_test_host();
+            let inner = host.inner.clone();
+            if startup_failure {
+                inner.fail_startup("resume failed".into());
+            } else {
+                inner.state.lock().unwrap().dead = true;
+            }
+            pool.insert_chat_engine_for_test(
+                &addr,
+                key,
+                ChatEngineSlot {
+                    host: ChatHost::Codex(host),
+                    pump: tokio::spawn(async {}),
+                    last_event_at: Default::default(),
+                    turn_active: Default::default(),
+                },
+            );
+            for _ in 0..3 {
+                let result = pool.ensure_chat_engine(&addr, Some(key), &state.topic_router);
+                if startup_failure {
+                    assert!(result.is_ok(), "passive attach must retain startup failure");
+                    assert_eq!(pool.chat_engine_sessions(&addr), [key]);
+                    assert!(
+                        !inner.state.lock().unwrap().stopping,
+                        "original host must remain"
+                    );
+                } else {
+                    assert!(
+                        result.is_err(),
+                        "EOF host must be replaced; nonexistent cwd prevents spawn"
+                    );
+                    assert!(pool.chat_engine_sessions(&addr).is_empty());
+                }
+            }
+            pool.drop_chat_engine(&addr, Some(key));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reader_eof_before_startup_requires_explicit_retry() {
+        for initialized in [false, true] {
+            let host = response_test_host();
+            if initialized {
+                host.inner.state.lock().unwrap().thread_id = Some("thread".into());
+            }
+            let mut child = tokio::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            run_reader(host.inner.clone(), child.stdout.take().unwrap(), None).await;
+            child.wait().await.unwrap();
+            assert!(host.exited());
+            assert_eq!(
+                host.startup_failed(),
+                !initialized,
+                "startup EOF must not respawn on every passive demand"
+            );
+        }
     }
 
     #[tokio::test]

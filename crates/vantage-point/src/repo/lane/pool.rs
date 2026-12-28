@@ -1330,6 +1330,12 @@ impl LanePool {
         if let Err(error) = &result
             && let Some(spawn) = error.downcast_ref::<ChatEngineSpawnError>()
         {
+            let thread_id = self
+                .resolve_chat_session(addr, Some(spawn.session))
+                .ok()
+                .and_then(|resolved| resolved.conversation);
+            tracing::warn!(lane = %addr, session = spawn.session, ?thread_id,
+                stage = "spawn", "chat engine spawn failed");
             topic_router
                 .route(crate::protocol::RepoMessage::ConversationEvent {
                     lane: addr.canonical(),
@@ -1382,10 +1388,14 @@ impl LanePool {
             .chat_engines
             .get(addr)
             .and_then(|m| m.get(&resolved.key))
-            .map(|slot| slot.host.exited())
-        {
+            .map(|slot| {
+                // 起動失敗は保持する。履歴 demand で同じ失敗を繰り返さず、submit の
+                // Err → drop → retry 経路で明示的な再送時だけ再作成する。
+                slot.host.exited()
+                    && !matches!(&slot.host, ChatHost::Codex(h) if h.startup_failed())
+            }) {
             Some(false) => return Ok(()),
-            // 終了した ACP host は履歴も発話も受けないので、畳んで作り直す（load で履歴が戻る）。
+            // 終了した host は畳んで作り直す（load / resume で履歴が戻る）。
             Some(true) => {
                 tracing::info!(
                     "終了した chat engine を作り直す: addr={addr} session={}",
@@ -3032,6 +3042,59 @@ mod tests {
             state_of(1),
             (serde_json::json!({"claude": {"model": "sonnet"}}), None),
             "Reset は新しい会話なので今の既定で始める"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_codex_spawn_failure_warns_without_error_body() {
+        use tracing::instrument::WithSubscriber;
+        let isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let addr =
+            crate::repo::state::insert_test_lane(&state, "startup-log", SessionMode::Gui).await;
+        let mut pool = state.lane_pool.write().await;
+        let key = pool
+            .create_chat_session(&addr, Some("codex"), true)
+            .unwrap();
+        session_registry::set_conversation(
+            "startup-log",
+            "lead",
+            "claude",
+            key,
+            Some("saved-thread"),
+        )
+        .unwrap();
+        let mut lane = pool.get(&addr).unwrap().clone();
+        lane.cwd = isolated
+            .path()
+            .join("absent-cwd")
+            .to_string_lossy()
+            .into_owned();
+        pool.insert(lane);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        let error = pool
+            .ensure_chat_engine_reported(&addr, Some(key), &state.topic_router)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_err();
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            text.contains("chat engine spawn failed"),
+            "missing warning: {text}"
+        );
+        assert!(
+            text.contains("startup-log") && text.contains("saved-thread"),
+            "missing context: {text}"
+        );
+        assert!(
+            !text.contains(&error.to_string()),
+            "raw error body must not be logged"
         );
     }
 
