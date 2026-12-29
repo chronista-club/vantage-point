@@ -179,20 +179,19 @@ fn source_path(
         } else {
             state.join("log").join("vp-daemon.kdl.log")
         };
-        let primary = if suffix == "current" {
+        // 切替前後で current と .1..5 が新旧混在しないよう、現行ファイルの有無で世代全体の基準を切り替える。
+        let use_legacy =
+            !primary_base.is_file() && state.join("log").join("daemon.kdl.log").is_file();
+        let base = if use_legacy {
+            state.join("log").join("daemon.kdl.log")
+        } else {
             primary_base
-        } else {
-            std::path::PathBuf::from(format!("{}.{suffix}", primary_base.display()))
         };
-        if primary.is_file() {
-            return Some(primary);
-        }
-        let legacy = state.join("log").join(if suffix == "current" {
-            "daemon.kdl.log".to_string()
+        return Some(if suffix == "current" {
+            base
         } else {
-            format!("daemon.kdl.log.{suffix}")
+            std::path::PathBuf::from(format!("{}.{suffix}", base.display()))
         });
-        return Some(if legacy.is_file() { legacy } else { primary });
     }
     if matches!(target.engine.as_str(), "bokka" | "vpcode")
         && target.id == format!("service:{}", target.engine)

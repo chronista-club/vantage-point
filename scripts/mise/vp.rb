@@ -153,14 +153,23 @@ module VP
   def log_dir = ENV["VP_LOG_DIR"] || File.join(ENV["XDG_STATE_HOME"] || File.join(Dir.home, ".local", "state"), app_dir_name, "log")
 
   # Chronista 共通 1 行 KDL v2 ログ dir (vp_paths::kdl_log::chronista_log_dir と同形)。
-  # CHRONISTA_LOG_DIR (絶対パス) → ${XDG_STATE_HOME:-~/.local/state}/chronista/log
+  # CHRONISTA_LOG_DIR (絶対パス) → XDG_STATE_HOME/chronista/log
+  # → (Windows) LOCALAPPDATA/chronista/log → ~/.local/state/chronista/log
   def chronista_log_dir
     override = ENV["CHRONISTA_LOG_DIR"]&.strip
     return override if override && !override.empty? && Pathname.new(override).absolute?
 
     xdg = ENV["XDG_STATE_HOME"]&.strip
-    base = xdg && !xdg.empty? && Pathname.new(xdg).absolute? ? xdg : File.join(Dir.home, ".local", "state")
-    File.join(base, "chronista", "log")
+    if xdg && !xdg.empty? && Pathname.new(xdg).absolute?
+      return File.join(xdg, "chronista", "log")
+    end
+
+    if windows?
+      local_data = ENV["LOCALAPPDATA"]&.strip
+      return File.join(local_data, "chronista", "log") if local_data && !local_data.empty?
+    end
+
+    File.join(Dir.home, ".local", "state", "chronista", "log")
   end
 
   # サービスごとの .kdl.log パス (VP_PROFILE が非空なら <service>-<profile>.kdl.log で分離)。
