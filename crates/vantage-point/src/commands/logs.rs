@@ -91,6 +91,8 @@ impl LogLevel {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LogEntry {
     pub ts: String,
+    #[serde(skip)]
+    ts_utc: Option<chrono::DateTime<chrono::Utc>>,
     pub level: String,
     pub service: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +249,9 @@ fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
     let node = doc.nodes().first()?;
     let level = LogLevel::parse(node.name())?.as_str().to_string();
     let ts = node.prop("ts").and_then(|v| v.as_string())?.to_string();
+    let ts_utc = chrono::DateTime::parse_from_rfc3339(&ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc));
     let service = file_stem
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -320,6 +325,7 @@ fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
 
     Some(LogEntry {
         ts,
+        ts_utc,
         level,
         service,
         target,
@@ -520,6 +526,13 @@ fn cursor_needs_reset(prev: Option<FileCursor>, len: u64, ino: Option<u64>) -> b
     len < prev.offset
 }
 
+fn cmp_entry_ts(a: &LogEntry, b: &LogEntry) -> std::cmp::Ordering {
+    match (a.ts_utc, b.ts_utc) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.ts.cmp(&b.ts)),
+        _ => a.ts.cmp(&b.ts),
+    }
+}
+
 fn query_logs_with_snapshots(
     dir: &Path,
     filter: &LogFilter,
@@ -557,7 +570,7 @@ fn query_logs_with_snapshots(
         // 逆読みで新しい順に積まれた列を反転し、同一ミリ秒内の時系列順と -n 打ち切り境界を保つ。
         all.extend(svc_entries.into_iter().rev());
     }
-    all.sort_by(|a, b| a.ts.cmp(&b.ts));
+    all.sort_by(cmp_entry_ts);
     if all.len() > limit {
         all.drain(..all.len() - limit);
     }
@@ -736,7 +749,7 @@ pub fn run(args: LogsArgs) -> Result<()> {
                 }
             }
         }
-        poll_batch.sort_by(|a, b| a.ts.cmp(&b.ts));
+        poll_batch.sort_by(cmp_entry_ts);
         for entry in poll_batch {
             write_entry(&mut stdout, &entry, args.json)?;
         }
@@ -937,6 +950,29 @@ mod tests {
             .map(|e| e.msg)
             .collect();
         assert_eq!(sub_ms_msgs, vec!["keep2"]);
+
+        // 異なる小数秒精度・タイムゾーンが混在しても実時刻昇順で並ぶ。
+        let mixed_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            mixed_dir.path().join("svc-a.kdl.log"),
+            "info ts=\"2026-12-29T04:00:01.100Z\" service=\"svc-a\" \"earlier\"\n",
+        )
+        .unwrap();
+        fs::write(
+            mixed_dir.path().join("svc-b.kdl.log"),
+            "info ts=\"2026-12-29T04:00:01.100001Z\" service=\"svc-b\" \"later\"\n",
+        )
+        .unwrap();
+        let mixed: Vec<String> = query_logs(mixed_dir.path(), &LogFilter::default(), 10)
+            .into_iter()
+            .map(|e| e.msg)
+            .collect();
+        assert_eq!(mixed, vec!["earlier", "later"]);
+        let mixed_last: Vec<String> = query_logs(mixed_dir.path(), &LogFilter::default(), 1)
+            .into_iter()
+            .map(|e| e.msg)
+            .collect();
+        assert_eq!(mixed_last, vec!["later"]);
 
         assert!(parse_since("9223372036854775807s").is_err());
         assert!(parse_since("999999999d").is_err());

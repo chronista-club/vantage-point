@@ -189,9 +189,13 @@ def wait_app_ready(base, timeout: 30)
     if File.exist?(log)
       st = File.stat(log)
       rotated = (!base_ino.nil? && st.ino != base_ino) || st.size < base_size
-      read_from = rotated ? 0 : base_size
-      if st.size > read_from
-        fresh = File.open(log, "rb") { |f| f.seek(read_from); f.read } || ""
+      if rotated
+        # 縮小・置換を一度観測したら基点を 0 へ戻し、同じ inode で再伸長しても ready を見落とさない。
+        base_size = 0
+        base_ino = st.ino
+      end
+      if st.size > base_size
+        fresh = File.open(log, "rb") { |f| f.seek(base_size); f.read } || ""
         if fresh.include?("[vp-gpui] ready") || fresh.include?("[vp-bundle] ready")
           VP.log "#{VP.icon(:ok)} app ready"
           return true

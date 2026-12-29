@@ -166,7 +166,9 @@ module VP
 
     if windows?
       local_data = ENV["LOCALAPPDATA"]&.strip
-      return File.join(local_data, "chronista", "log") if local_data && !local_data.empty?
+      if local_data && !local_data.empty? && Pathname.new(local_data).absolute?
+        return File.join(local_data, "chronista", "log")
+      end
     end
 
     File.join(Dir.home, ".local", "state", "chronista", "log")

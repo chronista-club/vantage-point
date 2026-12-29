@@ -52,8 +52,19 @@ where
         }
     }
     #[cfg(windows)]
-    if let Some(base) = local_data {
-        return base.join("chronista").join("log");
+    {
+        if let Some(raw) = env_get("LOCALAPPDATA") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_absolute() {
+                    return path.join("chronista").join("log");
+                }
+            }
+        }
+        if let Some(base) = local_data {
+            return base.join("chronista").join("log");
+        }
     }
     let _ = local_data;
     home.unwrap_or_else(|| PathBuf::from("."))
