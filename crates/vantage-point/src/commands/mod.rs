@@ -8,6 +8,7 @@ pub mod db;
 pub mod events;
 pub mod flow;
 pub mod lane_ctl;
+pub mod logs;
 #[cfg(feature = "midi")]
 pub mod midi;
 pub mod now;

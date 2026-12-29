@@ -13,19 +13,23 @@ require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/vp.rb")
 
 dir = VP.log_dir
 FileUtils.mkdir_p(dir)
+daemon_kdl = VP.chronista_log_file("vp-daemon")
+app_kdl    = VP.chronista_log_file("vp-app")
+FileUtils.mkdir_p(File.dirname(daemon_kdl))
+FileUtils.mkdir_p(File.dirname(app_kdl))
 
 FILES = {
-  "daemon.kdl.log"    => "daemon + repo tracing、 KDL structured",
-  "daemon.stdout.log" => "daemon stdout/stderr、 panic 等の chaotic 出力",
-  "app.kdl.log"       => "vp-app tracing、 KDL structured",
-  "app.stdout.log"    => "vp-app stdout/panic",
+  daemon_kdl                              => "daemon + repo tracing、 Chronista KDL v2",
+  File.join(dir, "daemon.stdout.log")     => "daemon stdout/stderr、 panic 等の chaotic 出力",
+  app_kdl                                 => "vp-app tracing、 Chronista KDL v2",
+  File.join(dir, "app.stdout.log")        => "vp-app stdout/panic",
 }.freeze
 
-paths = FILES.keys.map { File.join(dir, it) }
+paths = FILES.keys
 FileUtils.touch(paths)
 
-VP.log "Tailing 4 files in #{dir} (profile=#{ENV['VP_PROFILE'] || 'brew'}):"
-FILES.each { |name, desc| warn "   #{name.ljust(18)} (#{desc})" }
+VP.log "Tailing 4 files (profile=#{ENV['VP_PROFILE'] || 'brew'}):"
+FILES.each { |path, desc| warn "   #{File.basename(path).ljust(26)} (#{desc})" }
 warn "─" * 50
 
 VP.exec("tail", "-F", *paths)

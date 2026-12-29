@@ -15,12 +15,12 @@ const BACKLOG_BYTES: u64 = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub fn log_path(source: &str) -> Option<PathBuf> {
-    let name = match source {
-        "app" => "app.kdl.log",
-        "daemon" => "daemon.kdl.log",
+    let service = match source {
+        "app" => "vp-app",
+        "daemon" => "vp-daemon",
         _ => return None,
     };
-    Some(vp_paths::vp_log_dir().join(name))
+    Some(vp_paths::kdl_log::chronista_log_file(service))
 }
 
 pub fn spawn_tail(
@@ -152,8 +152,14 @@ mod tests {
     /// bare 名は `log_init.rs` と daemon 側の書き込み先と対 — rename 時は両側を揃える。
     #[test]
     fn log_path_resolves_known_sources() {
-        assert!(log_path("app").is_some_and(|p| p.ends_with("log/app.kdl.log")));
-        assert!(log_path("daemon").is_some_and(|p| p.ends_with("log/daemon.kdl.log")));
+        assert_eq!(
+            log_path("app"),
+            Some(vp_paths::kdl_log::chronista_log_file("vp-app"))
+        );
+        assert_eq!(
+            log_path("daemon"),
+            Some(vp_paths::kdl_log::chronista_log_file("vp-daemon"))
+        );
         assert!(log_path("evil").is_none());
     }
 

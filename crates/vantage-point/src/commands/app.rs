@@ -58,7 +58,10 @@ fn start() -> Result<()> {
 
     let log_dir = log_dir_path();
     std::fs::create_dir_all(&log_dir).ok();
-    let daemon_log = log_dir.join("daemon.kdl.log");
+    let daemon_log = vp_paths::kdl_log::chronista_log_file("vp-daemon");
+    if let Some(parent) = daemon_log.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
     let stdout_log = log_dir.join("app.stdout.log");
 
     println!("🚀 Launching vp-app: {}", bin.display());
