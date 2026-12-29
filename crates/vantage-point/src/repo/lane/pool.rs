@@ -1420,15 +1420,43 @@ impl LanePool {
         };
         let lane_label = crate::repo::agent_spawner::lane_label(addr).to_string();
         let label = session_registry::session_label(&lane_label, resolved.key);
-        let spawn_error = |error| ChatEngineSpawnError {
-            session: resolved.key,
-            error,
+        let spawn_started = std::time::Instant::now();
+        let spawn_repo = addr.repo.clone();
+        let spawn_lane = lane_label.clone();
+        let spawn_session = resolved.key;
+        let spawn_agent = resolved.agent.clone();
+        let emit_spawn_err = |reason: &'static str| {
+            let elapsed_ms = u64::try_from(spawn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            tracing::warn!(
+                target: "vantage_point::engine",
+                repo = %spawn_repo,
+                lane = %spawn_lane,
+                session = spawn_session,
+                engine = %spawn_agent,
+                mode = "gui",
+                event = "spawn_err",
+                reason,
+                elapsed_ms,
+                "engine spawn failed"
+            );
+        };
+        let spawn_error = |error: anyhow::Error| {
+            emit_spawn_err("spawn_failed");
+            ChatEngineSpawnError {
+                session: resolved.key,
+                error,
+            }
         };
         if let Some(reason) = crate::conversation::engine_profile::mode_refusal(
             &resolved.agent,
             resolved.permission_mode.as_deref(),
         ) {
-            return Err(spawn_error(anyhow::anyhow!(reason)).into());
+            emit_spawn_err("mode_refused");
+            return Err(ChatEngineSpawnError {
+                session: resolved.key,
+                error: anyhow::anyhow!(reason),
+            }
+            .into());
         }
         let host = match EngineKind::from_agent(&resolved.agent) {
             Some(EngineKind::Codex) => ChatHost::Codex(
@@ -1590,6 +1618,7 @@ impl LanePool {
             }
             // engine を持たない agent。focused は上流の mode ガードで塞がれるが、非 focused はここが唯一の防壁。
             None => {
+                emit_spawn_err("unsupported_agent");
                 anyhow::bail!(
                     "agent '{}' は gui chat host を持ちません（addr={}, session={}）",
                     resolved.agent,
@@ -1598,6 +1627,19 @@ impl LanePool {
                 );
             }
         };
+        let spawn_elapsed_ms =
+            u64::try_from(spawn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            target: "vantage_point::engine",
+            repo = %addr.repo,
+            lane = %lane_label,
+            session = resolved.key,
+            engine = %resolved.agent,
+            mode = "gui",
+            event = "spawn_ok",
+            elapsed_ms = spawn_elapsed_ms,
+            "engine spawned"
+        );
         // ⚠️ この判定は `conversation_replay::replay_once` / `conversation_ops` / `replay_log.rs` と対で更新する。
         let replay_tap = match EngineKind::from_agent(&resolved.agent) {
             Some(EngineKind::Vpcode) => Some(crate::conversation::replay_log::ReplayLogTap {
@@ -1638,22 +1680,26 @@ impl LanePool {
         if let ChatHost::Claude(host) = &host {
             title_watcher.bind_engine(host.config_handle());
         }
-        let pump =
-            crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
-                addr.to_string(),
-                resolved.key,
-                host.subscribe(),
-                topic_router.clone(),
-                replay_tap,
-                std::sync::Arc::clone(&last_event_at),
-                std::sync::Arc::clone(&turn_active),
-                history_recovery,
-                host.take_replay_port(),
-                Some(std::sync::Arc::clone(&title_watcher)),
-                host.context_link(),
-                host.prompt_suggestions(),
-                host.send_queue(),
-            );
+        let pump = crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_engine(
+            addr.to_string(),
+            resolved.key,
+            host.subscribe(),
+            topic_router.clone(),
+            replay_tap,
+            std::sync::Arc::clone(&last_event_at),
+            std::sync::Arc::clone(&turn_active),
+            history_recovery,
+            host.take_replay_port(),
+            Some(std::sync::Arc::clone(&title_watcher)),
+            host.context_link(),
+            host.prompt_suggestions(),
+            host.send_queue(),
+            Some(crate::repo::conversation_pump::EngineMetricContext {
+                repo: addr.repo.clone(),
+                lane: lane_label.clone(),
+                engine: resolved.agent.clone(),
+            }),
+        );
         // lane の代表 pid は focused session に紐づける（非 focused の spawn は sidebar を動かさない）。
         let pid = host.pid();
         if resolved.focused

@@ -20,8 +20,8 @@ use super::{
     BackendPlan, ExistingSource, GgufCandidate, PROBE_PORTS, PlanInputs, ProbeResult,
     ResidentSettings, ResidentState, ResidentStatus, detect_llama_server, detect_lms,
     discover_gguf, gguf_candidate_from_path, llama_server_args, loopback_base_for_port,
-    plan_backend, probe_models, publish_endpoint, read_status, select_chat_model,
-    select_embed_model, server_log_path, write_status,
+    plan_backend, probe_models, probe_resident_metrics, publish_endpoint, publish_status,
+    read_status, select_chat_model, select_embed_model, server_log_path, write_status,
 };
 use crate::roles::{BokkaRole, load_role_states};
 
@@ -290,15 +290,20 @@ pub async fn run_with_lock(
         sup.stop_child().await;
         publish_endpoint(None);
         let st = ResidentStatus::new(ResidentState::Stopped, "none", "supervisor を停止しました");
+        publish_status(Some(st.clone()));
         let _ = write_status(&sup.cfg.state_dir, &st);
     } else {
         publish_endpoint(None);
+        publish_status(None);
     }
 }
 
 impl Supervisor {
     fn write(&mut self, mut status: ResidentStatus) {
         status.idle_ttl_secs = self.cfg.settings.idle_ttl_secs;
+        // メモリ内キャッシュは毎 tick 更新する（`/api/health` がカウンタ変化を I/O ゼロで読める）。
+        // disk 書き込みのみ significant + HEARTBEAT で抑える。
+        publish_status(Some(status.clone()));
         let changed = self.last_written.as_ref().is_none_or(|(prev, at)| {
             significant(prev) != significant(&status) || at.elapsed() >= HEARTBEAT
         });
@@ -749,8 +754,12 @@ impl Supervisor {
             }
             let pid = m.child.id();
             let path = Some(m.model.path.display().to_string());
-            publish_endpoint(Some(base));
-            self.write(Self::ready_status("llama-server", None, &probe, path, pid));
+            // endpoint は metrics probe 待ちの前に公開し、/slots・/metrics の遅延が推論先解決に波及しないようにする。
+            publish_endpoint(Some(base.clone()));
+            let metrics = probe_resident_metrics(&base, PROBE_TIMEOUT).await;
+            let mut st = Self::ready_status("llama-server", None, &probe, path, pid);
+            st.metrics = metrics;
+            self.write(st);
             return;
         }
         if !m.ready && m.started.elapsed() < READY_TIMEOUT {

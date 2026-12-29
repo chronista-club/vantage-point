@@ -677,6 +677,7 @@ pub fn llama_server_args(model: &GgufCandidate, port: u16) -> Vec<String> {
         "-ngl".into(),
         "99".into(),
         "--no-webui".into(),
+        "--metrics".into(),
     ]
 }
 
@@ -767,6 +768,75 @@ impl ResidentState {
     }
 }
 
+/// `llama-server` の `/slots` と Prometheus `/metrics` から採取する軽量スナップショット。
+/// 存在しない項目は `None` のまま省く（`kv_cache_usage_ratio` は build 13368 に存在しない）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResidentMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_ctx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_processing: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_processing: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_deferred: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_cached_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_predicted_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_ms_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_ms_total: Option<u64>,
+}
+
+impl ResidentMetrics {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.n_ctx.is_none()
+            && self.is_processing.is_none()
+            && self.requests_processing.is_none()
+            && self.requests_deferred.is_none()
+            && self.prompt_tokens_total.is_none()
+            && self.prompt_tokens_cached_total.is_none()
+            && self.tokens_predicted_total.is_none()
+            && self.prompt_ms_total.is_none()
+            && self.predicted_ms_total.is_none()
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        if other.n_ctx.is_some() {
+            self.n_ctx = other.n_ctx;
+        }
+        if other.is_processing.is_some() {
+            self.is_processing = other.is_processing;
+        }
+        if other.requests_processing.is_some() {
+            self.requests_processing = other.requests_processing;
+        }
+        if other.requests_deferred.is_some() {
+            self.requests_deferred = other.requests_deferred;
+        }
+        if other.prompt_tokens_total.is_some() {
+            self.prompt_tokens_total = other.prompt_tokens_total;
+        }
+        if other.prompt_tokens_cached_total.is_some() {
+            self.prompt_tokens_cached_total = other.prompt_tokens_cached_total;
+        }
+        if other.tokens_predicted_total.is_some() {
+            self.tokens_predicted_total = other.tokens_predicted_total;
+        }
+        if other.prompt_ms_total.is_some() {
+            self.prompt_ms_total = other.prompt_ms_total;
+        }
+        if other.predicted_ms_total.is_some() {
+            self.predicted_ms_total = other.predicted_ms_total;
+        }
+    }
+}
+
 /// `<state>/bokka/resident.json` — supervisor が書き、`vp bokka status` / vp-app / watcher が読む。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResidentStatus {
@@ -790,6 +860,8 @@ pub struct ResidentStatus {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<ResidentMetrics>,
     #[serde(default)]
     pub idle_ttl_secs: u64,
     #[serde(default)]
@@ -821,6 +893,7 @@ impl ResidentStatus {
             model_path: None,
             pid: None,
             latency_ms: None,
+            metrics: None,
             idle_ttl_secs: 0,
             message: message.into(),
             next_step: None,
@@ -940,6 +1013,7 @@ pub fn normalize_status_liveness(status: &mut ResidentStatus) -> Option<bool> {
 // ── プロセス内の共有（daemon の watcher が同じプロセスの常駐を見つける） ────────────────────
 
 static CURRENT_ENDPOINT: RwLock<Option<String>> = RwLock::new(None);
+static CURRENT_STATUS: RwLock<Option<ResidentStatus>> = RwLock::new(None);
 static LAST_USE_SECS: AtomicU64 = AtomicU64::new(0);
 
 /// 推論先を公開する（supervisor が Ready にした時 / 降ろした時）。
@@ -952,6 +1026,21 @@ pub fn publish_endpoint(endpoint: Option<String>) {
 #[must_use]
 pub fn current_endpoint() -> Option<String> {
     CURRENT_ENDPOINT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 最新スナップショットをメモリ内に公開する（`/api/health` は I/O なしでこれを読む）。
+pub fn publish_status(status: Option<ResidentStatus>) {
+    let mut guard = CURRENT_STATUS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = status;
+}
+
+/// 同じプロセスの supervisor が公開している最新ステータス。
+#[must_use]
+pub fn current_status() -> Option<ResidentStatus> {
+    CURRENT_STATUS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -1092,6 +1181,144 @@ pub async fn probe_models(base_url: &str, timeout: Duration) -> ProbeResult {
             }),
         },
     }
+}
+
+/// `/slots` の JSON 配列から `n_ctx` と `is_processing` を取り出す（純関数）。
+#[must_use]
+pub fn parse_slots_json(raw: &str) -> ResidentMetrics {
+    #[derive(Deserialize)]
+    struct SlotEntry {
+        n_ctx: Option<u64>,
+        is_processing: Option<bool>,
+    }
+    let Ok(slots) = serde_json::from_str::<Vec<SlotEntry>>(raw) else {
+        return ResidentMetrics::default();
+    };
+    if slots.is_empty() {
+        return ResidentMetrics::default();
+    }
+    let n_ctx = slots.iter().find_map(|s| s.n_ctx);
+    let any_flag = slots.iter().any(|s| s.is_processing.is_some());
+    let is_processing = any_flag.then(|| slots.iter().any(|s| s.is_processing == Some(true)));
+    ResidentMetrics {
+        n_ctx,
+        is_processing,
+        ..ResidentMetrics::default()
+    }
+}
+
+fn parse_prom_nonneg_f64(raw: &str) -> Option<f64> {
+    let v = raw.parse::<f64>().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn prom_u64(raw: &str) -> Option<u64> {
+    parse_prom_nonneg_f64(raw).map(|v| v.round() as u64)
+}
+
+fn prom_secs_to_ms(raw: &str) -> Option<u64> {
+    parse_prom_nonneg_f64(raw).map(|v| (v * 1000.0).round() as u64)
+}
+
+/// `llama-server` Prometheus `/metrics` のテキストをパースする（純関数）。
+/// 実測済みの 7 指標のみを拾い、コメント・未知指標・非有限値は無視する。
+#[must_use]
+pub fn parse_prometheus_metrics(raw: &str) -> ResidentMetrics {
+    let mut m = ResidentMetrics::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (name, rest) = if let Some(brace_start) = trimmed.find('{') {
+            let Some(brace_end) = trimmed[brace_start..].find('}') else {
+                continue;
+            };
+            let end_idx = brace_start + brace_end + 1;
+            (&trimmed[..brace_start], trimmed[end_idx..].trim_start())
+        } else {
+            let Some((n, r)) = trimmed.split_once(char::is_whitespace) else {
+                continue;
+            };
+            (n, r.trim_start())
+        };
+        let Some(value_str) = rest.split_whitespace().next() else {
+            continue;
+        };
+        match name {
+            "llamacpp:prompt_tokens_total" => {
+                if let Some(v) = prom_u64(value_str) {
+                    m.prompt_tokens_total = Some(v);
+                }
+            }
+            "llamacpp:prompt_tokens_cached_total" => {
+                if let Some(v) = prom_u64(value_str) {
+                    m.prompt_tokens_cached_total = Some(v);
+                }
+            }
+            "llamacpp:prompt_seconds_total" => {
+                if let Some(v) = prom_secs_to_ms(value_str) {
+                    m.prompt_ms_total = Some(v);
+                }
+            }
+            "llamacpp:tokens_predicted_total" => {
+                if let Some(v) = prom_u64(value_str) {
+                    m.tokens_predicted_total = Some(v);
+                }
+            }
+            "llamacpp:tokens_predicted_seconds_total" => {
+                if let Some(v) = prom_secs_to_ms(value_str) {
+                    m.predicted_ms_total = Some(v);
+                }
+            }
+            "llamacpp:requests_processing" => {
+                if let Some(v) = prom_u64(value_str) {
+                    m.requests_processing = Some(v);
+                }
+            }
+            "llamacpp:requests_deferred" => {
+                if let Some(v) = prom_u64(value_str) {
+                    m.requests_deferred = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+/// 自前 `llama-server` の `/slots` と `/metrics` をベストエフォートで取得する（loopback 専用）。
+/// どちらかが失敗・非対応でもエラーにせず取れた項目だけ返す。
+pub async fn probe_resident_metrics(base_url: &str, timeout: Duration) -> Option<ResidentMetrics> {
+    let url = validate_loopback_url(base_url)?;
+    let base = normalized_base(&url);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .ok()?;
+    let mut merged = ResidentMetrics::default();
+    if let Ok(resp) = client
+        .get(format!("{base}/slots"))
+        .timeout(timeout)
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(text) = resp.text().await
+    {
+        merged.merge_from(parse_slots_json(&text));
+    }
+    if let Ok(resp) = client
+        .get(format!("{base}/metrics"))
+        .timeout(timeout)
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(text) = resp.text().await
+    {
+        merged.merge_from(parse_prometheus_metrics(&text));
+    }
+    (!merged.is_empty()).then_some(merged)
 }
 
 /// 状態・役割・probe から、人と Agent がすぐ打てる次の一手を組み立てる（calculation）。
@@ -1459,6 +1686,7 @@ mod tests {
         assert_eq!(args[host + 1], "127.0.0.1");
         assert!(args.contains(&"39281".to_string()));
         assert!(args.contains(&"Way-plamo3-Q4_K_M".to_string()));
+        assert!(args.contains(&"--metrics".to_string()));
     }
 
     #[test]
@@ -1698,6 +1926,49 @@ mod tests {
     }
 
     #[test]
+    fn parse_slots_json_extracts_ctx_and_processing() {
+        let raw = r#"[{"id":0,"n_ctx":4096,"speculative":false,"is_processing":false}]"#;
+        let m = parse_slots_json(raw);
+        assert_eq!(m.n_ctx, Some(4096));
+        assert_eq!(m.is_processing, Some(false));
+
+        let busy = r#"[{"id":0,"n_ctx":4096,"is_processing":false},{"id":1,"n_ctx":4096,"is_processing":true}]"#;
+        assert_eq!(parse_slots_json(busy).is_processing, Some(true));
+
+        assert!(parse_slots_json("not json").is_empty());
+        assert!(parse_slots_json("[]").is_empty());
+    }
+
+    #[test]
+    fn parse_prometheus_metrics_extracts_verified_llamacpp_counters() {
+        let raw = r#"
+# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 1058
+llamacpp:prompt_tokens_cached_total{model="sarashina"} 256
+llamacpp:prompt_seconds_total 1.25 1700000000
+llamacpp:tokens_predicted_total 42
+llamacpp:tokens_predicted_seconds_total 0.875
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:unknown_future_metric 999
+llamacpp:prompt_tokens_total NaN
+"#;
+        let m = parse_prometheus_metrics(raw);
+        assert_eq!(
+            m.prompt_tokens_total,
+            Some(1058),
+            "NaN must not clobber valid value"
+        );
+        assert_eq!(m.prompt_tokens_cached_total, Some(256));
+        assert_eq!(m.prompt_ms_total, Some(1250));
+        assert_eq!(m.tokens_predicted_total, Some(42));
+        assert_eq!(m.predicted_ms_total, Some(875));
+        assert_eq!(m.requests_processing, Some(1));
+        assert_eq!(m.requests_deferred, Some(0));
+    }
+
+    #[test]
     fn touch_and_publish_are_process_wide() {
         publish_endpoint(Some("http://127.0.0.1:39281".into()));
         assert_eq!(
@@ -1706,6 +1977,13 @@ mod tests {
         );
         publish_endpoint(None);
         assert_eq!(current_endpoint(), None);
+
+        let st = ResidentStatus::new(ResidentState::Ready, "llama-server", "ok");
+        publish_status(Some(st.clone()));
+        assert_eq!(current_status(), Some(st));
+        publish_status(None);
+        assert_eq!(current_status(), None);
+
         touch();
         assert!(last_use_secs() > 0);
     }
@@ -1715,5 +1993,10 @@ mod tests {
         let r = probe_models("https://example.com", Duration::from_millis(10)).await;
         assert!(!r.ok);
         assert!(r.error.unwrap().contains("loopback"));
+        assert!(
+            probe_resident_metrics("https://example.com", Duration::from_millis(10))
+                .await
+                .is_none()
+        );
     }
 }
