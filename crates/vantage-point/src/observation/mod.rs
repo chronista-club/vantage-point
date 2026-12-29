@@ -958,7 +958,7 @@ fn clip(text: String, truncated: &mut bool) -> String {
     )
 }
 
-fn mask_known_secrets(text: &str) -> String {
+pub(crate) fn mask_known_secrets(text: &str) -> String {
     static RULES: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
         [
             r"(?i)Bearer\s+[A-Za-z0-9._~+/-]{8,}",

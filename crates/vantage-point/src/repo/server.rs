@@ -87,8 +87,6 @@ pub(crate) async fn start_repo(
     // rustls 0.23+ は CryptoProvider の明示的な設定が必要
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    crate::trace_log::init_log_file();
-
     let hub = Hub::new();
 
     let actor_registry = Arc::new(RwLock::new(crate::capability::ActorRegistry::new()));

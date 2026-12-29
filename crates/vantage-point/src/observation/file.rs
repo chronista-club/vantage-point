@@ -90,13 +90,50 @@ fn lines(path: &Path, upper: Option<usize>) -> Result<(Vec<String>, String), Str
     Ok((rows, digest))
 }
 
+fn is_relevant_world_line(line: &str) -> bool {
+    const TERMS: &[&str] = &["world", "daemon", "startup", "shutdown", "error", "fail"];
+    if let Ok(doc) = club_kdl::Document::parse(line)
+        && let Some(node) = doc.nodes().first()
+    {
+        if matches!(node.name(), "warn" | "error") {
+            return true;
+        }
+        let haystack = [
+            node.arg(0).and_then(|v| v.as_string()),
+            node.prop("target").and_then(|v| v.as_string()),
+            node.prop("err").and_then(|v| v.as_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+        return haystack
+            .iter()
+            .any(|part| TERMS.iter().any(|term| part.contains(term)));
+    }
+    let lower = line.to_ascii_lowercase();
+    TERMS.iter().any(|term| lower.contains(term))
+}
+
+fn world_line_timestamp(line: &str) -> Option<String> {
+    if let Ok(doc) = club_kdl::Document::parse(line)
+        && let Some(ts) = doc
+            .nodes()
+            .first()
+            .and_then(|node| node.prop("ts"))
+            .and_then(|v| v.as_string())
+    {
+        return Some(ts.to_string());
+    }
+    line.split_whitespace()
+        .next()
+        .filter(|s| s.contains('T'))
+        .map(str::to_string)
+}
+
 fn parse(engine: &str, line: &str) -> Vec<ConversationEvent> {
     if engine == "world" {
-        let lower = line.to_ascii_lowercase();
-        let relevant = ["world", "daemon", "startup", "shutdown", "error", "fail"]
-            .iter()
-            .any(|term| lower.contains(term));
-        return if relevant {
+        return if is_relevant_world_line(line) {
             vec![ConversationEvent::Notice {
                 message: line.into(),
             }]
@@ -287,11 +324,7 @@ pub(super) fn read(
                 .ok()
                 .and_then(|v| v["timestamp"].as_str().map(str::to_string))
         } else if engine == "world" {
-            rows[pos]
-                .split_whitespace()
-                .next()
-                .filter(|s| s.contains('T'))
-                .map(str::to_string)
+            world_line_timestamp(&rows[pos])
         } else {
             None
         };
@@ -488,6 +521,26 @@ mod tests {
         assert_eq!(
             inspection.items[0].timestamp.as_deref(),
             Some("2026-01-01T00:01:00Z")
+        );
+        assert!(
+            matches!(&inspection.items[0].events[0], ConversationEvent::Notice { message } if message.contains("[REDACTED]") && !message.contains("abcdefghijklmnop"))
+        );
+    }
+
+    #[test]
+    fn service_log_parses_kdl_v2_without_matching_service_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.kdl.log");
+        let content = concat!(
+            "info ts=\"2026-12-29T04:18:10.123Z\" service=\"vp-daemon\" target=\"vantage_point::rpc\" \"rpc process.wire_recv ok\"\n",
+            "warn ts=\"2026-12-29T04:19:00.456Z\" service=\"vp-daemon\" target=\"vantage_point::rpc\" err=\"Bearer abcdefghijklmnop\" \"rpc process.board_update failed\"\n",
+        );
+        std::fs::write(&path, content).unwrap();
+        let inspection = inspect(&path, "world").unwrap();
+        assert_eq!(inspection.items.len(), 1);
+        assert_eq!(
+            inspection.items[0].timestamp.as_deref(),
+            Some("2026-12-29T04:19:00.456Z")
         );
         assert!(
             matches!(&inspection.items[0].events[0], ConversationEvent::Notice { message } if message.contains("[REDACTED]") && !message.contains("abcdefghijklmnop"))

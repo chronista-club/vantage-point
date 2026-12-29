@@ -235,66 +235,16 @@ impl VantageMcp {
         payload: serde_json::Value,
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value, McpError> {
-        use crate::trace_log::{TraceEntry, new_trace_id, write_trace};
-
-        let tid = new_trace_id();
-        let start = std::time::Instant::now();
-        write_trace(
-            &TraceEntry::new(
-                "quic",
-                &tid,
-                "request",
-                "INFO",
-                format!("process.{}", method),
-            )
-            .with_data(payload.clone()),
-        );
-
         let channel = self.get_quic_channel().await?;
-        let resp = match rpc::request_once(channel, "process", method, &payload, timeout).await {
-            Ok(resp) => resp,
-            Err(error) => {
-                write_trace(
-                    &TraceEntry::new(
-                        "quic",
-                        &tid,
-                        "response",
-                        "ERROR",
-                        format!("process.{} error: {}", method, error.message),
-                    )
-                    .with_elapsed(start.elapsed().as_millis() as u64),
-                );
-                return Err(error);
-            }
-        };
+        let resp = rpc::request_once(channel, "process", method, &payload, timeout).await?;
 
         if let Some(err_msg) = rpc_response_error(&resp) {
-            write_trace(
-                &TraceEntry::new(
-                    "quic",
-                    &tid,
-                    "response",
-                    "ERROR",
-                    format!("process.{} error: {}", method, err_msg),
-                )
-                .with_elapsed(start.elapsed().as_millis() as u64),
-            );
             return Err(McpError::internal_error(
                 format!("process.{}: {}", method, err_msg),
                 None,
             ));
         }
 
-        write_trace(
-            &TraceEntry::new(
-                "quic",
-                &tid,
-                "response",
-                "INFO",
-                format!("process.{} OK", method),
-            )
-            .with_elapsed(start.elapsed().as_millis() as u64),
-        );
         Ok(resp)
     }
 
@@ -637,8 +587,6 @@ async fn connect_quic(addr: &str) -> Result<Arc<rpc::Connection>, McpError> {
 
 pub async fn run_mcp_server() -> anyhow::Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-    crate::trace_log::init_log_file();
 
     let repo_path = resolve_repo_path().await;
 
