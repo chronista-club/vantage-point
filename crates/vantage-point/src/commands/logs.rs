@@ -168,13 +168,17 @@ impl LogFilter {
         })
     }
 
-    /// `club_kdl::Document::parse` の前に掛ける level 専用 pre-filter（他の項目は正規 parse に委譲して偽陰性を構造的に防ぐ）。
+    /// `club_kdl::Document::parse` の前に掛ける level pre-filter（引用・型注釈付きの先頭 token は正規 parse へ委譲）。
     fn pre_matches(&self, line: &str) -> bool {
         if line.is_empty() {
             return false;
         }
         if let Some(min) = self.min_level {
-            let Some(lvl) = LogLevel::parse_line_prefix(line) else {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('"') || trimmed.starts_with('(') {
+                return true;
+            }
+            let Some(lvl) = LogLevel::parse_line_prefix(trimmed) else {
                 return false;
             };
             if lvl < min {
@@ -295,18 +299,19 @@ fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
         let Some(key) = entry.name() else {
             continue;
         };
-        if matches!(
-            key,
-            "ts" | "service"
-                | "target"
-                | "trace_id"
-                | "repo"
-                | "lane"
-                | "session"
-                | "elapsed_ms"
-                | "bytes"
-                | "err"
-        ) {
+        let skip = match key {
+            "ts" | "service" => true,
+            "target" => target.is_some(),
+            "trace_id" => trace_id.is_some(),
+            "repo" => repo.is_some(),
+            "lane" => lane.is_some(),
+            "session" => session.is_some(),
+            "elapsed_ms" => elapsed_ms.is_some(),
+            "bytes" => bytes.is_some(),
+            "err" => err.is_some(),
+            _ => false,
+        };
+        if skip {
             continue;
         }
         let val = match entry.value() {
@@ -527,10 +532,8 @@ fn cursor_needs_reset(prev: Option<FileCursor>, len: u64, ino: Option<u64>) -> b
 }
 
 fn cmp_entry_ts(a: &LogEntry, b: &LogEntry) -> std::cmp::Ordering {
-    match (a.ts_utc, b.ts_utc) {
-        (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| a.ts.cmp(&b.ts)),
-        _ => a.ts.cmp(&b.ts),
-    }
+    // Option の順序（None < Some）をそのまま使い全順序を保証する。
+    a.ts_utc.cmp(&b.ts_utc).then_with(|| a.ts.cmp(&b.ts))
 }
 
 fn query_logs_with_snapshots(
@@ -602,7 +605,7 @@ fn sanitize_human(s: &str) -> String {
 }
 
 fn format_human(entry: &LogEntry) -> String {
-    let ts_short = entry.ts.get(11..23).unwrap_or(&entry.ts);
+    let ts_short = sanitize_human(entry.ts.get(11..23).unwrap_or(&entry.ts));
     let lvl = format!("{:5}", entry.level.to_ascii_uppercase());
     let mut extras = Vec::new();
     if let Some(tr) = &entry.trace_id {
@@ -1066,6 +1069,68 @@ mod tests {
         assert!(formatted.contains("lane=x"));
         assert!(formatted.contains("error=Invalid byte 3"));
         assert!(formatted.contains("failed\\nline2"));
+
+        let esc_ts = parse_kdl_log_line(
+            "info ts=\"\\u{1b}[31m\" service=\"svc\" \"ok\"",
+            Some("svc"),
+        )
+        .unwrap();
+        assert!(!format_human(&esc_ts).contains('\u{1b}'));
+
+        let wrong_types = parse_kdl_log_line(
+            "info ts=\"2026-12-29T04:00:00.000Z\" service=\"a\" session=\"ses_abc\" elapsed_ms=1.5 bytes=\"7\" err=#true repo=3 \"hello\"",
+            Some("a"),
+        )
+        .unwrap();
+        assert_eq!(
+            wrong_types.fields.get("session").and_then(|v| v.as_str()),
+            Some("ses_abc")
+        );
+        assert_eq!(
+            wrong_types
+                .fields
+                .get("elapsed_ms")
+                .and_then(|v| v.as_f64()),
+            Some(1.5)
+        );
+        assert_eq!(
+            wrong_types.fields.get("bytes").and_then(|v| v.as_str()),
+            Some("7")
+        );
+        assert_eq!(
+            wrong_types.fields.get("err").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            wrong_types.fields.get("repo").and_then(|v| v.as_i64()),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn cmp_entry_ts_is_total_order_and_quoted_level_passes_prefilter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = String::new();
+        for i in 0..40 {
+            lines.push_str(&format!(
+                "info ts=\"2026-12-29T10:00:{i:02}+09:00\" service=\"a\" \"tz{i}\"\n"
+            ));
+            lines.push_str(&format!(
+                "info ts=\"2026-12-29T02:00:{i:02}Z\" service=\"a\" \"utc{i}\"\n"
+            ));
+            lines.push_str(&format!(
+                "info ts=\"2026-12-29T05:00:{i:02}\" service=\"a\" \"bad{i}\"\n"
+            ));
+        }
+        lines.push_str("\"info\" ts=\"2026-12-29T03:00:00.000Z\" service=\"a\" \"quoted_level\"\n");
+        fs::write(dir.path().join("a.kdl.log"), lines).unwrap();
+        let filter = LogFilter {
+            min_level: Some(LogLevel::Info),
+            ..LogFilter::default()
+        };
+        let got = query_logs(dir.path(), &filter, 200);
+        assert_eq!(got.len(), 121);
+        assert!(got.iter().any(|e| e.msg == "quoted_level"));
     }
 
     #[test]
