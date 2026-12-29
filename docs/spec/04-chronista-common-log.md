@@ -57,7 +57,7 @@ info ts="2026-12-29T04:18:10.123Z" service="vp-daemon" target="vantage_point::mc
 |---|---|---|---|
 | `<level>` | ノード名 | ident | `trace` / `debug` / `info` / `warn` / `error` |
 | `ts` | property | string | UTC RFC 3339（ミリ秒精度、`Z` 終端） |
-| `service` | property | string | 発行元サービス識別子（例: `vp-daemon`, `vp-app`, `chronista-hub`, `creo-memories`, `lnx-server`, `vp-apple`） |
+| `service` | property | string | 発行元プロセス単位のサービス識別子（同一製品で server / desktop 等が同時稼働する場合は分離する。例: `vp-daemon`, `vp-app`, `chronista-hub-server`, `chronista-hub-desktop`, `chronista-hub-ios`, `creo-memories`, `lnx-server`, `vp-apple`） |
 | `<msg>` | 第 1 引数 | string | 人間が 1 秒で意味を掴める短い要約 |
 
 **標準相関プロパティ（該当する文脈があれば必ず揃える）:**
@@ -78,6 +78,7 @@ info ts="2026-12-29T04:18:10.123Z" service="vp-daemon" target="vantage_point::mc
 **Acceptance Criteria:**
 - [ ] 同一意味の別名キー（例: `duration_ms` / `latency` / `len`）を増やさず、上表の標準名を使う
 - [ ] `trace_id` は複数プロセス間で衝突しない形式（ULID / UUIDv7 等の時刻順・グローバル一意 ID）とし、プロセス内連番（`t-0000` 等）を使わない
+- [ ] 受信境界で受け入れる `trace_id` は ASCII 印字可能文字（空白・制御文字除く）・64 文字以内に制限し、不正値は無視してログ肥大化・エスケープ崩れを防ぐ
 
 ### REQ-CLOG-003: 本文ダンプ禁止と秘匿境界
 
@@ -105,20 +106,26 @@ info ts="2026-12-29T04:18:10.123Z" service="vp-daemon" target="vantage_point::mc
 - プロファイル分離: `VP_PROFILE=dev` 等の非本番 profile ではディレクトリ（またはファイル名 `<service>-<profile>.kdl.log`）を分離し、本番ログと混ぜない
 - iOS / リモート端末: 各自のローカル領域に同形式で書き、必要な時だけ `club-unison` 経由で取得する
 
-**構造化ログ以外の分類:**
-- **退避箱（生出力）**: `launchd.*.log` / `app.stdout.log` / `bokka/llama-server.log` のように外部 OS・サブプロセスが直接書く出力は `.kdl.log` に混ぜず、別名・別管理（起動時切り詰めまたはサイズ上限）とする
-- **Run 単位ログ**: `chains/logs/*.log` はそのまま維持する
+- **構造化ログ以外の分類**:
+  - **退避箱（生出力）**: `launchd.*.log` / `app.stdout.log` / `bokka/llama-server.log` のように外部 OS・サブプロセスが直接書く出力は `.kdl.log` に混ぜず、別名・別管理（起動時切り詰めまたはサイズ上限）とする
+  - **oneshot 死活監視**: 毎分起動する短命プローブ（例: Hub 同梱の `quic_probe`）は単一ライター競合を避けるためファイル出力せず stderr / journald 維持とする
+  - **本番コンテナ**: `CHRONISTA_LOG_DIR=/app/data/log` 等で永続ボリュームへ出しつつ、`journalctl` 監視を壊さないよう stderr 併記（dual layer）を選べるようにする
+  - **Run 単位ログ**: `chains/logs/*.log` はそのまま維持する
 
 **Acceptance Criteria:**
-- [ ] 構造化ログファイル名は `<service>.kdl.log` とする（例: `vp-daemon.kdl.log`, `vp-app.kdl.log`, `chronista-hub.kdl.log`）
+- [ ] 構造化ログファイル名は `<service>.kdl.log` とする（例: `vp-daemon.kdl.log`, `vp-app.kdl.log`, `chronista-hub-server.kdl.log`, `chronista-hub-desktop.kdl.log`）
 - [ ] 移行済みの旧ログ（`debug.log`、`resume_failures.log` 等）は書き手を撤去したうえで整理方針を明記する
 
 ### REQ-CLOG-006: `trace_id` の受け渡し（`VP ↔ chronista-hub` 先行）
 
+`chronista-hub` 側の実コードは要求型で `#[serde(deny_unknown_fields)]` を徹底しているため、JSON payload の予約キーではなく **`club-unison` 共通エンベロープの拡張** を採用する。
+
 **Acceptance Criteria:**
 - [ ] リクエスト起点（VP / Hub いずれか）で `trace_id` が無ければ新規採番し、応答・下流呼び出し・エラーログへ同じ `trace_id` を引き継ぐ
-- [ ] `club-unison` 経由の通信（`nodes.Discover` / `relay` / `rooms` 等）で `trace_id` を運ぶ方法（payload フィールドか共通メタデータか）を `chronista-hub` 側と合意して design に固定する
-- [ ] `trace_id` を知らない旧相手・欠落時はエラーにせず、受信側で新規採番または省略して後方互換を保つ
+- [ ] `club-unison` の wire フレーム（`crates/unison-protocol/proto/protocol.proto` の `ProtocolMessage`）へ `string trace_id = 5;` を追加する（proto3 後方互換・`JsonCodec` / `ProtoCodec` / `BuffaCodec` 非依存・`relay` 透過）
+- [ ] HTTP REST 併用箇所（`/v1/*` 等）では `x-trace-id` または W3C `traceparent` ヘッダから同一の span へ引き継ぐ
+- [ ] 受信ディスパッチ入口で境界検証（ASCII 印字可能・64 文字以内）を行い、`tracing::info_span!("unison.req", trace_id = ...)` 相当へ載せる
+- [ ] `trace_id` を知らない旧相手・空文字・不正値はエラーにせず、後方互換を保つ
 
 ### REQ-CLOG-007: 共通の読む面（人間 & AI Agent）
 
@@ -144,12 +151,18 @@ info ts="2026-12-29T04:18:10.123Z" service="vp-daemon" target="vantage_point::mc
 3. **Step 3（`VP ↔ chronista-hub` 実証）**: `chronista-hub` 側にも同形式と `trace_id` 伝播を入れ、`vp logs --trace <id>` で両サービスの 1 往復を実戦確認する。
 4. **Step 4（`club-log` 切り出し判断）**: Step 3 の実戦感をもとに、`club-kdl` / `club-unison` の兄弟として `club-log` crate を切り出すか決め、他 repo へ横展開する。
 
-## Open Questions（`chronista-hub` すり合わせ事項）
+## Open Questions（Resolved / 残り確認）
 
-1. `chronista-hub` の現在のログ出力先・ローテーション・環境変数規約はどうなっているか？
-2. `chronista-hub` はローカル稼働時 `~/.local/state/chronista/log/chronista-hub.kdl.log` をそのまま使えるか？（本番サーバー稼働時は `CHRONISTA_LOG_DIR` 等で分離想定）
-3. `club-unison` 経由で `trace_id` を運ぶ場合、`request` payload の予約フィールド（例: `_trace_id`）と `club-unison` 側の共通メタ/ヘッダ拡張のどちらが筋が良いか？
+`chronista-hub` lead とのすり合わせ結果（2026-12-29、wire `01a2c02f-8770-701f-8e62-2f126369d8cd`）:
+1. **現状構成（Resolved）**: Hub の 3 エントリ（`chronista-hub-server` / `lobby-desktop` / `lobby-ffi`）はいずれも素の `tracing_subscriber::fmt()`（ローカルは stdout のみ、本番 Quadlet は journald 任せ）。
+2. **置き場と service 分離（Resolved）**: `~/.local/state/chronista/log/`（`CHRONISTA_LOG_DIR` 上書き可）に賛成。ただし `chronista-hub-server` / `chronista-hub-desktop` / `chronista-hub-ios` に `service` 名を分離し、`quic_probe` は除外、本番コンテナ向けに stderr 併記オプションを持つ。
+3. **`trace_id` 伝搬（Resolved）**: `deny_unknown_fields` 衝突を避けるため、`club-unison` の `ProtocolMessage` に `string trace_id = 5;` を追加する方針で合意（HTTP 併用箇所は `x-trace-id` / `traceparent`）。
+
+残り確認（Step 3 着手時）:
+- `club-unison` の `ProtocolMessage.trace_id = 5` 追加 PR のリリース・VP / Hub 同時 bump 段取り
+- 本番コンテナ向け dual layer（ファイル + stderr 併記）の env 名
 
 ## Status log
 
 - 2026-12-29: Conception 合意（`mem_1CiVRsk5Rx1LV78Y1gHS9k`）を受け Draft 作成。Step 1–3 アクションは `mem_1CiVRubVYfRZcdJeZhAZw6`。
+- 2026-12-29: `chronista-hub` lead の回答（`01a2c02f-8770-701f-8e62-2f126369d8cd`）を反映（`service` 分離・oneshot 除外・コンテナ stderr 併記・`club-unison` `ProtocolMessage.trace_id = 5`・境界検証規則）。
