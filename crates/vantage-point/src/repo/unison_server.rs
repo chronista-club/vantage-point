@@ -46,7 +46,157 @@ pub(crate) fn payload_session_key(
     }
 }
 
+/// ペイロード本文を serialize せずに概算バイト数を見積もる（HTML/Markdown 全文ダンプ禁止用）。
+fn json_approx_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(n) => n.to_string().len(),
+        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::Array(items) => {
+            2 + items
+                .iter()
+                .map(|v| json_approx_bytes(v) + 1)
+                .sum::<usize>()
+        }
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + json_approx_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn is_high_freq_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "wire_unread_count"
+            | "wire_latest_msg"
+            | "wire_needs_user_pending"
+            | "lanes_list"
+            | "terminal_write"
+            | "terminal_resize"
+    )
+}
+
+fn summarize_rpc_error(err: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let masked = crate::observation::mask_known_secrets(err);
+    let flat: String = masked
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if flat.chars().count() > MAX_CHARS {
+        format!("{}…", flat.chars().take(MAX_CHARS).collect::<String>())
+    } else {
+        flat
+    }
+}
+
 pub(crate) async fn dispatch_repo_method(
+    state: &Arc<RepoState>,
+    method: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let started = std::time::Instant::now();
+    let repo = state.repo_name.clone();
+    let lane = payload
+        .get("lane")
+        .or_else(|| payload.get("address"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let session = payload
+        .get("session")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n >= 1);
+    let bytes = json_approx_bytes(&payload);
+
+    let result = dispatch_repo_method_inner(state, method, payload).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    match &result {
+        Ok(_) if is_high_freq_rpc(method) => match (lane.as_deref(), session) {
+            (Some(l), Some(s)) => tracing::debug!(
+                target: "vantage_point::rpc",
+                repo = %repo, lane = %l, session = s, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+            (Some(l), None) => tracing::debug!(
+                target: "vantage_point::rpc",
+                repo = %repo, lane = %l, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+            (None, Some(s)) => tracing::debug!(
+                target: "vantage_point::rpc",
+                repo = %repo, session = s, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+            (None, None) => tracing::debug!(
+                target: "vantage_point::rpc",
+                repo = %repo, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+        },
+        Ok(_) => match (lane.as_deref(), session) {
+            (Some(l), Some(s)) => tracing::info!(
+                target: "vantage_point::rpc",
+                repo = %repo, lane = %l, session = s, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+            (Some(l), None) => tracing::info!(
+                target: "vantage_point::rpc",
+                repo = %repo, lane = %l, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+            (None, Some(s)) => tracing::info!(
+                target: "vantage_point::rpc",
+                repo = %repo, session = s, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+            (None, None) => tracing::info!(
+                target: "vantage_point::rpc",
+                repo = %repo, bytes, elapsed_ms,
+                "rpc process.{method} ok"
+            ),
+        },
+        Err(err) => {
+            let err_summary = summarize_rpc_error(err);
+            match (lane.as_deref(), session) {
+                (Some(l), Some(s)) => tracing::warn!(
+                    target: "vantage_point::rpc",
+                    repo = %repo, lane = %l, session = s, bytes, elapsed_ms, err = %err_summary,
+                    "rpc process.{method} failed"
+                ),
+                (Some(l), None) => tracing::warn!(
+                    target: "vantage_point::rpc",
+                    repo = %repo, lane = %l, bytes, elapsed_ms, err = %err_summary,
+                    "rpc process.{method} failed"
+                ),
+                (None, Some(s)) => tracing::warn!(
+                    target: "vantage_point::rpc",
+                    repo = %repo, session = s, bytes, elapsed_ms, err = %err_summary,
+                    "rpc process.{method} failed"
+                ),
+                (None, None) => tracing::warn!(
+                    target: "vantage_point::rpc",
+                    repo = %repo, bytes, elapsed_ms, err = %err_summary,
+                    "rpc process.{method} failed"
+                ),
+            }
+        }
+    }
+    result
+}
+
+async fn dispatch_repo_method_inner(
     state: &Arc<RepoState>,
     method: &str,
     payload: serde_json::Value,

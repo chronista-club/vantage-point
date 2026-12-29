@@ -1,3 +1,5 @@
+//! `vp-app` の 1 行 KDL v2 ログ formatter（`vp_paths::kdl_log` 準拠）。
+
 use std::fmt;
 
 use tracing::{Event, Subscriber};
@@ -6,6 +8,9 @@ use tracing_subscriber::fmt::FormatEvent;
 use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::registry::LookupSpan;
+use vp_paths::kdl_log::{
+    format_kdl_bool, format_kdl_f64, is_reserved_header_key, kdl_string, write_kdl_prop,
+};
 
 pub struct KdlFormatter;
 
@@ -31,9 +36,10 @@ where
         let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         write!(
             writer,
-            "{} ts={} target={}",
+            "{} ts={} service={} target={}",
             level,
             kdl_string(&ts),
+            kdl_string("vp-app"),
             kdl_string(meta.target())
         )?;
 
@@ -68,7 +74,10 @@ impl tracing::field::Visit for KdlVisitor<'_, '_> {
             self.message = Some(value.to_string());
             return;
         }
-        if let Err(e) = write!(self.writer, " {}={}", field.name(), kdl_string(value)) {
+        if is_reserved_header_key(field.name()) {
+            return;
+        }
+        if let Err(e) = write_kdl_prop(self.writer, field.name(), &kdl_string(value)) {
             self.error = Some(e);
         }
     }
@@ -77,71 +86,54 @@ impl tracing::field::Visit for KdlVisitor<'_, '_> {
         if self.error.is_some() {
             return;
         }
-        let s = format!("{:?}", value);
+        let s = format!("{value:?}");
         if field.name() == "message" {
             self.message = Some(s);
             return;
         }
-        if let Err(e) = write!(self.writer, " {}={}", field.name(), kdl_string(&s)) {
+        if is_reserved_header_key(field.name()) {
+            return;
+        }
+        if let Err(e) = write_kdl_prop(self.writer, field.name(), &kdl_string(&s)) {
             self.error = Some(e);
         }
     }
 
     fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        if self.error.is_some() {
+        if self.error.is_some() || is_reserved_header_key(field.name()) {
             return;
         }
-        if let Err(e) = write!(self.writer, " {}={}", field.name(), value) {
+        if let Err(e) = write_kdl_prop(self.writer, field.name(), &value.to_string()) {
             self.error = Some(e);
         }
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        if self.error.is_some() {
+        if self.error.is_some() || is_reserved_header_key(field.name()) {
             return;
         }
-        if let Err(e) = write!(self.writer, " {}={}", field.name(), value) {
+        if let Err(e) = write_kdl_prop(self.writer, field.name(), &value.to_string()) {
             self.error = Some(e);
         }
     }
 
     fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
-        if self.error.is_some() {
+        if self.error.is_some() || is_reserved_header_key(field.name()) {
             return;
         }
-        if let Err(e) = write!(self.writer, " {}={}", field.name(), value) {
+        if let Err(e) = write_kdl_prop(self.writer, field.name(), &format_kdl_f64(value)) {
             self.error = Some(e);
         }
     }
 
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        if self.error.is_some() {
+        if self.error.is_some() || is_reserved_header_key(field.name()) {
             return;
         }
-        if let Err(e) = write!(self.writer, " {}={}", field.name(), value) {
+        if let Err(e) = write_kdl_prop(self.writer, field.name(), format_kdl_bool(value)) {
             self.error = Some(e);
         }
     }
-}
-
-fn kdl_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r"\\"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            '\t' => out.push_str(r"\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!(r"\u{{{:x}}}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
@@ -149,20 +141,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escape_quotes_backslash_newline() {
-        assert_eq!(kdl_string(r#"he said "hi""#), r#""he said \"hi\"""#);
-        assert_eq!(kdl_string(r"path\to\file"), r#""path\\to\\file""#);
-        assert_eq!(kdl_string("line1\nline2"), r#""line1\nline2""#);
-        assert_eq!(kdl_string("col\tval"), r#""col\tval""#);
-    }
-
-    #[test]
-    fn escape_control_char() {
-        assert_eq!(kdl_string("\x01"), r#""\u{1}""#);
-    }
-
-    #[test]
-    fn plain_string() {
-        assert_eq!(kdl_string("hello world"), r#""hello world""#);
+    fn kdl_formatter_emits_valid_kdl_v2_with_service_and_bools() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .event_format(KdlFormatter)
+            .with_writer(|| {
+                // Capture output into a thread-local buffer.
+                BufWriter
+            })
+            .finish();
+        struct BufWriter;
+        thread_local! {
+            static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                BUF.with(|b| b.borrow_mut().extend_from_slice(buf));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        BUF.with(|b| b.borrow_mut().clear());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                ok = true,
+                retried = false,
+                elapsed_ms = 7,
+                "vp-app test \"msg\""
+            );
+        });
+        let raw = BUF.with(|b| String::from_utf8(b.borrow().clone()).unwrap());
+        let doc = club_kdl::Document::parse(raw.trim())
+            .unwrap_or_else(|e| panic!("invalid KDL v2: {raw}\nerr={e}"));
+        let node = doc.nodes().first().expect("1 node");
+        assert_eq!(node.name(), "info");
+        assert_eq!(
+            node.prop("service").and_then(|v| v.as_string()),
+            Some("vp-app")
+        );
+        assert_eq!(node.prop("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(node.prop("retried").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            node.prop("elapsed_ms").and_then(|v| v.as_integer()),
+            Some(7)
+        );
     }
 }

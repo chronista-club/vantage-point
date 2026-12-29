@@ -3,8 +3,7 @@
 
 use std::path::PathBuf;
 
-pub const LOG_MAX_BYTES: usize = 10 * 1024 * 1024;
-pub const LOG_KEEP_FILES: usize = 5;
+pub use vp_paths::kdl_log::{LOG_KEEP_FILES, LOG_MAX_BYTES};
 
 pub struct LogInitResult {
     pub log_dir: PathBuf,
