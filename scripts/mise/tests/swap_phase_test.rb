@@ -230,6 +230,11 @@ class SwapPhaseTest < Minitest::Test
         base2 = File.size(log)
         File.open(log, 'a') { |f| f.puts('info "[vp-bundle] ready"') }
         assert_equal true, wait_app_ready(base2, timeout: 1)
+
+        # ローテーションで縮小・置換された場合も先頭から ready を検知する
+        File.write(log, "info \"[vp-gpui] ready\"\n")
+        assert_equal true, wait_app_ready({ size: 10_485_761, ino: File.stat(log).ino }, timeout: 1)
+        assert_equal true, wait_app_ready({ size: 0, ino: File.stat(log).ino + 1 }, timeout: 1)
       end
     ensure
       singleton_class.send(:remove_method, :app_log_path)

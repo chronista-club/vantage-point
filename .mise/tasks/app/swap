@@ -171,21 +171,31 @@ end
 def app_log_path = VP.chronista_log_file("vp-app")
 
 # 起動を要求する**前**の log 末尾位置。file 不在なら 0 (これから作られる)。
+# ローテーション (inode 変化 / サイズ縮小) 後でも新ファイルの ready を見落とさないよう ino も保持する。
 def app_log_pos
   log = app_log_path
-  File.exist?(log) ? File.size(log) : 0
+  return { size: 0, ino: nil } unless File.exist?(log)
+
+  st = File.stat(log)
+  { size: st.size, ino: st.ino }
 end
 
 def wait_app_ready(base, timeout: 30)
+  base_size, base_ino = base.is_a?(Hash) ? [base[:size].to_i, base[:ino]] : [base.to_i, nil]
   log = app_log_path
   VP.log "waiting for app ready (#{log})…"
   deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
   loop do
-    if File.exist?(log) && File.size(log) > base
-      fresh = File.open(log, "rb") { |f| f.seek(base); f.read } || ""
-      if fresh.include?("[vp-gpui] ready") || fresh.include?("[vp-bundle] ready")
-        VP.log "#{VP.icon(:ok)} app ready"
-        return true
+    if File.exist?(log)
+      st = File.stat(log)
+      rotated = (!base_ino.nil? && st.ino != base_ino) || st.size < base_size
+      read_from = rotated ? 0 : base_size
+      if st.size > read_from
+        fresh = File.open(log, "rb") { |f| f.seek(read_from); f.read } || ""
+        if fresh.include?("[vp-gpui] ready") || fresh.include?("[vp-bundle] ready")
+          VP.log "#{VP.icon(:ok)} app ready"
+          return true
+        end
       end
     end
     if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
