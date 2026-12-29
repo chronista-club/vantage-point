@@ -321,6 +321,7 @@ artifact の掃除は `VP_GC_DRY=1 mise run dev:gc` で対象を見てから `mi
 | `vp daemon start\|stop\|status\|restart` | daemon 管理（全 repo に影響） |
 | `vp daemon install\|uninstall` | daemon の常駐設定 |
 | `vp logs [--service] [--trace] [--level] [--since] [-f] [--json]` | Chronista 共通 KDL v2 ログ横断 reader |
+| `vp stats [--since] [--service] [--json]` | ヘルス & KDL ログ派生 SQLite 集計（[spec 05](docs/spec/05-chronista-monitoring.md)） |
 | `vp app start\|stop` | GUI 起動・停止 |
 | `vp shot` | app window の PNG capture |
 | `vp lane new\|list\|history` | lane 作成・一覧・見送り履歴 |

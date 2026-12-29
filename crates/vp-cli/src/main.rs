@@ -90,6 +90,9 @@ enum Commands {
     /// Chronista 共通 1 行 KDL v2 ログの横断 reader（`~/.local/state/chronista/log/*.kdl.log`）
     Logs(commands::logs::LogsArgs),
 
+    /// Chronista 監視基盤のヘルス & ログ集計（Live Snapshot + 派生 SQLite 索引）
+    Stats(commands::stats::StatsArgs),
+
     /// dev-flow primitives — lead × sub × Memory orchestration の core 操作
     ///
     /// `vp flow handoff <name> --task-spec <file or ->` で sub 作成 + wire_send + nudge を atomic に。
@@ -547,6 +550,7 @@ fn main() -> Result<()> {
             rt.block_on(commands::events::run(args))
         }
         Commands::Logs(args) => commands::logs::run(args),
+        Commands::Stats(args) => commands::stats::run(args),
         Commands::Flow(cmd) => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::flow::run(cmd))
