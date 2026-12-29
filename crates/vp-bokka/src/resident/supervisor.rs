@@ -72,8 +72,25 @@ struct Managed {
     child: Child,
     base: String,
     model: GgufCandidate,
+    explicit_gguf: bool,
     started: Instant,
     ready: bool,
+}
+
+/// 稼働中の `llama-server` を `bokka.kdl` / env の `.gguf` 変更で入れ替えるべきか判定する（純関数）。
+fn should_restart_for_gguf(
+    running_path: &Path,
+    running_explicit: bool,
+    desired: &crate::config::ResidentGgufSetting,
+) -> bool {
+    match desired {
+        crate::config::ResidentGgufSetting::Set(want) => {
+            want != running_path && gguf_candidate_from_path(want).is_some()
+        }
+        crate::config::ResidentGgufSetting::Unset => running_explicit,
+        // 編集中の一時的な構文エラーでは稼働中のサーバーを止めない。
+        crate::config::ResidentGgufSetting::Invalid => false,
+    }
 }
 
 /// 自前 `llama-server` 実行中に見つかった外部サーバー（LM Studio 等）へ切り替えるべきか判定する（純関数）。
@@ -374,9 +391,9 @@ impl Supervisor {
             self.idle_at_secs = None;
         }
 
-        let inputs = self.observe().await;
-        let plan = plan_backend(&inputs.0);
-        if let Some(probe) = Self::fallback_loaded_non_chat_probe(&plan, inputs.1.as_ref()) {
+        let (inputs, probe, explicit_gguf) = self.observe().await;
+        let plan = plan_backend(&inputs);
+        if let Some(probe) = Self::fallback_loaded_non_chat_probe(&plan, probe.as_ref()) {
             publish_endpoint(None);
             self.failures = 0;
             self.write(Self::ready_status(
@@ -390,7 +407,7 @@ impl Supervisor {
         }
         match plan {
             BackendPlan::Existing { base_url, source } => {
-                let probe = match &inputs.1 {
+                let probe = match &probe {
                     Some(p) if p.endpoint == base_url => p.clone(),
                     _ => probe_models(&base_url, PROBE_TIMEOUT).await,
                 };
@@ -427,7 +444,7 @@ impl Supervisor {
                     self.write(st);
                     return;
                 }
-                self.spawn_llama(bin, model, port);
+                self.spawn_llama(bin, model, port, explicit_gguf);
             }
             BackendPlan::StartLms { bin } => {
                 if self.lms_attempted {
@@ -468,8 +485,15 @@ impl Supervisor {
         }
     }
 
-    /// 計画の材料を集める（probe と探索）。2 つ目は override / 探索で応答した probe（再利用用）。
-    async fn observe(&self) -> (PlanInputs, Option<ProbeResult>) {
+    fn configured_gguf(&self) -> crate::config::ResidentGgufSetting {
+        if let Some(path) = self.cfg.settings.gguf_override.clone() {
+            return crate::config::ResidentGgufSetting::Set(path);
+        }
+        crate::config::load_resident_gguf_state(&self.cfg.config_path)
+    }
+
+    /// 計画の材料を集める（probe と探索）。2 つ目は再利用 probe、3 つ目は `inputs.gguf` を明示指定から組んだか。
+    async fn observe(&self) -> (PlanInputs, Option<ProbeResult>, bool) {
         let s = &self.cfg.settings;
         let mut inputs = PlanInputs {
             override_url: s.override_url.clone(),
@@ -490,7 +514,7 @@ impl Supervisor {
                     reuse = Some(p);
                 }
             }
-            return (inputs, reuse);
+            return (inputs, reuse, false);
         }
         let resident_base = loopback_base_for_port(s.port);
         let resident = probe_models(&resident_base, PROBE_TIMEOUT).await;
@@ -514,18 +538,21 @@ impl Supervisor {
         // 孤児 Resident 稼働中でも、自己ポート以外の PROBE_PORTS にチャット対応サーバーがあれば優先する。
         if inputs.probed_url.is_none() && resident.ok {
             inputs.resident_alive = true;
-            return (inputs, Some(resident));
+            return (inputs, Some(resident), false);
         }
         let exists = |p: &std::path::Path| p.is_file();
         inputs.llama_server = detect_llama_server(|k| std::env::var(k).ok(), exists);
         inputs.lms = detect_lms(self.cfg.home.as_deref(), exists);
-        inputs.gguf = match s.gguf_override.clone() {
-            Some(p) => tokio::task::spawn_blocking(move || {
+        let configured = self.configured_gguf();
+        let explicit_gguf = matches!(configured, crate::config::ResidentGgufSetting::Set(_));
+        inputs.gguf = match configured {
+            crate::config::ResidentGgufSetting::Set(p) => tokio::task::spawn_blocking(move || {
                 gguf_candidate_from_path(&p).into_iter().collect()
             })
             .await
             .unwrap_or_default(),
-            None => {
+            crate::config::ResidentGgufSetting::Unset
+            | crate::config::ResidentGgufSetting::Invalid => {
                 let roots = super::default_gguf_roots(
                     self.cfg.home.as_deref(),
                     self.cfg.models_dir.as_deref(),
@@ -535,10 +562,10 @@ impl Supervisor {
                     .unwrap_or_default()
             }
         };
-        (inputs, reuse)
+        (inputs, reuse, explicit_gguf)
     }
 
-    fn spawn_llama(&mut self, bin: PathBuf, model: GgufCandidate, port: u16) {
+    fn spawn_llama(&mut self, bin: PathBuf, model: GgufCandidate, port: u16, explicit_gguf: bool) {
         let log_path = server_log_path(&self.cfg.state_dir);
         if let Some(dir) = log_path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -576,6 +603,7 @@ impl Supervisor {
                     child,
                     base: loopback_base_for_port(port),
                     model,
+                    explicit_gguf,
                     started: Instant::now(),
                     ready: false,
                 });
@@ -621,7 +649,35 @@ impl Supervisor {
             self.write(st);
             return;
         }
-        let base = m.base.clone();
+        let desired_gguf = self.configured_gguf();
+        let (restart_for_gguf, running_path, base) = {
+            let Some(m) = self.child.as_ref() else {
+                return;
+            };
+            (
+                should_restart_for_gguf(&m.model.path, m.explicit_gguf, &desired_gguf),
+                m.model.path.clone(),
+                m.base.clone(),
+            )
+        };
+        if restart_for_gguf {
+            tracing::info!(
+                "bokka-resident: 設定変更のため llama-server を入れ替えます (from={}, to={:?})",
+                running_path.display(),
+                desired_gguf
+            );
+            self.stop_child().await;
+            publish_endpoint(None);
+            self.failures = 0;
+            self.next_spawn_at = None;
+            self.idle_at_secs = None;
+            self.write(ResidentStatus::new(
+                ResidentState::Starting,
+                "llama-server",
+                "設定変更のためモデルを入れ替えています",
+            ));
+            return;
+        }
         // override 未設定時は後から起動した LM Studio 等（:1234）を検出し、見つかったら切り替える。
         let no_override = self
             .cfg
@@ -763,7 +819,8 @@ mod tests {
             last_written: None,
             last_external_probe_at: None,
         };
-        let (inputs, _) = sup.observe().await;
+        let (inputs, _, explicit_gguf) = sup.observe().await;
+        assert!(explicit_gguf);
         assert!(
             inputs.gguf.is_empty(),
             "VP_BOKKA_GGUF が mmproj を指すときは候補から除外すべき: {:?}",
@@ -1022,5 +1079,60 @@ mod tests {
         );
         assert_eq!(st.available_models, non_chat_probe.models);
         assert!(st.message.contains("汎用チャットモデルは未ロード"));
+    }
+
+    #[test]
+    fn should_restart_for_gguf_switches_only_for_valid_changes_or_cleared_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("plamo-3-0.8b.gguf");
+        let b = tmp.path().join("sarashina2.2-3b-instruct-Q4_K_M.gguf");
+        let bad = tmp.path().join("mmproj-model.gguf");
+        let missing = tmp.path().join("missing.gguf");
+        std::fs::write(&a, b"gguf").unwrap();
+        std::fs::write(&b, b"gguf").unwrap();
+        std::fs::write(&bad, b"gguf").unwrap();
+
+        use crate::config::ResidentGgufSetting;
+
+        assert!(!should_restart_for_gguf(
+            &a,
+            true,
+            &ResidentGgufSetting::Set(a.clone())
+        ));
+        assert!(should_restart_for_gguf(
+            &a,
+            false,
+            &ResidentGgufSetting::Set(b.clone())
+        ));
+        assert!(should_restart_for_gguf(
+            &a,
+            true,
+            &ResidentGgufSetting::Set(b.clone())
+        ));
+        assert!(!should_restart_for_gguf(
+            &a,
+            false,
+            &ResidentGgufSetting::Set(bad)
+        ));
+        assert!(!should_restart_for_gguf(
+            &a,
+            false,
+            &ResidentGgufSetting::Set(missing)
+        ));
+        assert!(!should_restart_for_gguf(
+            &a,
+            false,
+            &ResidentGgufSetting::Unset
+        ));
+        assert!(should_restart_for_gguf(
+            &b,
+            true,
+            &ResidentGgufSetting::Unset
+        ));
+        assert!(!should_restart_for_gguf(
+            &b,
+            true,
+            &ResidentGgufSetting::Invalid
+        ));
     }
 }

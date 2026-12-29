@@ -36,12 +36,9 @@ const MAX_PENDING_ASSISTANT_CHARS: usize = 1600;
 const MAX_PENDING_USER_ITEMS: usize = 4;
 
 const SYSTEM_PROMPT: &str = "\
-会話の作業対象と作業内容を、簡潔な日本語の体言止めで表してください。\n\
-タイトル本文を1行だけ出力してください。\n\
-例:\n\
-右レールのショートカット追加\n\
-Codex 起動時エラーの調査\n\
-agent@machine 別名受理の実装\n";
+開発セッションの会話内容から、現在の作業対象と作業内容がひと目で分かる\
+簡潔な日本語の体言止めタイトルを1行だけ出力してください。\
+説明文・前置き・引用符・句点・ラベル・思考過程は出力しないでください。\n";
 
 /// 1 回目が英語だけだった時の補強指示（日本語必須ガード）。
 const JAPANESE_REINFORCEMENT: &str = "\
@@ -352,6 +349,9 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     temperature: f32,
     max_tokens: u32,
+    stop: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget_tokens: Option<u32>,
     messages: Vec<ChatMessage<'a>>,
 }
 
@@ -434,39 +434,68 @@ impl LocalTitleInfer for LocalHttpInferClient {
         } else {
             SYSTEM_PROMPT.to_string()
         };
-        let req_body = ChatCompletionRequest {
-            model: &model,
-            temperature: if strict_japanese { 0.2 } else { 0.1 },
-            max_tokens: 64,
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: &system,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: &user_content,
-                },
-            ],
-        };
         let url = format!("{}/v1/chat/completions", ep.base_url);
-        let resp = ep
-            .client
-            .post(&url)
-            .timeout(ep.chat_timeout)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::debug!(
-                    "session_title_watcher: /v1/chat/completions 失敗 (model={model}, no-op): {e}"
-                );
-                if e.is_timeout() {
-                    format!("推論がタイムアウトしました (model={model})")
-                } else {
-                    format!("推論先へ接続できません (model={model})")
+        let mut resp = None;
+        for thinking_budget_tokens in [Some(0), None] {
+            let req_body = ChatCompletionRequest {
+                model: &model,
+                temperature: if strict_japanese { 0.2 } else { 0.1 },
+                max_tokens: 64,
+                stop: &["</s>"],
+                thinking_budget_tokens,
+                messages: vec![
+                    ChatMessage {
+                        role: "system",
+                        content: &system,
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: &user_content,
+                    },
+                ],
+            };
+            let current = ep
+                .client
+                .post(&url)
+                .timeout(ep.chat_timeout)
+                .json(&req_body)
+                .send()
+                .await
+                .map_err(|e| {
+                    tracing::debug!(
+                        "session_title_watcher: /v1/chat/completions 失敗 (model={model}, no-op): {e}"
+                    );
+                    if e.is_timeout() {
+                        format!("推論がタイムアウトしました (model={model})")
+                    } else {
+                        format!("推論先へ接続できません (model={model})")
+                    }
+                })?;
+            // 厳密な OpenAI 互換サーバー / 一部 LM Studio が thinking_budget_tokens を HTTP 400 で弾く場合のみ 1 回外して送る。
+            if thinking_budget_tokens.is_some()
+                && current.status() == reqwest::StatusCode::BAD_REQUEST
+            {
+                let status = current.status();
+                let err_body = current.text().await.unwrap_or_default();
+                if err_body.contains("thinking_budget_tokens") {
+                    tracing::debug!(
+                        "session_title_watcher: thinking_budget_tokens 非対応のため再送します (model={model})"
+                    );
+                    continue;
                 }
-            })?;
+                tracing::debug!(
+                    "session_title_watcher: /v1/chat/completions 非2xx (model={model}, status={status}, body={})",
+                    truncate_for_log(&err_body, 120)
+                );
+                return Err(format!(
+                    "推論先が HTTP {} を返しました (model={model})",
+                    status.as_u16()
+                ));
+            }
+            resp = Some(current);
+            break;
+        }
+        let resp = resp.ok_or_else(|| format!("推論先へ接続できません (model={model})"))?;
         if !resp.status().is_success() {
             tracing::debug!(
                 "session_title_watcher: /v1/chat/completions 非2xx (model={model}, status={})",
@@ -733,11 +762,18 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
     loop {
         let before = s.clone();
         s = s.trim().to_string();
+        if let Some(rest) = s.strip_suffix("</s>") {
+            s = rest.trim().to_string();
+        }
         for prefix in [
             "セッションタイトル：",
             "セッションタイトル:",
             "セッション名：",
             "セッション名:",
+            "現在の作業テーマ：",
+            "現在の作業テーマ:",
+            "作業テーマ：",
+            "作業テーマ:",
             "タイトル：",
             "タイトル:",
             "Title:",
@@ -2975,7 +3011,7 @@ mod tests {
     }
 
     #[test]
-    fn title_quality_prompt_uses_examples_without_15_character_limit() {
+    fn title_quality_prompt_omits_examples_and_15_character_limit() {
         for prompt in [
             SYSTEM_PROMPT.to_string(),
             build_title_user_prompt("会話", None, false),
@@ -2988,9 +3024,109 @@ mod tests {
             "Codex 起動時エラーの調査",
             "agent@machine 別名受理の実装",
         ] {
-            assert!(SYSTEM_PROMPT.contains(example));
+            assert!(!SYSTEM_PROMPT.contains(example), "{example}");
         }
         assert!(!SYSTEM_PROMPT.contains("アシスタント"));
+    }
+
+    #[test]
+    fn title_quality_strips_eos_marker_and_theme_prefix() {
+        assert_eq!(
+            sanitize_generated_title("現在の作業テーマ：常駐bokkaのスケジューリング機能設計</s>")
+                .as_deref(),
+            Some("常駐bokkaのスケジューリング機能設計")
+        );
+        assert_eq!(
+            sanitize_generated_title("作業テーマ: Codex と ChatHost のエラー調査。</s>").as_deref(),
+            Some("Codex と ChatHost のエラー調査")
+        );
+    }
+
+    #[test]
+    fn chat_completion_request_disables_thinking_and_stops_on_eos() {
+        let req = ChatCompletionRequest {
+            model: "sarashina",
+            temperature: 0.1,
+            max_tokens: 64,
+            stop: &["</s>"],
+            thinking_budget_tokens: Some(0),
+            messages: vec![ChatMessage {
+                role: "user",
+                content: "hi",
+            }],
+        };
+        let v = serde_json::to_value(req).unwrap();
+        assert_eq!(v["stop"], serde_json::json!(["</s>"]));
+        assert_eq!(v["thinking_budget_tokens"], 0);
+
+        let fallback = ChatCompletionRequest {
+            model: "sarashina",
+            temperature: 0.1,
+            max_tokens: 64,
+            stop: &["</s>"],
+            thinking_budget_tokens: None,
+            messages: vec![ChatMessage {
+                role: "user",
+                content: "hi",
+            }],
+        };
+        let fv = serde_json::to_value(fallback).unwrap();
+        assert!(fv.get("thinking_budget_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_http_infer_retries_once_without_thinking_budget_on_http_400() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for reply in [
+                (
+                    "400 Bad Request",
+                    r#"{"error":"unknown field thinking_budget_tokens"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"互換タイトル</s>"}}]}"#,
+                ),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                bodies.push(body);
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.0,
+                    reply.1.len(),
+                    reply.1
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let client = LocalHttpInferClient::new(WatcherConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            follow_resident: false,
+            chat_model_override: Some("sarashina".into()),
+            embed_model_override: None,
+        });
+        let got = client
+            .generate_title_diag("会話", None, false)
+            .await
+            .unwrap();
+        assert_eq!(got, "互換タイトル");
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("thinking_budget_tokens"));
+        assert!(!bodies[1].contains("thinking_budget_tokens"));
     }
 
     #[test]
