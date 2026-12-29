@@ -121,7 +121,8 @@ struct LogFilter {
     min_level: Option<LogLevel>,
     repo: Option<String>,
     lane: Option<String>,
-    since_ts: Option<String>,
+    since_dt: Option<chrono::DateTime<chrono::Utc>>,
+    since_ts_floor: Option<String>,
 }
 
 fn is_kdl_plain_needle(s: &str) -> bool {
@@ -137,9 +138,13 @@ impl LogFilter {
             })?),
             None => None,
         };
-        let since_ts = match args.since.as_deref() {
-            Some(raw) => Some(parse_since(raw)?),
-            None => None,
+        let (since_dt, since_ts_floor) = match args.since.as_deref() {
+            Some(raw) => {
+                let dt = parse_since(raw)?;
+                let floor = dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                (Some(dt), Some(floor))
+            }
+            None => (None, None),
         };
         Ok(Self {
             services: args
@@ -167,7 +172,8 @@ impl LogFilter {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            since_ts,
+            since_dt,
+            since_ts_floor,
         })
     }
 
@@ -184,29 +190,33 @@ impl LogFilter {
                 return false;
             }
         }
-        if let Some(since) = &self.since_ts
+        if let Some(since_floor) = &self.since_ts_floor
             && let Some(ts) = extract_quoted_prop_fast(line, "ts=\"")
-            && ts < since.as_str()
+            && ts.len() == since_floor.len()
+            && ts < since_floor.as_str()
         {
             return false;
         }
-        if let Some(trace) = &self.trace_id
-            && is_kdl_plain_needle(trace)
-            && !line.contains(trace.as_str())
-        {
-            return false;
-        }
-        if let Some(repo) = &self.repo
-            && is_kdl_plain_needle(repo)
-            && !line.contains(repo.as_str())
-        {
-            return false;
-        }
-        if let Some(lane) = &self.lane
-            && is_kdl_plain_needle(lane)
-            && !line.contains(lane.as_str())
-        {
-            return false;
+        // 行内に KDL エスケープ（\u{..} や \" 等）があれば復号後一致の可能性があるため raw 判定を省く。
+        if !line.contains('\\') {
+            if let Some(trace) = &self.trace_id
+                && is_kdl_plain_needle(trace)
+                && !line.contains(trace.as_str())
+            {
+                return false;
+            }
+            if let Some(repo) = &self.repo
+                && is_kdl_plain_needle(repo)
+                && !line.contains(repo.as_str())
+            {
+                return false;
+            }
+            if let Some(lane) = &self.lane
+                && is_kdl_plain_needle(lane)
+                && !line.contains(lane.as_str())
+            {
+                return false;
+            }
         }
         true
     }
@@ -217,10 +227,13 @@ impl LogFilter {
         {
             return false;
         }
-        if let Some(since) = &self.since_ts
-            && entry.ts < *since
-        {
-            return false;
+        if let Some(since) = self.since_dt {
+            let Ok(entry_dt) = chrono::DateTime::parse_from_rfc3339(&entry.ts) else {
+                return false;
+            };
+            if entry_dt.with_timezone(&chrono::Utc) < since {
+                return false;
+            }
         }
         if let Some(trace) = &self.trace_id
             && entry.trace_id.as_deref() != Some(trace.as_str())
@@ -248,12 +261,10 @@ fn extract_quoted_prop_fast<'a>(line: &'a str, needle: &str) -> Option<&'a str> 
     Some(&rest[..end])
 }
 
-fn parse_since(raw: &str) -> Result<String> {
+fn parse_since(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     let s = raw.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Ok(dt
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        return Ok(dt.with_timezone(&chrono::Utc));
     }
     let unit = s
         .chars()
@@ -272,10 +283,9 @@ fn parse_since(raw: &str) -> Result<String> {
     };
     let delta = chrono::Duration::try_seconds(secs)
         .with_context(|| format!("--since の値が範囲外です: {raw}"))?;
-    let cutoff = chrono::Utc::now()
+    chrono::Utc::now()
         .checked_sub_signed(delta)
-        .with_context(|| format!("--since の値が範囲外です: {raw}"))?;
-    Ok(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .with_context(|| format!("--since の値が範囲外です: {raw}"))
 }
 
 fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
@@ -371,9 +381,18 @@ fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
     })
 }
 
-fn discover_service_files(dir: &Path, services: &[String]) -> Vec<Vec<PathBuf>> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+fn discover_service_files(
+    dir: &Path,
+    services: &[String],
+    explicit_dir: bool,
+) -> Result<Vec<Vec<PathBuf>>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !explicit_dir => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(anyhow::Error::new(e)
+                .context(format!("ログディレクトリを読めません: {}", dir.display())));
+        }
     };
     let mut active_files: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -391,7 +410,7 @@ fn discover_service_files(dir: &Path, services: &[String]) -> Vec<Vec<PathBuf>> 
         })
         .collect();
     active_files.sort();
-    active_files
+    Ok(active_files
         .into_iter()
         .map(|active| {
             let mut chain = vec![active.clone()];
@@ -405,7 +424,7 @@ fn discover_service_files(dir: &Path, services: &[String]) -> Vec<Vec<PathBuf>> 
             }
             chain
         })
-        .collect()
+        .collect())
 }
 
 /// 1 つのファイルを末尾（または `max_len` スナップショット位置）から逆読みし、条件に一致する行を新しい順で集める。
@@ -508,15 +527,23 @@ fn query_logs_with_snapshots(
     dir: &Path,
     filter: &LogFilter,
     limit: usize,
+    explicit_dir: bool,
     snapshots: Option<&BTreeMap<PathBuf, u64>>,
-) -> Vec<LogEntry> {
+) -> Result<Vec<LogEntry>> {
     if limit == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let chains = discover_service_files(dir, &filter.services);
+    let chains = discover_service_files(dir, &filter.services, explicit_dir)?;
     let mut all = Vec::new();
     for chain in chains {
-        let stem = chain.first().and_then(|p| active_file_stem(p));
+        let Some(active) = chain.first() else {
+            continue;
+        };
+        // --follow 時はスナップショットに無い新規サービスを初回検索から外し、二重出力を防ぐ（次の poll で 0 から拾う）。
+        if snapshots.is_some_and(|m| !m.contains_key(active)) {
+            continue;
+        }
+        let stem = active_file_stem(active);
         let mut svc_entries = Vec::new();
         for (idx, path) in chain.iter().enumerate() {
             if svc_entries.len() >= limit {
@@ -536,12 +563,12 @@ fn query_logs_with_snapshots(
     if all.len() > limit {
         all.drain(..all.len() - limit);
     }
-    all
+    Ok(all)
 }
 
 #[cfg(test)]
 fn query_logs(dir: &Path, filter: &LogFilter, limit: usize) -> Vec<LogEntry> {
-    query_logs_with_snapshots(dir, filter, limit, None)
+    query_logs_with_snapshots(dir, filter, limit, false, None).unwrap()
 }
 
 fn format_human(entry: &LogEntry) -> String {
@@ -589,6 +616,7 @@ fn write_entry(stdout: &mut impl Write, entry: &LogEntry, json: bool) -> Result<
 }
 
 pub fn run(args: LogsArgs) -> Result<()> {
+    let explicit_dir = args.dir.is_some();
     let dir = args
         .dir
         .clone()
@@ -598,7 +626,7 @@ pub fn run(args: LogsArgs) -> Result<()> {
 
     let mut offsets: BTreeMap<PathBuf, u64> = BTreeMap::new();
     if args.follow {
-        for chain in discover_service_files(&dir, &filter.services) {
+        for chain in discover_service_files(&dir, &filter.services, explicit_dir)? {
             if let Some(active) = chain.first() {
                 offsets.insert(active.clone(), snapshot_complete_end(active));
             }
@@ -606,7 +634,7 @@ pub fn run(args: LogsArgs) -> Result<()> {
     }
     let snapshot_ref = args.follow.then_some(&offsets);
 
-    for entry in query_logs_with_snapshots(&dir, &filter, args.limit, snapshot_ref) {
+    for entry in query_logs_with_snapshots(&dir, &filter, args.limit, explicit_dir, snapshot_ref)? {
         write_entry(&mut stdout, &entry, args.json)?;
     }
 
@@ -618,7 +646,8 @@ pub fn run(args: LogsArgs) -> Result<()> {
 
     loop {
         std::thread::sleep(FOLLOW_POLL);
-        for chain in discover_service_files(&dir, &filter.services) {
+        let mut poll_batch = Vec::new();
+        for chain in discover_service_files(&dir, &filter.services, explicit_dir)? {
             let Some(active) = chain.into_iter().next() else {
                 continue;
             };
@@ -640,15 +669,11 @@ pub fn run(args: LogsArgs) -> Result<()> {
                     offsets.insert(active.clone(), offset + buf.len() as u64);
                     let mut combined = partials.remove(&active).unwrap_or_default();
                     combined.extend_from_slice(&buf);
+                    let stem = active_file_stem(&active);
                     let mut start = 0;
                     for (i, &b) in combined.iter().enumerate() {
                         if b == b'\n' {
-                            let mut batch = Vec::new();
-                            let stem = active_file_stem(&active);
-                            process_raw_line(&combined[start..i], &filter, stem, &mut batch);
-                            for entry in batch {
-                                write_entry(&mut stdout, &entry, args.json)?;
-                            }
+                            process_raw_line(&combined[start..i], &filter, stem, &mut poll_batch);
                             start = i + 1;
                         }
                     }
@@ -657,6 +682,10 @@ pub fn run(args: LogsArgs) -> Result<()> {
                     }
                 }
             }
+        }
+        poll_batch.sort_by(|a, b| a.ts.cmp(&b.ts));
+        for entry in poll_batch {
+            write_entry(&mut stdout, &entry, args.json)?;
         }
     }
 }
@@ -740,7 +769,8 @@ mod tests {
         let filter = LogFilter {
             min_level: Some(LogLevel::Warn),
             trace_id: Some("tr_HIT".into()),
-            since_ts: Some("2026-12-29T04:00:00.000Z".into()),
+            since_dt: Some(parse_since("2026-12-29T04:00:00.000Z").unwrap()),
+            since_ts_floor: Some("2026-12-29T04:00:00.000Z".into()),
             ..LogFilter::default()
         };
         assert!(!filter.pre_matches(
@@ -829,7 +859,8 @@ mod tests {
         )
         .unwrap();
         let filter = LogFilter {
-            since_ts: Some("2026-12-29T04:00:00.000Z".into()),
+            since_dt: Some(parse_since("2026-12-29T04:00:00.000Z").unwrap()),
+            since_ts_floor: Some("2026-12-29T04:00:00.000Z".into()),
             ..LogFilter::default()
         };
         let msgs: Vec<String> = query_logs(dir.path(), &filter, 10)
@@ -837,6 +868,18 @@ mod tests {
             .map(|e| e.msg)
             .collect();
         assert_eq!(msgs, vec!["keep1", "keep2"]);
+
+        // ミリ秒未満の精度を落とさない
+        let sub_ms = LogFilter {
+            since_dt: Some(parse_since("2026-12-29T04:00:01.000100Z").unwrap()),
+            since_ts_floor: Some("2026-12-29T04:00:01.000Z".into()),
+            ..LogFilter::default()
+        };
+        let sub_ms_msgs: Vec<String> = query_logs(dir.path(), &sub_ms, 10)
+            .into_iter()
+            .map(|e| e.msg)
+            .collect();
+        assert_eq!(sub_ms_msgs, vec!["keep2"]);
 
         assert!(parse_since("9223372036854775807s").is_err());
         assert!(parse_since("999999999d").is_err());
@@ -848,22 +891,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("vp-daemon.kdl.log"),
-            "info ts=\"2026-12-29T04:00:01.000Z\" service=\"vp-daemon\" trace_id=\"tr_\\\"A\" \"escaped\"\n",
+            concat!(
+                "info ts=\"2026-12-29T04:00:01.000Z\" service=\"vp-daemon\" trace_id=\"tr_\\\"A\" \"escaped_quote\"\n",
+                "info ts=\"2026-12-29T04:00:02.000Z\" service=\"vp-daemon\" trace_id=\"tr_\\u{41}\" \"escaped_ascii\"\n",
+            ),
         )
         .unwrap();
-        let filter = LogFilter {
+        let quote_filter = LogFilter {
             trace_id: Some("tr_\"A".into()),
             ..LogFilter::default()
         };
-        let got = query_logs(dir.path(), &filter, 10);
+        let got = query_logs(dir.path(), &quote_filter, 10);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].trace_id.as_deref(), Some("tr_\"A"));
+
+        let ascii_filter = LogFilter {
+            trace_id: Some("tr_A".into()),
+            ..LogFilter::default()
+        };
+        let got_ascii = query_logs(dir.path(), &ascii_filter, 10);
+        assert_eq!(got_ascii.len(), 1);
+        assert_eq!(got_ascii[0].msg, "escaped_ascii");
     }
 
     #[test]
     fn follow_snapshot_excludes_bytes_appended_after_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vp-daemon.kdl.log");
+        let new_svc = dir.path().join("vp-app.kdl.log");
         let first = "info ts=\"2026-12-29T04:00:01.000Z\" service=\"vp-daemon\" \"first\"\n";
         let second = "info ts=\"2026-12-29T04:00:02.000Z\" service=\"vp-daemon\" \"second\"\n";
         fs::write(&path, first).unwrap();
@@ -871,15 +926,40 @@ mod tests {
         let mut snapshots = BTreeMap::new();
         snapshots.insert(path.clone(), snap);
 
-        // スナップショット後に追記（+ 途中行）
+        // スナップショット後に追記（+ 途中行）と新規サービスファイル作成
         fs::write(&path, format!("{first}{second}info ts=\"2026")).unwrap();
-        let got =
-            query_logs_with_snapshots(dir.path(), &LogFilter::default(), 10, Some(&snapshots));
+        fs::write(
+            &new_svc,
+            "info ts=\"2026-12-29T04:00:03.000Z\" service=\"vp-app\" \"later_svc\"\n",
+        )
+        .unwrap();
+        let got = query_logs_with_snapshots(
+            dir.path(),
+            &LogFilter::default(),
+            10,
+            true,
+            Some(&snapshots),
+        )
+        .unwrap();
         let msgs: Vec<String> = got.into_iter().map(|e| e.msg).collect();
         assert_eq!(msgs, vec!["first"]);
         assert_eq!(
             snapshot_complete_end(&path),
             (first.len() + second.len()) as u64
+        );
+    }
+
+    #[test]
+    fn explicit_invalid_dir_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-dir");
+        fs::write(&file, "hello").unwrap();
+        assert!(discover_service_files(&file, &[], true).is_err());
+        assert!(discover_service_files(&dir.path().join("missing"), &[], true).is_err());
+        assert!(
+            discover_service_files(&dir.path().join("missing"), &[], false)
+                .unwrap()
+                .is_empty()
         );
     }
 }

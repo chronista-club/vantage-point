@@ -19,11 +19,12 @@ pub fn init_tracing() -> LogInitResult {
         .map(PathBuf::from)
         .unwrap_or_else(vp_paths::kdl_log::chronista_log_dir);
     let _ = std::fs::create_dir_all(&log_dir);
-    // 現行ファイルは bare 名 `vp-app.kdl.log` のまま（`tail -F` / `vp logs -f` を壊さない）、世代は `.1`.. へ逃がす。
+    // 現行ファイルは bare 名 `vp-app.kdl.log` のまま（`tail -F` / `vp logs -f` を壊さない）、
+    // 上限超過後の次の書き込み前に世代 `.1`.. へ逃がして行の分断を防ぐ。
     let file_appender = std::sync::Mutex::new(file_rotate::FileRotate::new(
         log_file,
         file_rotate::suffix::AppendCount::new(LOG_KEEP_FILES),
-        file_rotate::ContentLimit::Bytes(LOG_MAX_BYTES),
+        file_rotate::ContentLimit::BytesSurpassed(LOG_MAX_BYTES),
         file_rotate::compression::Compression::None,
         None,
     ));

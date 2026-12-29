@@ -172,11 +172,11 @@ pub fn init_tracing(debug_mode: DebugMode, role: TracingRole) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // 既存 reader と tail -F のため、現行ログのファイル名はローテーションしても変えない。
+        // 行途中で分断されないよう、上限超過後の次の書き込み前にローテする。
         let appender = std::sync::Mutex::new(file_rotate::FileRotate::new(
             &path,
             file_rotate::suffix::AppendCount::new(LOG_KEEP_FILES),
-            file_rotate::ContentLimit::Bytes(LOG_MAX_BYTES),
+            file_rotate::ContentLimit::BytesSurpassed(LOG_MAX_BYTES),
             file_rotate::compression::Compression::None,
             None,
         ));
@@ -382,6 +382,38 @@ mod log_level_tests {
         assert_eq!(node.prop("ok").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(node.prop("retried").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(node.prop("bytes").and_then(|v| v.as_integer()), Some(512));
+    }
+
+    #[test]
+    fn bytes_surpassed_rotation_never_splits_kdl_line() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("vp-daemon.kdl.log");
+        let mut rot = file_rotate::FileRotate::new(
+            &active,
+            file_rotate::suffix::AppendCount::new(5),
+            file_rotate::ContentLimit::BytesSurpassed(140),
+            file_rotate::compression::Compression::None,
+            None,
+        );
+        for i in 0..10 {
+            let line = format!(
+                "info ts=\"2026-12-29T04:00:0{i}.000Z\" service=\"vp-daemon\" target=\"t\" \"msg-{i:02}-padding\"\n"
+            );
+            rot.write_all(line.as_bytes()).unwrap();
+        }
+        drop(rot);
+        let mut total_lines = 0usize;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                club_kdl::Document::parse(line)
+                    .unwrap_or_else(|e| panic!("split KDL in {}: {line}\n{e}", path.display()));
+                total_lines += 1;
+            }
+        }
+        assert_eq!(total_lines, 10);
     }
 
     fn with_level(level: &str) -> SettingsFile {
