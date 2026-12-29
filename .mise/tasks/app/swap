@@ -160,7 +160,7 @@ end
 # いない窓**に撃ち込むことになる。実際 2026-07-26 の調査で、swap 直後に console を立てる
 # 手順が `sleep 10` という magic number に依存しており、成否が回ごとに揺れていた。
 #
-# 待つ信号は `app.kdl.log` に出る ready ログ:
+# 待つ信号は `vp-app.kdl.log` (profile 付きは `vp-app-<profile>.kdl.log`) に出る ready ログ:
 #   - 現行 GPUI shell: `crates/vp-app/src/app/mod.rs` が `cx.open_window` 完了直後に `[vp-gpui] ready` を出す
 #   - 旧 WebView 版との互換: `[vp-bundle] ready` も引き続き受理する
 #
@@ -168,7 +168,7 @@ end
 #
 # ⚠️ 基点 (`base`) は **app を起こす前に** 取ること ([`app_log_pos`])。起動後に取ると、
 # spawn が速い場合に GUI が先に ready を書いてしまい、基点がそれを飛び越して空振りする。
-def app_log_path = File.join(VP.log_dir, "app.kdl.log")
+def app_log_path = VP.chronista_log_file("vp-app")
 
 # 起動を要求する**前**の log 末尾位置。file 不在なら 0 (これから作られる)。
 def app_log_pos

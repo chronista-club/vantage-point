@@ -87,6 +87,9 @@ enum Commands {
     /// build/test/lane lifecycle 等を agent の行動間に配り blind を解消する。
     Events(commands::events::EventsArgs),
 
+    /// Chronista 共通 1 行 KDL v2 ログの横断 reader（`~/.local/state/chronista/log/*.kdl.log`）
+    Logs(commands::logs::LogsArgs),
+
     /// dev-flow primitives — lead × sub × Memory orchestration の core 操作
     ///
     /// `vp flow handoff <name> --task-spec <file or ->` で sub 作成 + wire_send + nudge を atomic に。
@@ -435,7 +438,7 @@ fn configure_process(command: &Commands) -> cli::TracingRole {
     );
     if is_daemon_server {
         if std::env::var("VP_DAEMON_LOG_FILE").map_or(true, |v| v.trim().is_empty()) {
-            let default_log = vantage_point::config::vp_log_dir().join("daemon.kdl.log");
+            let default_log = vantage_point::config::chronista_log_file("vp-daemon");
             // main 冒頭・tokio runtime 起動前の single-thread 区間なので set_var は安全
             unsafe { std::env::set_var("VP_DAEMON_LOG_FILE", &default_log) };
         }
@@ -543,6 +546,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::events::run(args))
         }
+        Commands::Logs(args) => commands::logs::run(args),
         Commands::Flow(cmd) => {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::flow::run(cmd))

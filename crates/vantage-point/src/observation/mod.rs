@@ -174,11 +174,25 @@ fn source_path(
         if !matches!(suffix, "current" | "1" | "2" | "3" | "4" | "5") {
             return None;
         }
-        return Some(state.join("log").join(if suffix == "current" {
+        let primary_base = if state == crate::config::vp_state_dir() {
+            vp_paths::kdl_log::chronista_log_file("vp-daemon")
+        } else {
+            state.join("log").join("vp-daemon.kdl.log")
+        };
+        let primary = if suffix == "current" {
+            primary_base
+        } else {
+            std::path::PathBuf::from(format!("{}.{suffix}", primary_base.display()))
+        };
+        if primary.is_file() {
+            return Some(primary);
+        }
+        let legacy = state.join("log").join(if suffix == "current" {
             "daemon.kdl.log".to_string()
         } else {
             format!("daemon.kdl.log.{suffix}")
-        }));
+        });
+        return Some(if legacy.is_file() { legacy } else { primary });
     }
     if matches!(target.engine.as_str(), "bokka" | "vpcode")
         && target.id == format!("service:{}", target.engine)

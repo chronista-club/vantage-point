@@ -210,7 +210,7 @@ where
         mut writer: tracing_subscriber::fmt::format::Writer<'_>,
         event: &tracing::Event<'_>,
     ) -> std::fmt::Result {
-        use vp_paths::kdl_log::kdl_string;
+        use vp_paths::kdl_log::write_kdl_string;
 
         let meta = event.metadata();
         let level = match *meta.level() {
@@ -221,14 +221,10 @@ where
             tracing::Level::TRACE => "trace",
         };
         let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        write!(
-            writer,
-            "{} ts={} service={} target={}",
-            level,
-            kdl_string(&ts),
-            kdl_string("vp-daemon"),
-            kdl_string(meta.target())
-        )?;
+        write!(writer, "{level} ts=")?;
+        write_kdl_string(&mut writer, &ts)?;
+        write!(writer, " service=\"vp-daemon\" target=")?;
+        write_kdl_string(&mut writer, meta.target())?;
 
         let mut visitor = DaemonKdlVisitor {
             writer: &mut writer,
@@ -240,7 +236,8 @@ where
             return Err(e);
         }
         if let Some(msg) = visitor.message {
-            write!(writer, " {}", kdl_string(&msg))?;
+            write!(writer, " ")?;
+            write_kdl_string(&mut writer, &msg)?;
         }
         writeln!(writer)
     }
@@ -264,11 +261,7 @@ impl tracing::field::Visit for DaemonKdlVisitor<'_, '_> {
         if vp_paths::kdl_log::is_reserved_header_key(field.name()) {
             return;
         }
-        if let Err(e) = vp_paths::kdl_log::write_kdl_prop(
-            self.writer,
-            field.name(),
-            &vp_paths::kdl_log::kdl_string(value),
-        ) {
+        if let Err(e) = vp_paths::kdl_log::write_kdl_str_prop(self.writer, field.name(), value) {
             self.error = Some(e);
         }
     }

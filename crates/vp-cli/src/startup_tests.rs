@@ -100,8 +100,7 @@ fn startup_child() {
         let expected = inherited_log
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| {
-                vantage_point::config::vp_log_dir()
-                    .join("daemon.kdl.log")
+                vantage_point::config::chronista_log_file("vp-daemon")
                     .to_str()
                     .unwrap()
                     .to_owned()

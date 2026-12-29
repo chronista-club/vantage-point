@@ -2,7 +2,6 @@
 //!
 //! `vp-app` と `vantage-point` が同じ KDL v2 エスケープ・型表記・保存先解決・ローテ既定値を参照する。
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 /// 各 `.kdl.log` の既定ローテーション上限（10 MB × 5 世代）。
@@ -85,36 +84,79 @@ pub fn is_valid_trace_id(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= MAX_TRACE_ID_LEN && raw.bytes().all(|b| b.is_ascii_graphic())
 }
 
+fn needs_kdl_escape(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\\'
+            | '\n'
+            | '\r'
+            | '\t'
+            | '\x7f'
+            | '\u{0085}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    ) || (c as u32) < 0x20
+}
+
+/// KDL v2 の二重引用符文字列をバッファへ直接書く（エスケープ不要区間は `write_str` 一括コピー）。
+pub fn write_kdl_string<W: std::fmt::Write>(w: &mut W, s: &str) -> std::fmt::Result {
+    w.write_char('"')?;
+    let mut chunk_start = 0;
+    for (idx, c) in s.char_indices() {
+        if needs_kdl_escape(c) {
+            if chunk_start < idx {
+                w.write_str(&s[chunk_start..idx])?;
+            }
+            match c {
+                '"' => w.write_str(r#"\""#)?,
+                '\\' => w.write_str(r"\\")?,
+                '\n' => w.write_str(r"\n")?,
+                '\r' => w.write_str(r"\r")?,
+                '\t' => w.write_str(r"\t")?,
+                c => write!(w, r"\u{{{:x}}}", c as u32)?,
+            }
+            chunk_start = idx + c.len_utf8();
+        }
+    }
+    if chunk_start < s.len() {
+        w.write_str(&s[chunk_start..])?;
+    }
+    w.write_char('"')
+}
+
 /// KDL v2 の二重引用符文字列へエスケープする（Unicode 改行・禁止文字を含む 1 行安全保証）。
 #[must_use]
 pub fn kdl_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str(r#"\""#),
-            '\\' => out.push_str(r"\\"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            '\t' => out.push_str(r"\t"),
-            c if (c as u32) < 0x20
-                || matches!(
-                    c,
-                    '\x7f'
-                        | '\u{0085}'
-                        | '\u{200E}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                ) =>
-            {
-                let _ = write!(out, r"\u{{{:x}}}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    let _ = write_kdl_string(&mut out, s);
     out
+}
+
+/// 文字列値をゼロアロケで KDL v2 property として書き出す。
+pub fn write_kdl_str_prop<W: std::fmt::Write>(
+    w: &mut W,
+    key: &str,
+    value: &str,
+) -> std::fmt::Result {
+    write_kdl_key(w, key)?;
+    w.write_char('=')?;
+    write_kdl_string(w, value)
+}
+
+fn write_kdl_key<W: std::fmt::Write>(w: &mut W, key: &str) -> std::fmt::Result {
+    let mut chars = key.chars();
+    let is_safe_ident = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    w.write_char(' ')?;
+    if is_safe_ident && !matches!(key, "true" | "false" | "null" | "inf" | "-inf" | "nan") {
+        w.write_str(key)
+    } else {
+        write_kdl_string(w, key)
+    }
 }
 
 /// Formatter が先頭ヘッダとして固定出力する予約キー（上書き・重複を防止）。
@@ -177,6 +219,7 @@ pub fn write_kdl_prop<W: std::fmt::Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn chronista_log_dir_respects_override_xdg_and_default() {
@@ -250,12 +293,8 @@ mod tests {
         write_kdl_prop(&mut line, "neg_inf", &format_kdl_f64(f64::NEG_INFINITY)).unwrap();
         write_kdl_prop(&mut line, "http.method", &kdl_string("POST")).unwrap();
         write_kdl_prop(&mut line, "bytes", "1420").unwrap();
-        write_kdl_prop(
-            &mut line,
-            "err",
-            &kdl_string("he said \"hi\"\nline2\\end\t\x01\x7f\u{0085}\u{2028}\u{2029}\u{200E}\u{202E}\u{2066}\u{2069}\u{FEFF}"),
-        )
-        .unwrap();
+        let tricky_err = "he said \"hi\"\nline2\\end\t\x01\x7f\u{0085}\u{2028}\u{2029}\u{200E}\u{202E}\u{2066}\u{2069}\u{FEFF}";
+        write_kdl_str_prop(&mut line, "err", tricky_err).unwrap();
         let _ = write!(
             line,
             " {}",
@@ -267,6 +306,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("invalid KDL v2: {line}\nerr={e}"));
         let node = doc.nodes().first().expect("1 node");
         assert_eq!(node.name(), "info");
+        assert_eq!(
+            node.prop("err").and_then(|v| v.as_string()),
+            Some(tricky_err)
+        );
         assert_eq!(
             node.prop("service").and_then(|v| v.as_string()),
             Some("vp-daemon")

@@ -211,10 +211,15 @@ class SwapPhaseTest < Minitest::Test
     singleton_class.send(:remove_method, :app_log_path)
   end
 
+  def test_app_log_path_points_to_chronista_log_file
+    assert_equal VP.chronista_log_file('vp-app'), app_log_path
+    assert_match(%r{vp-app(-[^/]+)?\.kdl\.log\z}, app_log_path)
+  end
+
   def test_wait_app_ready_accepts_gpui_and_legacy_bundle_markers_after_base
     ENV.delete('VP_CHAIN_RUN_ID')
     Dir.mktmpdir do |dir|
-      log = File.join(dir, 'app.kdl.log')
+      log = File.join(dir, 'vp-app.kdl.log')
       define_singleton_method(:app_log_path) { log }
       with_vp_stub do
         File.write(log, "info \"[vp-gpui] ready\"\n")

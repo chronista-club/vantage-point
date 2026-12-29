@@ -10,6 +10,7 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::registry::LookupSpan;
 use vp_paths::kdl_log::{
     format_kdl_bool, format_kdl_f64, is_reserved_header_key, kdl_string, write_kdl_prop,
+    write_kdl_str_prop, write_kdl_string,
 };
 
 pub struct KdlFormatter;
@@ -34,14 +35,10 @@ where
             tracing::Level::TRACE => "trace",
         };
         let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        write!(
-            writer,
-            "{} ts={} service={} target={}",
-            level,
-            kdl_string(&ts),
-            kdl_string("vp-app"),
-            kdl_string(meta.target())
-        )?;
+        write!(writer, "{level} ts=")?;
+        write_kdl_string(&mut writer, &ts)?;
+        write!(writer, " service=\"vp-app\" target=")?;
+        write_kdl_string(&mut writer, meta.target())?;
 
         let mut visitor = KdlVisitor {
             writer: &mut writer,
@@ -53,7 +50,8 @@ where
             return Err(e);
         }
         if let Some(msg) = visitor.message {
-            write!(writer, " {}", kdl_string(&msg))?;
+            write!(writer, " ")?;
+            write_kdl_string(&mut writer, &msg)?;
         }
         writeln!(writer)
     }
@@ -77,7 +75,7 @@ impl tracing::field::Visit for KdlVisitor<'_, '_> {
         if is_reserved_header_key(field.name()) {
             return;
         }
-        if let Err(e) = write_kdl_prop(self.writer, field.name(), &kdl_string(value)) {
+        if let Err(e) = write_kdl_str_prop(self.writer, field.name(), value) {
             self.error = Some(e);
         }
     }
