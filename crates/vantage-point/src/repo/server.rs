@@ -530,6 +530,21 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
     }
 
+    let process_metrics = crate::daemon::process_metrics::ProcessMetricsCache::new();
+    {
+        let cache = process_metrics.clone();
+        let shutdown = shutdown_token.clone();
+        actor_registry
+            .write()
+            .await
+            .spawn_task(
+                "process-metrics",
+                LayerScope::Machine,
+                crate::daemon::process_metrics::run_sampler(cache, shutdown),
+            )
+            .map_err(anyhow::Error::msg)?;
+    }
+
     {
         let shutdown = shutdown_token.clone();
         let task = async move {
@@ -646,6 +661,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             delivery_notify: delivery_notify.clone(),
             delegation_store: delegation_store.clone(),
             usage,
+            process_metrics,
         })
         .await,
     );

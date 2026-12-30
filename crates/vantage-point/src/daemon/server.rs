@@ -51,6 +51,7 @@ pub struct DaemonState {
     pub actor_registry: Arc<RwLock<crate::capability::ActorRegistry>>,
     pub(crate) link: Arc<crate::daemon::link::LinkHub>,
     pub usage: Arc<crate::usage::UsageService>,
+    pub process_metrics: crate::daemon::process_metrics::ProcessMetricsCache,
     /// Remote World listener が起動できた時だけ値を持つ。
     pub(crate) remote: super::remote::RemoteInfoCell,
 }
@@ -88,6 +89,7 @@ impl Default for DaemonState {
             actor_registry: Arc::new(RwLock::new(crate::capability::ActorRegistry::new())),
             link: Arc::new(crate::daemon::link::LinkHub::new()),
             usage: Arc::new(crate::usage::UsageService::inert()),
+            process_metrics: crate::daemon::process_metrics::ProcessMetricsCache::new(),
             remote: Default::default(),
         }
     }
@@ -112,6 +114,7 @@ pub(crate) struct DaemonAssembly {
     pub delivery_notify: Arc<tokio::sync::Notify>,
     pub delegation_store: Option<crate::capability::DelegationStore>,
     pub usage: Arc<crate::usage::UsageService>,
+    pub process_metrics: crate::daemon::process_metrics::ProcessMetricsCache,
 }
 
 impl DaemonState {
@@ -172,6 +175,7 @@ impl DaemonState {
             actor_registry: a.actor_registry,
             link: Arc::new(crate::daemon::link::LinkHub::new()),
             usage: a.usage,
+            process_metrics: a.process_metrics,
             remote: Default::default(),
         }
     }
@@ -222,6 +226,7 @@ pub(crate) async fn build_test_daemon_state_with_wire_store(
             delivery_notify: Arc::new(tokio::sync::Notify::new()),
             delegation_store: None,
             usage: Arc::new(crate::usage::UsageService::inert()),
+            process_metrics: crate::daemon::process_metrics::ProcessMetricsCache::new(),
         })
         .await,
     )
@@ -3047,6 +3052,7 @@ mod tests {
             delivery_notify: delivery_notify.clone(),
             delegation_store: Some(delegation_store),
             usage: usage.clone(),
+            process_metrics: crate::daemon::process_metrics::ProcessMetricsCache::new(),
         })
         .await;
 
@@ -3200,6 +3206,7 @@ mod tests {
             delivery_notify: Arc::new(tokio::sync::Notify::new()),
             delegation_store: None,
             usage: Arc::new(crate::usage::UsageService::inert()),
+            process_metrics: crate::daemon::process_metrics::ProcessMetricsCache::new(),
         })
         .await;
 

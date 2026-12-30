@@ -58,9 +58,41 @@ pub struct HealthResponse {
     pub idle_timeout_minutes: u64,
     /// `+` メニューの非表示枠と ⌘D の起動先。設定ページを開かなくても vp-app が起動直後から使えるように載せる。
     pub new_pane: crate::settings_file::NewPaneEffective,
+    /// `vp-daemon` と常駐 `bokka` の最新リソース採取（I/O なしのキャッシュ読み取り）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<crate::daemon::process_metrics::ProcessHealthSnapshot>,
     /// Remote World listener が待ち受けている時だけ。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<crate::daemon::remote::RemoteInfo>,
+}
+
+fn bokka_service_status(st: &vp_bokka::resident::ResidentStatus) -> ServiceStatus {
+    use vp_bokka::resident::ResidentState;
+    let status = match st.state {
+        ResidentState::Ready => {
+            if st.latency_ms.is_some_and(|ms| ms > 1000) {
+                "degraded"
+            } else {
+                "ok"
+            }
+        }
+        ResidentState::Starting | ResidentState::Unavailable => "degraded",
+        ResidentState::Disabled | ResidentState::Idle => "idle",
+        ResidentState::Stopped => "down",
+    };
+    ServiceStatus {
+        status,
+        detail: Some(serde_json::json!({
+            "state": st.state.label(),
+            "backend": st.backend,
+            "model": st.chat_model,
+            "endpoint": st.endpoint,
+            "pid": st.pid,
+            "probe_ms": st.latency_ms,
+            "metrics": st.metrics,
+            "updated_at": st.updated_at,
+        })),
+    }
 }
 
 pub async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
@@ -100,6 +132,10 @@ pub(crate) async fn build_health_response(state: &DaemonState) -> HealthResponse
                 detail: Some(detail),
             },
         );
+        // 純粋なメモリ内スナップショット読み取り（外部 HTTP / ディスク I/O ゼロ）。
+        if let Some(bokka) = vp_bokka::resident::current_status() {
+            map.insert("bokka".to_string(), bokka_service_status(&bokka));
+        }
         Some(map)
     };
 
@@ -153,6 +189,7 @@ pub(crate) async fn build_health_response(state: &DaemonState) -> HealthResponse
         actions_sidebar_error: actions_snapshot.sidebar_error,
         actions_error: actions_snapshot.error,
         actions_imported: actions_snapshot.imported,
+        process: state.process_metrics.get(),
         remote: state.remote.get().cloned(),
     }
 }
@@ -301,12 +338,68 @@ mod tests {
 
         assert_eq!(keys, expected, "起動直後の daemon の key 集合");
 
-        for omitted in ["hub_auth", "latest_version"] {
+        for omitted in ["hub_auth", "latest_version", "process"] {
             assert!(
                 body.get(omitted).is_none(),
                 "{omitted} は起動直後の daemon では省略される"
             );
         }
+    }
+
+    #[test]
+    fn bokka_service_status_maps_resident_states_and_latency() {
+        use vp_bokka::resident::{ResidentMetrics, ResidentState, ResidentStatus};
+
+        let mut ok = ResidentStatus::new(ResidentState::Ready, "llama-server", "ready");
+        ok.chat_model = Some("sarashina2.2-3b".into());
+        ok.latency_ms = Some(12);
+        ok.pid = Some(1234);
+        ok.metrics = Some(ResidentMetrics {
+            n_ctx: Some(4096),
+            is_processing: Some(false),
+            prompt_tokens_total: Some(100),
+            ..ResidentMetrics::default()
+        });
+        let mapped = bokka_service_status(&ok);
+        assert_eq!(mapped.status, "ok");
+        let detail = mapped.detail.expect("detail");
+        assert_eq!(detail["state"], "ready");
+        assert_eq!(detail["probe_ms"], 12);
+        assert_eq!(detail["metrics"]["n_ctx"], 4096);
+
+        ok.latency_ms = Some(1500);
+        assert_eq!(bokka_service_status(&ok).status, "degraded");
+
+        let starting = ResidentStatus::new(ResidentState::Starting, "llama-server", "loading");
+        assert_eq!(bokka_service_status(&starting).status, "degraded");
+
+        let idle = ResidentStatus::new(ResidentState::Idle, "none", "idle");
+        assert_eq!(bokka_service_status(&idle).status, "idle");
+
+        let stopped = ResidentStatus::new(ResidentState::Stopped, "none", "stopped");
+        assert_eq!(bokka_service_status(&stopped).status, "down");
+    }
+
+    #[tokio::test]
+    async fn daemon_health_includes_process_when_cached() {
+        let state = DaemonState::default();
+        state
+            .process_metrics
+            .set(crate::daemon::process_metrics::ProcessHealthSnapshot {
+                uptime_s: 30,
+                rss_mb: 45.2,
+                cpu_pct: 1.8,
+                log_dir_bytes: 2048,
+                bokka_rss_mb: Some(512.0),
+                bokka_cpu_pct: Some(0.1),
+                sampled_at: "2026-12-30T00:00:00Z".into(),
+            });
+        let resp = build_health_response(&state).await;
+        let body = serde_json::to_value(resp).expect("serialize");
+        assert_eq!(body["process"]["uptime_s"], 30);
+        assert_eq!(body["process"]["rss_mb"], 45.2);
+        assert_eq!(body["process"]["log_dir_bytes"], 2048);
+        assert_eq!(body["process"]["bokka_rss_mb"], 512.0);
     }
 
     #[tokio::test]
