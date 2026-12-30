@@ -11,6 +11,76 @@ pub const LOG_KEEP_FILES: usize = 5;
 /// `trace_id` の最大バイト長（Spec 04 REQ-CLOG-002 / REQ-CLOG-006）。
 pub const MAX_TRACE_ID_LEN: usize = 64;
 
+/// 派生 SQLite 索引の既定ファイル名（Spec 05 REQ-MON-006）。
+pub const LOG_INDEX_FILENAME: &str = "log-index.sqlite";
+
+/// Chronista 派生キャッシュ（`log-index.sqlite` 等）の既定ディレクトリ。
+///
+/// 解決順: `CHRONISTA_CACHE_DIR`（絶対パス） → `${XDG_CACHE_HOME:-~/.cache}/chronista/`
+/// （Windows で `XDG_CACHE_HOME` が無ければ `%LOCALAPPDATA%\chronista\cache\`）。
+#[must_use]
+pub fn chronista_cache_dir() -> PathBuf {
+    chronista_cache_dir_with(
+        |k| std::env::var(k).ok(),
+        dirs::home_dir(),
+        dirs::cache_dir(),
+    )
+}
+
+#[must_use]
+pub fn chronista_cache_dir_with<F>(
+    env_get: F,
+    home: Option<PathBuf>,
+    local_cache: Option<PathBuf>,
+) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = env_get("CHRONISTA_CACHE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                return path;
+            }
+        }
+    }
+    if let Some(raw) = env_get("XDG_CACHE_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                return path.join("chronista");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(raw) = env_get("LOCALAPPDATA") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_absolute() {
+                    return path.join("chronista").join("cache");
+                }
+            }
+        }
+        if let Some(base) = local_cache {
+            return base.join("chronista");
+        }
+    }
+    let _ = local_cache;
+    home.unwrap_or_else(|| PathBuf::from("."))
+        .join(".cache")
+        .join("chronista")
+}
+
+/// 派生 SQLite 索引（`log-index.sqlite`）の既定パス。
+#[must_use]
+pub fn chronista_log_index_file() -> PathBuf {
+    chronista_cache_dir().join(LOG_INDEX_FILENAME)
+}
+
 /// Chronista 共通ログの既定ディレクトリ。
 ///
 /// 解決順: `CHRONISTA_LOG_DIR`（絶対パス） → `${XDG_STATE_HOME:-~/.local/state}/chronista/log/`
@@ -260,6 +330,41 @@ mod tests {
                 local
             ),
             PathBuf::from("/home/u/.local/state/chronista/log")
+        );
+    }
+
+    #[test]
+    fn chronista_cache_dir_and_log_index_file_respect_precedence() {
+        let home = Some(PathBuf::from("/home/u"));
+        let local_cache = Some(PathBuf::from("/cache"));
+        assert_eq!(
+            chronista_cache_dir_with(
+                |k| (k == "CHRONISTA_CACHE_DIR").then(|| "/tmp/custom-cache".into()),
+                home.clone(),
+                local_cache.clone()
+            ),
+            PathBuf::from("/tmp/custom-cache")
+        );
+        assert_eq!(
+            chronista_cache_dir_with(
+                |k| (k == "XDG_CACHE_HOME").then(|| "/tmp/xdg-cache".into()),
+                home.clone(),
+                local_cache.clone()
+            ),
+            PathBuf::from("/tmp/xdg-cache/chronista")
+        );
+        // 相対パスは無視して既定へ倒す。
+        assert_eq!(
+            chronista_cache_dir_with(
+                |k| (k == "CHRONISTA_CACHE_DIR").then(|| "relative/cache".into()),
+                home.clone(),
+                local_cache.clone()
+            ),
+            PathBuf::from("/home/u/.cache/chronista")
+        );
+        assert_eq!(
+            chronista_cache_dir_with(|_| None, home, local_cache).join(LOG_INDEX_FILENAME),
+            PathBuf::from("/home/u/.cache/chronista/log-index.sqlite")
         );
     }
 

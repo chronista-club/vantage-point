@@ -116,6 +116,12 @@ pub struct LogEntry {
     pub fields: BTreeMap<String, serde_json::Value>,
 }
 
+impl LogEntry {
+    pub(crate) fn ts_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.ts_utc
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct LogFilter {
     services: Vec<String>,
@@ -221,7 +227,7 @@ impl LogFilter {
     }
 }
 
-fn parse_since(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn parse_since(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     let s = raw.trim();
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&chrono::Utc));
@@ -248,7 +254,7 @@ fn parse_since(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
         .with_context(|| format!("--since の値が範囲外です: {raw}"))
 }
 
-fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
+pub(crate) fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
     let doc = club_kdl::Document::parse(line).ok()?;
     let node = doc.nodes().first()?;
     let level = LogLevel::parse(node.name())?.as_str().to_string();
@@ -346,7 +352,7 @@ fn parse_kdl_log_line(line: &str, file_stem: Option<&str>) -> Option<LogEntry> {
     })
 }
 
-fn discover_service_files(
+pub(crate) fn discover_service_files(
     dir: &Path,
     services: &[String],
     explicit_dir: bool,
@@ -458,7 +464,7 @@ fn process_raw_line(
     }
 }
 
-fn active_file_stem(path: &Path) -> Option<&str> {
+pub(crate) fn active_file_stem(path: &Path) -> Option<&str> {
     path.file_name()?.to_str()?.strip_suffix(".kdl.log")
 }
 
@@ -586,7 +592,7 @@ fn query_logs(dir: &Path, filter: &LogFilter, limit: usize) -> Vec<LogEntry> {
 }
 
 /// 端末出力向けに改行・ESC 等の制御文字をエスケープし、常に 1 レコード 1 行に保つ。
-fn sanitize_human(s: &str) -> String {
+pub(crate) fn sanitize_human(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
