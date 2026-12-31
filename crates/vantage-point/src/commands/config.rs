@@ -70,7 +70,7 @@ const SETTABLE_KEYS: [(&str, KeyKind, &str); 7] = [
     (
         "idle-timeout-minutes",
         KeyKind::Uint,
-        "アイドルとみなすまでの分数（既定 5）。now-line の「⏸N分」と engine 停止の両方に効く",
+        "アイドルとみなすまでの分数（既定 15）。now-line の「⏸N分」と engine 停止の両方に効く",
     ),
     (
         "default-agent",

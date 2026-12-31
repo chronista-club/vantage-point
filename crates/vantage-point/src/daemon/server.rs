@@ -25,7 +25,7 @@ pub struct DaemonState {
     /// 生産者は repo 側の `publish_lanes`。`RepoRuntimes` と同じ Sender でないと生産者ゼロで永久沈黙する。
     pub lane_change_tx: tokio::sync::broadcast::Sender<String>,
     /// repo 停止では drop しない（retained canvas を再起動越しに保つ）。`RepoRuntimes` と同一の map で
-    /// ないと、repo 起動時の placeholder 養子縁組が効かず先行購読者が取り残される。
+    /// ないと、repo と gui が別々の router を使い、購読者に event が届かない。
     #[allow(clippy::type_complexity)]
     pub canvas_routers: Arc<RwLock<HashMap<String, Arc<crate::repo::topic_router::TopicRouter>>>>,
     /// `RepoRuntimes` と同一 Arc。nudge loop も同じ map を引くので、別実体だと forward 不能になる。
@@ -1227,63 +1227,16 @@ pub(crate) async fn notify_lane_change_for_repos(state: &DaemonState, repos: &[S
     }
 }
 
-#[allow(clippy::type_complexity)]
 async fn canvas_router_for(
-    canvas_routers: &Arc<RwLock<HashMap<String, Arc<crate::repo::topic_router::TopicRouter>>>>,
+    canvas_routers: &crate::repo::topic_router::CanvasRouters,
     control_channels: &ControlChannels,
     path_key: &str,
 ) -> Arc<crate::repo::topic_router::TopicRouter> {
-    // repo 起動済みなら RepoState の router が唯一の正。cache に placeholder が残っていたら差し替える
-    // （placeholder にはデータが流れないので失うものは無い）。
-    if let Some(state) = control_channels.get(path_key).await {
-        let live = state.topic_router.clone();
-        {
-            let routers = canvas_routers.read().await;
-            if let Some(existing) = routers.get(path_key)
-                && Arc::ptr_eq(existing, &live)
-            {
-                return live;
-            }
-        }
-        let mut routers = canvas_routers.write().await;
-        if let Some(existing) = routers.get(path_key)
-            && Arc::ptr_eq(existing, &live)
-        {
-            return live;
-        }
-        tracing::info!(
-            "canvas router を repo の実 router に結線 (key={})",
-            path_key
-        );
-        register_terminal_demand(&live, control_channels.clone(), path_key.to_string());
-        register_conversation_demand(&live, control_channels.clone(), path_key.to_string());
-        routers.insert(path_key.to_string(), live.clone());
-        return live;
+    let router = crate::repo::topic_router::shared_router(canvas_routers, path_key).await;
+    if router.claim_demand_hooks() {
+        register_terminal_demand(&router, control_channels.clone(), path_key.to_string());
+        register_conversation_demand(&router, control_channels.clone(), path_key.to_string());
     }
-
-    if let Some(router) = canvas_routers.read().await.get(path_key) {
-        return router.clone();
-    }
-    // entry().or_insert_with() は async な demand 登録を挟めないので手動 double-check。
-    let mut routers = canvas_routers.write().await;
-    if let Some(router) = routers.get(path_key) {
-        return router.clone();
-    }
-    // 上の確認の後に repo が起動し終えていると、もう誰もこの placeholder を live の router につながない。
-    // repo は登録の後に `canvas_routers` を読むので、write lock の中で見直せばどちらかが必ず気づく。
-    if control_channels.get(path_key).await.is_some() {
-        drop(routers);
-        return Box::pin(canvas_router_for(
-            canvas_routers,
-            control_channels,
-            path_key,
-        ))
-        .await;
-    }
-    let router = Arc::new(crate::repo::topic_router::TopicRouter::new());
-    register_terminal_demand(&router, control_channels.clone(), path_key.to_string());
-    register_conversation_demand(&router, control_channels.clone(), path_key.to_string());
-    routers.insert(path_key.to_string(), router.clone());
     router
 }
 
@@ -3828,8 +3781,14 @@ mod tests {
             pool.insert(lane);
         }
         let runtimes: ControlChannels = Arc::new(crate::repo::repo_registry::RepoRuntimes::new());
+        let routers: crate::repo::topic_router::CanvasRouters = Default::default();
+        let shared = state.topic_router.clone();
+        routers
+            .write()
+            .await
+            .insert("/w/view-demand".into(), shared);
         runtimes.insert_for_test("/w/view-demand", state).await;
-        let router = canvas_router_for(&Default::default(), &runtimes, "/w/view-demand").await;
+        let router = canvas_router_for(&routers, &runtimes, "/w/view-demand").await;
 
         let (_, mut events) = router
             .subscribe("repo/conversation/data/view-demand~lane~lead/event")

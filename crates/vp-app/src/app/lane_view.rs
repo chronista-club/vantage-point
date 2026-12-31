@@ -543,28 +543,35 @@ mod tests {
         );
     }
 
+    /// active lane を変える経路ごとに合わせず、どの event の処理の後でも揃っている。
     #[test]
-    fn only_the_active_lane_is_in_view() {
-        let (rt, conn) = (
-            tokio::runtime::Runtime::new().unwrap(),
-            SharedDaemonConn::disconnected_for_test(),
+    fn only_the_active_lane_is_in_view_after_any_event() {
+        let boot = crate::app::boot::WindowRuntime::offline_for_test();
+        let mut ui = crate::app::state::UiState::new(
+            Default::default(),
+            Persist::from_session(Default::default()),
+            false,
+            None,
         );
-        let (proxy, _events) = EventLoopProxy::channel(None);
-        let sessions: std::collections::HashMap<_, _> = [LEAD, SUB]
-            .map(|lane| {
-                let session = spawn_conversation_session(
-                    rt.handle(),
-                    proxy.clone(),
-                    conn.clone(),
-                    REPO.into(),
-                    lane.into(),
-                );
-                (lane.to_string(), session)
-            })
-            .into();
-        let in_view = |active| {
-            sync_conversation_view(&state(true, active), &sessions);
-            [LEAD, SUB].map(|lane| sessions[lane].in_view())
+        for lane in [LEAD, SUB] {
+            let session = spawn_conversation_session(
+                &boot.rt_handle,
+                boot.proxy.clone(),
+                boot.daemon_conn.clone(),
+                REPO.into(),
+                lane.into(),
+            );
+            ui.sessions
+                .conversation_sessions
+                .insert(lane.into(), session);
+        }
+        let mut in_view = |active: Option<&str>| {
+            ui.sidebar_state = state(true, active);
+            let unrelated = AppEvent::LaneRespawnFailed {
+                address: "vp/lane/other".into(),
+            };
+            crate::app::dispatch_window_event(unrelated, &mut ui, &boot);
+            [LEAD, SUB].map(|lane| ui.sessions.conversation_sessions[lane].in_view())
         };
         assert_eq!(
             in_view(None),

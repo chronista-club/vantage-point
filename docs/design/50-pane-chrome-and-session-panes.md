@@ -671,7 +671,7 @@ session の pump を撤去する — `Some` で兄弟を巻き込まないため
 3. vp-app は registry 由来の roster（全 session）で subscribe → **購読者 0→1 の edge** が立ち、
    `respawn_terminal_pump(None)` が**その瞬間 live な slot だけ**に pump を張る
 4. 後から復元された slot には pump が張られない。**edge は lane につき 1 回**なので再発火しない
-   （救済網の `refire_active_demands` は **production 呼び手ゼロ**）
+   （救済網の `refire_active_demands` は **production 呼び手ゼロ**。2026-12-31 追記: 今は repo の起動完了時に撃ち直す）
 
 **なぜ直さないか**（doc 53 §6.5.2 の規律「①直す ②起票 ③切る、既定は①でない」を適用）:
 

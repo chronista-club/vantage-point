@@ -360,6 +360,7 @@ impl ChatHost {
     }
 
     /// 利用者の回答を待っている要求があるか。ACP は pump が控えのカードから `turn_active` に反映する。
+    /// Vpcode の承認は turn の中でしか出ない。
     pub fn awaits_answer(&self) -> bool {
         match self {
             ChatHost::Claude(h) => !h.pending_interaction_events().is_empty(),

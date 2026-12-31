@@ -340,10 +340,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_engine(
                     // ゲージの更新は会話の活動ではない（GUI を開き直しただけでも届く）。
                     if !matches!(event, ConversationEvent::ContextUsage { .. }) {
                         activity.store(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0),
+                            crate::conversation::engine::now_ms(),
                             std::sync::atomic::Ordering::Relaxed,
                         );
                     }

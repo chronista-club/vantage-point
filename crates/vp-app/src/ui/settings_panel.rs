@@ -539,7 +539,7 @@ impl SettingsPanelState {
     pub(crate) fn new(cx: &mut Context<VpShell>) -> Self {
         let weak_idle = cx.weak_entity();
         let idle_input = cx.new(|cx| {
-            CreoInput::new("5", cx).on_submit(move |_text, window, cx| {
+            CreoInput::new("15", cx).on_submit(move |_text, window, cx| {
                 let weak = weak_idle.clone();
                 window.defer(cx, move |_window, cx| {
                     let _ = weak.update(cx, |shell, cx| {

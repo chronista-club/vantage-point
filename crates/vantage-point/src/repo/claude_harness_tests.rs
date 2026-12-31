@@ -1552,6 +1552,20 @@ async fn a_replayed_engine_without_a_turn_sleeps_after_the_idle_time() {
     }
 }
 
+/// 表示の demand で起こした engine も、同じ猶予で寝る（slot は全 engine が `ensure_chat_engine` で作る）。
+#[tokio::test]
+async fn an_engine_started_by_demand_sleeps_after_the_idle_time() {
+    let rig = Rig::new("demand-idle").await;
+    let cli = rig.dir.join("fake-claude").to_string_lossy().into_owned();
+    rig.state.lane_pool.write().await.claude_cli_for_test = Some(cli);
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    rig.settle().await;
+    let last = last_activity(&rig).await;
+    assert!(sleep_at(&rig, last + IDLE_MS - 1).await.is_empty());
+    assert_eq!(sleep_at(&rig, last + IDLE_MS).await, [1]);
+}
+
 /// 長い tool の実行中は、未確定の本文が無い。replay がそれを turn の終わりと読むと、実行中の engine を落とす。
 #[tokio::test]
 async fn a_replay_during_a_silent_tool_does_not_end_the_turn() {

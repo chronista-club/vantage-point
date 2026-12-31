@@ -76,8 +76,8 @@ pub(crate) async fn start_repo(
     node_lanes: Option<NodeLaneView>,
     vpdb: Option<crate::db::SharedVpDb>,
     lane_change_tx: Option<tokio::sync::broadcast::Sender<String>>,
-    // 先行 subscribe の placeholder router。demand hook は生成時に登録済みなので二重登録しない。
-    adopted_router: Option<Arc<TopicRouter>>,
+    // 先に来た購読者がいれば、もう購読が張られている。
+    topic_router: Arc<TopicRouter>,
 ) -> Result<Arc<RepoState>> {
     let config_for_init = crate::config::Config::load().unwrap_or_default();
 
@@ -91,7 +91,6 @@ pub(crate) async fn start_repo(
 
     let actor_registry = Arc::new(RwLock::new(crate::capability::ActorRegistry::new()));
 
-    let topic_router = adopted_router.unwrap_or_else(|| Arc::new(TopicRouter::new()));
     {
         let router_clone = topic_router.clone();
         let mut hub_rx = hub.subscribe();
@@ -222,7 +221,7 @@ pub(crate) async fn start_repo(
             );
         }
 
-        // 養子縁組した router では demand の 0→1 edge が来ないので、level 読みの reconcile が要る。
+        // 先に来た購読者の demand の 0→1 edge はもう過ぎているので、level 読みの reconcile が要る。
         // repo 名は `state.repo_name` を使う（`subs_repo_id` は dir 名で登録名と異なり得る）。
         let lead_addr = super::lane::LaneAddress::root(&state.repo_name);
         super::lane::reconcile::reconcile_lane(
@@ -540,7 +539,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
 
     // 以下は DaemonState より先に作り、repo 側と daemon 側の両方へ同じ実体を配る（分裂すると到達不能）。
     let (lane_change_tx, _) = tokio::sync::broadcast::channel::<String>(64);
-    // repo 起動が先行 subscribe の placeholder を養子縁組できるよう、両方より先に作る。
+    // repo の起動と gui の購読が同じ router を使えるよう、両方より先に作る。
     let canvas_routers: super::topic_router::CanvasRouters = Default::default();
     let control_channels: crate::daemon::server::ControlChannels =
         std::sync::Arc::new(super::repo_registry::RepoRuntimes::for_daemon(

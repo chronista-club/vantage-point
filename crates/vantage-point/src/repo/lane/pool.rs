@@ -75,6 +75,8 @@ pub fn idle_teardown_after_minutes() -> u64 {
 
 #[derive(Default)]
 pub struct LanePool {
+    #[cfg(test)]
+    pub(crate) claude_cli_for_test: Option<String>,
     conversation_progress: std::sync::Arc<crate::conversation::progress::ConversationProgressStore>,
     lanes: HashMap<LaneAddress, LaneInfo>,
     /// `Mutex` で包むのは PtySlot が Sync でないため（pool は `Arc<RwLock<_>>` で thread 間共有される）。
@@ -702,6 +704,14 @@ impl LanePool {
             ChatHost::Grok(host) => Ok(host.config_handle()),
             _ => Err(format!("session {session} は grok ではありません")),
         }
+    }
+
+    /// `None` は host の既定の探し方。test は本物の CLI の代わりを差し込む。
+    fn claude_cli_path(&self) -> Option<String> {
+        #[cfg(test)]
+        return self.claude_cli_for_test.clone();
+        #[cfg(not(test))]
+        None
     }
 
     #[cfg(test)]
@@ -1666,7 +1676,7 @@ impl LanePool {
                             resume_session_id: resume,
                             settings,
                             permission_mode: resolved.permission_mode.clone(),
-                            claude_cli_path: None,
+                            claude_cli_path: self.claude_cli_path(),
                         },
                         Some(std::sync::Arc::clone(&self.claude_catalog)),
                         self.projection_notify.clone(),

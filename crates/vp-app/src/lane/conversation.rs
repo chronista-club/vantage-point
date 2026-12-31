@@ -707,7 +707,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_view_that_failed_or_was_lost_is_taken_again_while_in_view() {
         for (failures, losses, expected) in [
             (1, 0, vec!["enter", "leave", "enter"]),
@@ -720,7 +720,7 @@ mod tests {
             };
             let log = view.log.clone();
             let (_in_view, rx) = tokio::sync::watch::channel(true);
-            let _ = tokio::time::timeout(VIEW_RETRY * 4, hold_view(&mut view, rx)).await;
+            let _ = tokio::time::timeout(VIEW_RETRY * 2, hold_view(&mut view, rx)).await;
             assert_eq!(*log.borrow(), expected);
         }
     }

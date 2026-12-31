@@ -316,7 +316,7 @@ CI は `cargo clippy --workspace --all-targets -- -D warnings`。**`AppState` �
 |---|---|---|---|---|---|---|
 | `hub` | `Hub`（値だが内部 `broadcast::Sender`） | 各 ctor が `Hub::new()` | 自分 | **ctor ごとに独立** | prod 9 / test 5、5 file | Sender 落ちで自然閉塞 |
 | `shutdown_token` | `CancellationToken`（値だが内部 Arc） | repo = `RepoRuntimes::start`（`repo_registry.rs:141`）/ daemon = `run_daemon` | **外**（`AppState` は借りている側） | repo は `RepoRuntime.shutdown` と 2 者 / daemon は全 task | 読み 3（すべて `cancel()`） | `RepoRuntimes::stop` / `shutdown_all` / health・unison・update |
-| `topic_router` | `Arc<TopicRouter>` | repo = 養子縁組 or 新規 / daemon = 新規 | repo ごと | 養子縁組時のみ `DaemonState.canvas_routers` と同一 Arc | prod 17（+ daemon 1）/ test 17、8 file | Arc drop |
+| `topic_router` | `Arc<TopicRouter>` | repo = `shared_router`（gui の購読と起動の先に来た方が作る）/ daemon = 新規 | repo ごと | repo は常に `DaemonState.canvas_routers` と同一 Arc | prod 17（+ daemon 1）/ test 17、8 file | Arc drop |
 | `lane_pool` | `Arc<RwLock<LanePool>>` | repo = `with_root` / daemon = `new()`（空） | 自分 | 独立 | **`.lane_pool` の行 = prod 59 / test 40、7 file（最大）** | **`PtySlot::drop` が子プロセス回収の唯一の経路** |
 | `terminal_pumps` | `Arc<RwLock<TerminalPumps>>` | ctor が空 map | 自分 | 独立 | prod 5 / test 10、3 file | **`JoinHandle` に `Drop` 無し** |
 | `system_event_tx` | `broadcast::Sender<SystemEvent>` | ctor（capacity 64） | 自分 | 独立 | prod 7 / test 2、3 file | 閉じ手なし |

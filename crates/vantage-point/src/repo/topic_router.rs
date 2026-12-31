@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::{RwLock, mpsc};
 
@@ -23,7 +23,7 @@ pub struct TopicRouter {
     next_id: AtomicU64,
     demands: Mutex<Vec<DemandHook>>,
     demand_counts: Mutex<HashMap<String, usize>>,
-    downstream: Mutex<Vec<Weak<TopicRouter>>>,
+    demand_hooks_claimed: AtomicBool,
 }
 
 struct TopicSubscription {
@@ -33,10 +33,14 @@ struct TopicSubscription {
     tx: mpsc::Sender<(String, RepoMessage)>,
 }
 
-/// subscribe が先なら placeholder を作り、repo 起動が後から同じ entry を引き継ぐ。
-/// これが無いと boot 窓の購読者に実 router の broadcast が永遠に届かない。
+/// repo ごとの router。購読と repo の起動はどちらが先でもよく、必ず [`shared_router`] で取る。
 pub(crate) type CanvasRouters =
     std::sync::Arc<RwLock<std::collections::HashMap<String, Arc<TopicRouter>>>>;
+
+pub(crate) async fn shared_router(routers: &CanvasRouters, key: &str) -> Arc<TopicRouter> {
+    let mut routers = routers.write().await;
+    routers.entry(key.to_string()).or_default().clone()
+}
 
 impl TopicRouter {
     pub fn new() -> Self {
@@ -47,7 +51,7 @@ impl TopicRouter {
             next_id: AtomicU64::new(0),
             demands: Mutex::new(Vec::new()),
             demand_counts: Mutex::new(HashMap::new()),
-            downstream: Mutex::default(),
+            demand_hooks_claimed: AtomicBool::new(false),
         }
     }
 
@@ -166,6 +170,11 @@ impl TopicRouter {
         }
     }
 
+    /// demand hook を登録する役を 1 回だけ引き受ける（router は購読と repo の起動のどちらからも作られる）。
+    pub(crate) fn claim_demand_hooks(&self) -> bool {
+        !self.demand_hooks_claimed.swap(true, Ordering::Relaxed)
+    }
+
     pub fn register_demand<F>(&self, pattern: &str, cb: F)
     where
         F: Fn(String, bool) + Send + Sync + 'static,
@@ -177,10 +186,6 @@ impl TopicRouter {
     }
 
     pub fn demand_active(&self, topic: &str) -> bool {
-        self.own_demand(topic) || self.downstream().iter().any(|r| r.demand_active(topic))
-    }
-
-    fn own_demand(&self, topic: &str) -> bool {
         self.demand_counts
             .lock()
             .unwrap()
@@ -234,18 +239,6 @@ impl TopicRouter {
         }
     }
 
-    /// 起動の窓に作られた router を、こちらの message を中継する先としてつなぐ。向こうの購読者も数に入れる。
-    pub(crate) fn link_downstream(&self, router: &Arc<TopicRouter>) {
-        let mut downstream = self.downstream.lock().unwrap();
-        downstream.retain(|known| known.strong_count() > 0);
-        downstream.push(Arc::downgrade(router));
-    }
-
-    fn downstream(&self) -> Vec<Arc<TopicRouter>> {
-        let downstream = self.downstream.lock().unwrap();
-        downstream.iter().filter_map(Weak::upgrade).collect()
-    }
-
     /// repo や lane がまだ無い間に撃った demand は届かず、購読は張られたままなので次の契機も来ない。
     /// 受け手が揃った時に撃ち直す。
     pub fn refire_active_demands(&self) {
@@ -253,18 +246,12 @@ impl TopicRouter {
         for topic in active {
             self.call_demand_hooks(&topic, true);
         }
-        for router in self.downstream() {
-            router.refire_active_demands();
-        }
     }
 
     /// [`Self::refire_active_demands`] の 1 topic 分。
     pub(crate) fn refire_demand(&self, topic: &str) {
-        if self.own_demand(topic) {
+        if self.demand_active(topic) {
             self.call_demand_hooks(topic, true);
-        }
-        for router in self.downstream() {
-            router.refire_demand(topic);
         }
     }
 
