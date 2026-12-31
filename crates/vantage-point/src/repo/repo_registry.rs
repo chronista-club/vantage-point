@@ -102,8 +102,20 @@ impl RepoRuntimes {
         guard.insert(key.clone(), RepoRuntime { state, shutdown });
         drop(guard);
 
+        self.connect_waiting_subscribers(&key, &live_router, bridge_shutdown)
+            .await;
+        Ok(true)
+    }
+
+    /// repo の起動を待っていた購読者をつなぐ。登録（`inner` への insert）の後に呼ぶ。
+    async fn connect_waiting_subscribers(
+        &self,
+        key: &str,
+        live_router: &Arc<super::topic_router::TopicRouter>,
+        shutdown: CancellationToken,
+    ) {
         if let Some(routers) = &self.canvas_routers
-            && bridge_orphan_placeholder(routers, &key, &live_router, bridge_shutdown).await
+            && bridge_orphan_placeholder(routers, key, live_router, shutdown).await
         {
             tracing::info!(
                 "spawn 中に滑り込んだ canvas placeholder へ橋渡し (key={})",
@@ -112,7 +124,6 @@ impl RepoRuntimes {
         }
         // 起動の間に張られた購読の demand は「未起動」で捨てられている。
         live_router.refire_active_demands();
-        Ok(true)
     }
 
     #[cfg(test)]
@@ -322,6 +333,34 @@ mod tests {
         orphan.unsubscribe(sub).await;
         assert!(!live.demand_active(&view));
         token.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_window_opened_before_the_repo_started_gets_its_demand_again() {
+        use crate::repo::topic_router::{CanvasRouters, TopicRouter};
+        let view = TopicRouter::conversation_view_topic("p/lane/lead");
+        // 起動を始める前からの購読（引き継いだ router）と、起動の途中に来た購読（別の router）。
+        for adopted in [true, false] {
+            let waiting = Arc::new(TopicRouter::new());
+            let live = match adopted {
+                true => waiting.clone(),
+                false => Arc::new(TopicRouter::new()),
+            };
+            let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = fired.clone();
+            let (_, _rx) = waiting.subscribe(&view).await;
+            waiting.register_demand("repo/conversation/view/+/active", move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+            let routers: CanvasRouters = Default::default();
+            routers.write().await.insert("/tmp/p".into(), waiting);
+            let (tx, _) = tokio::sync::broadcast::channel::<String>(4);
+            RepoRuntimes::for_daemon(Default::default(), None, tx, routers)
+                .connect_waiting_subscribers("/tmp/p", &live, CancellationToken::new())
+                .await;
+            assert_eq!(fired.load(Ordering::Relaxed), 1, "adopted={adopted}");
+            assert!(live.demand_active(&view), "adopted={adopted}");
+        }
     }
 
     #[tokio::test]
