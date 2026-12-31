@@ -1557,16 +1557,22 @@ async fn a_replayed_engine_without_a_turn_sleeps_after_the_idle_time() {
 async fn a_replay_during_a_silent_tool_does_not_end_the_turn() {
     let rig = Rig::new("silent-tool").await;
     let mut feed = start_with_feed(&rig).await;
+    // 会話 id があると、replay は transcript と未確定の本文から組み立てる。
+    session_registry::set_conversation("silent-tool", "lead", "claude", 1, Some("no-such"))
+        .unwrap();
+    let stream = |event: Value| json!({"type": "stream_event", "event": event});
     emit_frames(
         &rig,
         &[
-            json!({"type": "assistant", "session_id": "s", "message": {"content": [
-                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 9999"}}
-            ]}}),
+            stream(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}})),
+            stream(json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"make\"}"}})),
+            stream(json!({"type": "content_block_stop", "index": 0})),
         ],
     )
     .await;
-    feed.next("tool_use").await;
+    feed.next("tool_call").await;
     rig.call("conversation_demand_start", json!({"session": 1}))
         .await;
     assert_eq!(feed.next("replay_end").await["event"]["in_flight"], false);
