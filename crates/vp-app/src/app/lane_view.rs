@@ -179,7 +179,7 @@ pub(crate) fn resolve_repo_path_for_lane(state: &SidebarState, address: &str) ->
         .map(|(path, _)| path.clone())
 }
 
-/// 未知の repo は開いている扱い（fail-open）。snapshot 未着の窓で購読を落として engine を寝かせないため。
+/// 未知の repo は開いている扱い（fail-open）。snapshot 未着の窓で購読を落とし、now-line や会話の event を取りこぼさないため。
 pub(crate) fn repo_is_expanded(state: &SidebarState, repo_path: &str) -> bool {
     state
         .processes

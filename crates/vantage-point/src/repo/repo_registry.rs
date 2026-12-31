@@ -80,7 +80,7 @@ impl RepoRuntimes {
             }
         };
 
-        let mut guard = self.inner.write().await;
+        let guard = self.inner.write().await;
         if guard.contains_key(&key) {
             drop(guard);
             shutdown.cancel();
