@@ -96,9 +96,140 @@ pub fn spawn_recovering_conversation_pump(
     )
 }
 
+/// `target = "vantage_point::engine"` へ付与する相関・種別メタデータ。
+#[derive(Debug, Clone)]
+pub(crate) struct EngineMetricContext {
+    pub repo: String,
+    pub lane: String,
+    pub engine: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnMetricEmission {
+    TurnDone { elapsed_ms: Option<u64> },
+    TurnErr { elapsed_ms: Option<u64> },
+}
+
+/// 1 ターンあたりのメトリクス状態機械（純粋構造）。
+///
+/// - Codex / ACP は失敗時に `Error -> TurnCompleted` を続けて送るため、`error_reported` で二重計上を防ぐ。
+/// - `elapsed_ms` はそのターンの最初に観測した live event から終端までを測る（未観測時は `None` で省略）。
+/// - replay 復旧（`in_flight = false`）や `Lagged` ではタイマーを破棄し、アイドル時間の混入を防ぐ。
+#[derive(Debug, Default)]
+struct TurnMetricsTracker {
+    started_at: Option<std::time::Instant>,
+    error_reported: bool,
+}
+
+impl TurnMetricsTracker {
+    fn on_activity(&mut self, now: std::time::Instant) {
+        if self.error_reported {
+            self.error_reported = false;
+            self.started_at = Some(now);
+        } else if self.started_at.is_none() {
+            self.started_at = Some(now);
+        }
+    }
+
+    fn on_turn_completed(&mut self, now: std::time::Instant) -> Option<TurnMetricEmission> {
+        if self.error_reported {
+            self.error_reported = false;
+            self.started_at = None;
+            return None;
+        }
+        let elapsed_ms = self.started_at.take().map(|t| {
+            u64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
+        });
+        Some(TurnMetricEmission::TurnDone { elapsed_ms })
+    }
+
+    fn on_error(&mut self, now: std::time::Instant) -> Option<TurnMetricEmission> {
+        if self.error_reported {
+            return None;
+        }
+        self.error_reported = true;
+        let elapsed_ms = self.started_at.take().map(|t| {
+            u64::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(u64::MAX)
+        });
+        Some(TurnMetricEmission::TurnErr { elapsed_ms })
+    }
+
+    fn apply_event(
+        &mut self,
+        event: &ConversationEvent,
+        replaying: bool,
+        now: std::time::Instant,
+    ) -> Option<TurnMetricEmission> {
+        match event {
+            ConversationEvent::ReplayEnd { in_flight: false }
+            | ConversationEvent::CodexHistory {
+                in_flight: false, ..
+            } => {
+                self.reset();
+                None
+            }
+            _ if replaying => None,
+            ConversationEvent::UserMessage { .. }
+            | ConversationEvent::MessageChunk { .. }
+            | ConversationEvent::ThoughtChunk { .. }
+            | ConversationEvent::ToolCall { .. }
+            | ConversationEvent::CodexMessage { .. } => {
+                self.on_activity(now);
+                None
+            }
+            ConversationEvent::TurnCompleted { .. } => self.on_turn_completed(now),
+            // 上流の Error.message には会話本文や秘密が混ざり得るためログへ載せず、
+            // 固定分類語（reason="engine_error"）だけを記録する。
+            ConversationEvent::Error { .. } => self.on_error(now),
+            _ => None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.started_at = None;
+        self.error_reported = false;
+    }
+}
+
 /// 裏セッションタイトル監視ハンドル付きの conversation pump 起動入口。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
+    lane: String,
+    session: crate::lane::session_registry::SessionKey,
+    rx: broadcast::Receiver<ConversationEvent>,
+    topic_router: Arc<TopicRouter>,
+    replay_log: Option<ReplayLogTap>,
+    activity: Arc<std::sync::atomic::AtomicU64>,
+    turn_active: Arc<std::sync::atomic::AtomicBool>,
+    recover: Option<HistoryRecovery>,
+    replay: Option<ReplayPort>,
+    title_watcher: Option<Arc<SessionTitleHandle>>,
+    context: Option<crate::conversation::ContextLink>,
+    suggestions: Option<PromptSuggestions>,
+    queue: Option<SendQueue>,
+) -> JoinHandle<()> {
+    spawn_recovering_conversation_pump_with_engine(
+        lane,
+        session,
+        rx,
+        topic_router,
+        replay_log,
+        activity,
+        turn_active,
+        recover,
+        replay,
+        title_watcher,
+        context,
+        suggestions,
+        queue,
+        None,
+    )
+}
+
+/// `engine_ctx` 付きで起動し、`target = "vantage_point::engine"` へ turn 完了/エラー指標を出す。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_recovering_conversation_pump_with_engine(
     lane: String,
     session: crate::lane::session_registry::SessionKey,
     mut rx: broadcast::Receiver<ConversationEvent>,
@@ -112,6 +243,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
     context: Option<crate::conversation::ContextLink>,
     suggestions: Option<PromptSuggestions>,
     queue: Option<SendQueue>,
+    engine_ctx: Option<EngineMetricContext>,
 ) -> JoinHandle<()> {
     let generation = topic_router.conversation_progress.begin(&lane, session);
     // 購読前の値は「変わった」と数えられない。task が動き出す前の候補を落とさないよう、先に購読する。
@@ -124,6 +256,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
         let mut answered = replay.as_mut().and_then(|port| port.answered.take());
         // 控えを配り直す engine（ACP）の未回答カード。Claude は host が持つ。
         let mut cards = replay.is_some().then(OpenCards::default);
+        let mut turn_metrics = TurnMetricsTracker::default();
         loop {
             let received = tokio::select! {
                 // engine の出力を先に読む。控えに入らない event（`TurnCompleted` 等）は受け口の差し替えで落ち得るので、
@@ -174,6 +307,9 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                         replaying = false;
                         // 控えの真値に合わせる — 終わった turn を「実行中」のまま残すと idle の engine が寝かされない。
                         if let Some(in_flight) = in_flight {
+                            // 控えを取ってから配り終えるまでに来た発話を、終わった turn と取り違えない。
+                            let in_flight = in_flight
+                                || replay.as_ref().is_some_and(|port| port.source.is_busy());
                             // 配ったカードは新しい受け口から来ても捨てるので、回答待ちはここで反映する。
                             turn_active.store(
                                 in_flight || !open.is_empty(),
@@ -181,6 +317,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                             );
                             if !in_flight {
                                 settle_progress(&topic_router, &lane, session, generation);
+                                turn_metrics.reset();
                             }
                             for card in &open {
                                 topic_router
@@ -206,20 +343,64 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     // ゲージの更新は会話の活動ではない（GUI を開き直しただけでも届く）。
                     if !matches!(event, ConversationEvent::ContextUsage { .. }) {
                         activity.store(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0),
+                            crate::conversation::engine::now_ms(),
                             std::sync::atomic::Ordering::Relaxed,
                         );
                     }
                     match &event {
                         ConversationEvent::ReplayStart => replaying = true,
-                        ConversationEvent::ReplayEnd { .. } => replaying = false,
+                        ConversationEvent::ReplayEnd { in_flight } => {
+                            replaying = false;
+                            if !in_flight {
+                                turn_metrics.reset();
+                            }
+                        }
+                        ConversationEvent::CodexHistory {
+                            in_flight: false, ..
+                        } => {
+                            turn_metrics.reset();
+                        }
                         _ => {}
                     }
                     if !replaying && let Some(watcher) = title_watcher.as_ref() {
                         watcher.observe_live_event(&event);
+                    }
+                    if let Some(ctx) = engine_ctx.as_ref()
+                        && let Some(em) =
+                            turn_metrics.apply_event(&event, replaying, std::time::Instant::now())
+                    {
+                        match em {
+                            TurnMetricEmission::TurnDone { elapsed_ms } => {
+                                tracing::info!(
+                                    target: "vantage_point::engine",
+                                    repo = %ctx.repo,
+                                    lane = %ctx.lane,
+                                    session,
+                                    engine = %ctx.engine,
+                                    mode = "gui",
+                                    event = "turn_done",
+                                    elapsed_ms,
+                                    "engine turn completed"
+                                );
+                            }
+                            TurnMetricEmission::TurnErr { elapsed_ms } => {
+                                tracing::warn!(
+                                    target: "vantage_point::engine",
+                                    repo = %ctx.repo,
+                                    lane = %ctx.lane,
+                                    session,
+                                    engine = %ctx.engine,
+                                    mode = "gui",
+                                    event = "turn_err",
+                                    reason = "engine_error",
+                                    elapsed_ms,
+                                    "engine turn error"
+                                );
+                            }
+                        }
+                    } else if engine_ctx.is_none() {
+                        let _ =
+                            turn_metrics.apply_event(&event, replaying, std::time::Instant::now());
                     }
                     if matches!(&event, ConversationEvent::TurnCompleted { .. }) && !replaying {
                         if let Some(watcher) = title_watcher.as_ref() {
@@ -271,6 +452,7 @@ pub(crate) fn spawn_recovering_conversation_pump_with_title_watcher(
                     tracing::warn!(
                         "lane conversation pump lagged: {n} events dropped (lane={lane}#{session})"
                     );
+                    turn_metrics.reset();
                     if let Some(recover) = &recover {
                         rx = rx.resubscribe();
                         recover();
@@ -566,7 +748,9 @@ fn persist_response_event(
 fn turn_activity_of(event: &ConversationEvent) -> Option<bool> {
     match event {
         ConversationEvent::CodexInteractions { requests }
-            if requests.iter().any(|r| r.item_id.is_none() || r.can_accept) =>
+            if requests
+                .iter()
+                .any(crate::conversation::codex_host::waits_for_user) =>
         {
             Some(true)
         }
@@ -895,6 +1079,135 @@ mod tests {
         assert_eq!(
             registry::load_in(tmp.path(), "test", "lead", "claude").sessions[0].response_at(),
             None
+        );
+    }
+
+    #[test]
+    fn turn_metrics_deduplicates_codex_error_then_completed() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(120);
+        let t2 = t0 + std::time::Duration::from_millis(130);
+        let t3 = t0 + std::time::Duration::from_millis(200);
+        let t4 = t0 + std::time::Duration::from_millis(350);
+
+        let mut tracker = TurnMetricsTracker::default();
+        tracker.on_activity(t0);
+        assert_eq!(
+            tracker.on_error(t1),
+            Some(TurnMetricEmission::TurnErr {
+                elapsed_ms: Some(120),
+            })
+        );
+        // 連続 Error と後続 TurnCompleted は二重計上しない。
+        assert_eq!(tracker.on_error(t2), None);
+        assert_eq!(tracker.on_turn_completed(t2), None);
+
+        // 次ターンは新しい開始時刻から計測する。
+        tracker.on_activity(t3);
+        assert_eq!(
+            tracker.on_turn_completed(t4),
+            Some(TurnMetricEmission::TurnDone {
+                elapsed_ms: Some(150),
+            })
+        );
+    }
+
+    #[test]
+    fn turn_metrics_reset_drops_stale_start_time_and_omits_unknown_elapsed() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(600);
+        let t2 = t1 + std::time::Duration::from_millis(80);
+
+        let mut tracker = TurnMetricsTracker::default();
+        tracker.on_activity(t0);
+        // lag / replay(in_flight=false) 復旧で古い開始時刻を破棄する。
+        tracker.reset();
+        // 開始時刻不明の終端は elapsed_ms=None（0 にしない）。
+        assert_eq!(
+            tracker.on_turn_completed(t1),
+            Some(TurnMetricEmission::TurnDone { elapsed_ms: None })
+        );
+        tracker.on_activity(t1);
+        assert_eq!(
+            tracker.on_turn_completed(t2),
+            Some(TurnMetricEmission::TurnDone {
+                elapsed_ms: Some(80),
+            })
+        );
+    }
+
+    #[test]
+    fn turn_metrics_resets_on_replay_end_and_codex_history_idle() {
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(300);
+        let t2 = t1 + std::time::Duration::from_millis(90);
+
+        let mut tracker = TurnMetricsTracker::default();
+        tracker.apply_event(
+            &ConversationEvent::MessageChunk { text: "a".into() },
+            false,
+            t0,
+        );
+        // ReplayEnd { in_flight: false } (replaying=true で届く経路) で reset。
+        assert_eq!(
+            tracker.apply_event(&ConversationEvent::ReplayEnd { in_flight: false }, true, t1),
+            None
+        );
+        tracker.apply_event(
+            &ConversationEvent::MessageChunk { text: "b".into() },
+            false,
+            t1,
+        );
+        assert_eq!(
+            tracker.apply_event(
+                &ConversationEvent::TurnCompleted {
+                    session_id: "s".into(),
+                    cost_usd: None,
+                    context_tokens: None,
+                    context_window: None,
+                },
+                false,
+                t2
+            ),
+            Some(TurnMetricEmission::TurnDone {
+                elapsed_ms: Some(90),
+            })
+        );
+
+        // CodexHistory { in_flight: false } は error_reported も解除する。
+        tracker.apply_event(
+            &ConversationEvent::Error {
+                message: "boom".into(),
+            },
+            false,
+            t2,
+        );
+        assert_eq!(
+            tracker.apply_event(
+                &ConversationEvent::CodexHistory {
+                    thread_id: "t".into(),
+                    events: vec![],
+                    user_message_ids: vec![],
+                    in_flight: false,
+                    truncated: false,
+                },
+                false,
+                t2,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.apply_event(
+                &ConversationEvent::TurnCompleted {
+                    session_id: "s".into(),
+                    cost_usd: None,
+                    context_tokens: None,
+                    context_window: None,
+                },
+                false,
+                t2,
+            ),
+            Some(TurnMetricEmission::TurnDone { elapsed_ms: None })
         );
     }
 
@@ -1520,7 +1833,35 @@ mod tests {
         let _ = tx.send(event);
     }
 
+    /// 控えを取った直後、配り終える前に発話が来る。
+    struct SubmittedDuringReplay(Arc<FakeSource>);
+
+    impl ReplaySource for SubmittedDuringReplay {
+        fn attach(&self) -> AttachFuture {
+            let source = Arc::clone(&self.0);
+            Box::pin(async move {
+                let attached = source.attach().await;
+                source
+                    .in_flight
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                attached
+            })
+        }
+
+        fn session_init(&self) -> Option<ConversationEvent> {
+            None
+        }
+
+        fn is_busy(&self) -> bool {
+            self.0.is_busy()
+        }
+    }
+
     impl ReplaySource for FakeSource {
+        fn is_busy(&self) -> bool {
+            self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn attach(&self) -> AttachFuture {
             let (tx, history, fail, late, in_flight) = (
                 self.tx.clone(),
@@ -1763,6 +2104,45 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_submitted_during_the_replay_is_not_taken_for_a_finished_turn() {
+        use crate::conversation::progress::ProgressPhase;
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let source = FakeSource::new(None);
+        source
+            .in_flight
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (requester, requests) = ReplayRequester::channel();
+        let turn_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _pump = spawn_recovering_conversation_pump(
+            "vp/root".into(),
+            2,
+            source.tx.subscribe(),
+            router.clone(),
+            None,
+            Default::default(),
+            turn_active.clone(),
+            None,
+            Some(ReplayPort {
+                source: Arc::new(SubmittedDuringReplay(source.clone())),
+                requests,
+                answered: None,
+            }),
+        );
+        source.emit(chunk("a"));
+        assert_eq!(next_event(&mut topic).await, chunk("a"));
+        assert!(requester.request());
+        while !matches!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { in_flight: false }
+        ) {}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        let progress = router.conversation_progress.view("vp/root", 2);
+        assert_eq!(progress.map(|v| v.phase), Some(ProgressPhase::Working));
     }
 
     #[tokio::test]

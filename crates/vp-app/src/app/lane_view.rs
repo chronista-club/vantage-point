@@ -104,8 +104,8 @@ pub(crate) fn focused_session_agent(payload: &serde_json::Value) -> Option<Strin
         .and_then(|s| s.get("agent").and_then(|v| v.as_str()).map(str::to_string))
 }
 
-/// 購読 0→1 が daemon の demand hook を撃ち transcript replay が返る（conversation topic は非 retained）。
-/// now-line は TUI lane からも流れるので全 lane に張る。chat 専用の副作用は repo 側の session-mode gate が守る。
+/// 会話の event を受け取るだけの購読。engine は起こさず、寝かせるのも止めない（それは [`sync_conversation_view`]）。
+/// now-line は TUI lane からも流れるので全 lane に張る。
 pub(crate) fn ensure_conversation_attach(
     address: &str,
     sidebar_state: &SidebarState,
@@ -117,7 +117,7 @@ pub(crate) fn ensure_conversation_attach(
     let Some(repo_path) = resolve_repo_path_for_lane(sidebar_state, address) else {
         return;
     };
-    // 畳んだ repo の lane は購読を外す（1→0 で暇な engine が寝る）。detach は now-line も止める。
+    // 畳んだ repo の lane は購読を外す。detach は now-line も止める。
     // 例外は main area に出している active lane（keeps_conversation_subscription）。
     if !keeps_conversation_subscription(sidebar_state, &repo_path, address) {
         if conversation_sessions.remove(address).is_some() {
@@ -137,6 +137,18 @@ pub(crate) fn ensure_conversation_attach(
         address.to_string(),
     );
     conversation_sessions.insert(address.to_string(), session);
+}
+
+/// active lane だけを「表示中」にする。daemon は表示中の lane の engine を起こし、寝かせない。
+/// active lane を変える経路は多いので、個々の経路でなく event 処理の終わりにまとめて合わせる。
+pub(crate) fn sync_conversation_view(
+    sidebar_state: &SidebarState,
+    conversation_sessions: &std::collections::HashMap<String, LaneConversation>,
+) {
+    let active = sidebar_state.active_lane_address.as_deref();
+    for (address, session) in conversation_sessions {
+        session.set_in_view(active == Some(address.as_str()));
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +179,7 @@ pub(crate) fn resolve_repo_path_for_lane(state: &SidebarState, address: &str) ->
         .map(|(path, _)| path.clone())
 }
 
-/// 未知の repo は開いている扱い（fail-open）。snapshot 未着の窓で購読を落として engine を寝かせないため。
+/// 未知の repo は開いている扱い（fail-open）。snapshot 未着の窓で購読を落とし、now-line や会話の event を取りこぼさないため。
 pub(crate) fn repo_is_expanded(state: &SidebarState, repo_path: &str) -> bool {
     state
         .processes
@@ -176,7 +188,7 @@ pub(crate) fn repo_is_expanded(state: &SidebarState, repo_path: &str) -> bool {
         .is_none_or(|p| p.expanded)
 }
 
-/// 畳んだ repo でも active lane の購読は外さない。外すと idle sweep が表示中の engine を寝かせ、Chat に event が届かなくなる。
+/// 畳んだ repo でも active lane の購読は外さない。外すと表示中の Chat に event が届かず、表示の demand も出せない。
 pub(crate) fn keeps_conversation_subscription(
     state: &SidebarState,
     repo_path: &str,
@@ -529,5 +541,49 @@ mod tests {
             should_auto_respawn_lane(&make("dead", None, "tui")),
             "実体 PTY が死んだ TUI lane のみ on-demand で復活させる"
         );
+    }
+
+    /// active lane を変える経路ごとに合わせず、どの event の処理の後でも揃っている。
+    #[test]
+    fn only_the_active_lane_is_in_view_after_any_event() {
+        let boot = crate::app::boot::WindowRuntime::offline_for_test();
+        let mut ui = crate::app::state::UiState::new(
+            Default::default(),
+            Persist::from_session(Default::default()),
+            false,
+            None,
+        );
+        for lane in [LEAD, SUB] {
+            let session = spawn_conversation_session(
+                &boot.rt_handle,
+                boot.proxy.clone(),
+                boot.daemon_conn.clone(),
+                REPO.into(),
+                lane.into(),
+            );
+            ui.sessions
+                .conversation_sessions
+                .insert(lane.into(), session);
+        }
+        let mut in_view = |active: Option<&str>| {
+            ui.sidebar_state = state(true, active);
+            let unrelated = AppEvent::LaneRespawnFailed {
+                address: "vp/lane/other".into(),
+            };
+            crate::app::dispatch_window_event(unrelated, &mut ui, &boot);
+            [LEAD, SUB].map(|lane| ui.sessions.conversation_sessions[lane].in_view())
+        };
+        assert_eq!(
+            in_view(None),
+            [false, false],
+            "展開しただけでは表示中でない"
+        );
+        assert_eq!(in_view(Some(LEAD)), [true, false]);
+        assert_eq!(
+            in_view(Some(SUB)),
+            [false, true],
+            "切り替えたら前の lane は外れる"
+        );
+        assert_eq!(in_view(None), [false, false]);
     }
 }

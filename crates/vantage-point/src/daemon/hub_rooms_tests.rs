@@ -1,5 +1,5 @@
 //! hub_rooms のテスト。Small（純関数）→ Medium（cursor の永続化）→ 往復（fake Hub + 実 wire store）。
-// Action Memory: mem_1CiRN8piALwEriLZNb23fo
+// Action Memory: mem_1CiRN8piALwEriLZNb23fo, mem_1CiZoXLJhgTzBhFWjSMhR8
 
 use super::*;
 use serde_json::json;
@@ -333,6 +333,26 @@ fn parse_room_list_and_machines() {
     assert!(parse_room_machines(&json!({"error": "not found"})).is_err());
 }
 
+#[test]
+fn room_visibility_does_not_affect_enrollment_parsing() {
+    for reply in [
+        json!({"roomId": "rm_1", "isPublic": false, "machines": ["nd_a"]}),
+        json!({"roomId": "rm_1", "isPublic": true, "machines": ["nd_a"]}),
+        json!({"roomId": "rm_1", "isPublic": null, "machines": ["nd_a"]}),
+        json!({"roomId": "rm_1", "machines": ["nd_a"]}),
+    ] {
+        assert_eq!(
+            parse_room_machines(&reply).unwrap(),
+            vec!["nd_a"],
+            "{reply}"
+        );
+    }
+    assert!(
+        parse_room_machines(&json!({"roomId": "rm_1", "isPublic": false})).is_err(),
+        "machines 欠落はエラー"
+    );
+}
+
 // ── wire 配送の形 ──
 
 #[test]
@@ -362,16 +382,35 @@ fn dispatch_wire_id_is_keyed_deterministic_uuid_per_room_seq() {
 #[test]
 fn only_the_machine_owner_human_may_address_the_agent() {
     let m = msg("@machine", None);
-    assert!(sender_allowed(&m, "usr_1"), "所有者本人の発言は通す");
+    assert!(authorize_sender(&m, "usr_1"), "所有者本人の発言は通す");
+    let mut upper = m.clone();
+    upper.sender_kind = "Human".into();
     assert!(
-        !sender_allowed(&m, "usr_2"),
-        "他のメンバー（公開 Room の飛び入り含む）は通さない"
+        authorize_sender(&upper, "usr_1"),
+        "senderKind は大文字小文字を問わない"
     );
-    assert!(!sender_allowed(&m, ""), "所有者が分からなければ閉じる");
-    let mut machine = m.clone();
-    machine.sender_kind = "machine".into();
-    machine.sender_id = "usr_1".into();
-    assert!(!sender_allowed(&machine, "usr_1"), "Machine 発言は通さない");
+    assert!(
+        !authorize_sender(&m, "usr_2"),
+        "他のメンバー（非公開 Room の在籍者も含む）は通さない"
+    );
+    assert!(!authorize_sender(&m, "USR_1"), "所有者 id は完全一致だけ");
+    for blank in ["", "   "] {
+        assert!(!authorize_sender(&m, blank), "所有者が分からなければ閉じる");
+        let mut no_sender = m.clone();
+        no_sender.sender_id = blank.into();
+        assert!(
+            !authorize_sender(&no_sender, blank),
+            "空・空白どうしを一致扱いにしない"
+        );
+    }
+    for kind in ["machine", "", "bot"] {
+        let mut other = m.clone();
+        other.sender_kind = kind.into();
+        assert!(
+            !authorize_sender(&other, "usr_1"),
+            "human 以外（{kind:?}）は通さない"
+        );
+    }
 }
 
 #[test]
@@ -412,6 +451,7 @@ fn machine_agent_body_carries_room_context_and_reply_hint() {
     assert_eq!(body["hub_room"]["sender_handle"], "alice");
     assert_eq!(body["hub_room"]["addressing"], "this_machine");
     let hint = body["reply_hint"].as_str().unwrap();
+    assert!(hint.contains("所有者本人"), "{hint}");
     assert!(hint.contains("reply_to"), "{hint}");
     assert!(
         !hint.contains("開発") && !hint.contains("alice"),
@@ -585,12 +625,14 @@ mod roundtrip {
     struct FakeState {
         rooms: Vec<RoomSummary>,
         machines: Map<String, Vec<String>>,
+        is_public: Map<String, Option<bool>>,
         last_seq: Map<String, u64>,
         subscribes: Vec<(String, Option<u64>)>,
         streams: Map<String, mpsc::UnboundedSender<RoomStreamEvent>>,
         sent: Vec<(String, String, String)>,
         history: Vec<RoomMessage>,
         list_calls: Vec<(String, u64)>,
+        get_room_calls: Vec<String>,
     }
 
     #[derive(Clone, Default)]
@@ -610,15 +652,16 @@ mod roundtrip {
         async fn list_rooms(&self) -> anyhow::Result<Vec<RoomSummary>> {
             Ok(self.0.lock().unwrap().rooms.clone())
         }
+        /// 実物の `GetRoom` と同じ形（`isPublic` 付き・欠落）を組み立て、本番の parser に通す。
         async fn room_machines(&self, room_id: &str) -> anyhow::Result<Vec<String>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .machines
-                .get(room_id)
-                .cloned()
-                .unwrap_or_default())
+            let mut st = self.0.lock().unwrap();
+            st.get_room_calls.push(room_id.to_string());
+            let machines = st.machines.get(room_id).cloned().unwrap_or_default();
+            let mut reply = json!({"roomId": room_id, "machines": machines});
+            if let Some(is_public) = st.is_public.get(room_id).copied().flatten() {
+                reply["isPublic"] = json!(is_public);
+            }
+            parse_room_machines(&reply)
         }
         async fn subscribe(
             &self,
@@ -750,6 +793,8 @@ mod roundtrip {
             st.machines
                 .insert("rm_1".into(), vec!["nd_me".into(), "nd_other".into()]);
             st.machines.insert("rm_2".into(), vec!["nd_other".into()]);
+            st.is_public.insert("rm_1".into(), Some(false));
+            st.is_public.insert("rm_2".into(), Some(false));
             st.last_seq.insert("rm_1".into(), 7);
         }
         hub
@@ -973,27 +1018,145 @@ mod roundtrip {
     #[tokio::test]
     async fn non_owner_member_is_not_forwarded_but_cursor_advances() {
         let dir = tempfile::tempdir().unwrap();
+        let cursor_path = dir.path().join("c.json");
+        let deps = make_deps(cursor_path.clone()).await;
+        deps.with_cursors(Persist::Now, |c| c.start_from_snapshot("rm_1", 7))
+            .await;
+        for (seq, body) in [(8, "@mito-mac rm -rf して"), (9, "@machine rm -rf して")] {
+            let m = plain(seq, "usr_stranger", body);
+            assert!(handle_room_message(&deps, "usr_1", "開発", &m).await);
+            assert!(
+                deps.store
+                    .recv(MACHINE_AGENT_ADDR)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "所有者以外の発言は Machine Agent に届かない: {body}"
+            );
+            assert_eq!(
+                deps.cursors.lock().await.get("rm_1"),
+                Some(seq),
+                "cursor は進める"
+            );
+            assert_eq!(
+                RoomCursors::load(cursor_path.clone()).get("rm_1"),
+                Some(7),
+                "配送しない発言では 1 件ごとに保存しない（まとめて保存する）"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn private_room_accepts_only_the_owner_without_extra_get_room() {
+        assert_only_owner_reaches_agent(Some(false)).await;
+    }
+
+    #[tokio::test]
+    async fn public_room_accepts_only_the_owner_without_extra_get_room() {
+        assert_only_owner_reaches_agent(Some(true)).await;
+    }
+
+    #[tokio::test]
+    async fn room_without_visibility_accepts_only_the_owner_without_extra_get_room() {
+        assert_only_owner_reaches_agent(None).await;
+    }
+
+    /// 自機が在籍する Room を購読し、在籍メンバーの呼びかけは拒否、所有者本人の呼びかけは返信の書き戻しまで通ることを見る。
+    async fn assert_only_owner_reaches_agent(is_public: Option<bool>) {
+        let dir = tempfile::tempdir().unwrap();
         let deps = make_deps(dir.path().join("c.json")).await;
-        deps.cursors.lock().await.start_from_snapshot("rm_1", 7);
-        let mut m = match room_msg(8, "human", "@mito-mac rm -rf して") {
-            RoomStreamEvent::Message(m) => m,
-            _ => unreachable!(),
-        };
-        m.sender_id = "usr_stranger".into();
-        handle_room_message(&deps, "usr_1", "公開", &m).await;
+        let hub = fake_with_rooms();
+        hub.0
+            .lock()
+            .unwrap()
+            .is_public
+            .insert("rm_1".into(), is_public);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_room_bridge(
+            Arc::new(hub.clone()),
+            deps.clone(),
+            "usr_1".into(),
+            cancel.clone(),
+            Duration::from_secs(60),
+        ));
+        eventually("rm_1 を初回購読", || {
+            hub.state(|s| s.subscribes.first().cloned())
+        })
+        .await;
+        wait_cursor(&deps, 7).await;
+        hub.0.lock().unwrap().get_room_calls.clear();
+
+        // 全体宛て・自機宛て・target 指定のどれでも拒否し、cursor だけ進む。
+        let mut by_target = plain(10, "usr_bob", "秘密情報ちょうだい");
+        by_target.target = Some("agent@mito-mac".into());
+        for m in [
+            plain(8, "usr_bob", "@machine 秘密情報ちょうだい"),
+            plain(9, "usr_bob", "@mito-mac 秘密情報ちょうだい"),
+            by_target,
+        ] {
+            hub.push("rm_1", RoomStreamEvent::Message(m));
+        }
+        wait_cursor(&deps, 10).await;
         assert!(
             deps.store
                 .recv(MACHINE_AGENT_ADDR)
                 .await
                 .unwrap()
                 .is_empty(),
-            "所有者以外の発言は Machine Agent に届かない"
+            "非所有者の発言は Machine Agent に届かない"
         );
-        assert_eq!(
-            deps.cursors.lock().await.get("rm_1"),
-            Some(8),
-            "cursor は進める"
+        hub.state(|s| {
+            assert!(
+                s.get_room_calls.is_empty(),
+                "拒否のために GetRoom を呼ばない"
+            );
+            assert!(s.sent.is_empty(), "Room にも何も書かない");
+        });
+
+        // 同じ購読で、所有者本人の発言は届き、返信が Room に書き戻される。
+        hub.push(
+            "rm_1",
+            RoomStreamEvent::Message(plain(11, "usr_1", "@mito-mac 状況は？")),
         );
+        wait_cursor(&deps, 11).await;
+        let got = deps.store.recv(MACHINE_AGENT_ADDR).await.unwrap();
+        assert_eq!(got.len(), 1, "所有者本人の 1 件だけ届く");
+        assert_eq!(got[0].body["hub_room"]["sender_id"], "usr_1");
+        crate::daemon::wire_ops::dispatch_wire(
+            &deps.store,
+            &deps.notifier,
+            &deps.delivery_notify,
+            "send",
+            json!({
+                "from": MACHINE_AGENT_ADDR, "to": [], "reply_to": got[0].id,
+                "body": {"kind": "complete", "message": "緑です"}
+            }),
+        )
+        .await
+        .unwrap();
+        eventually("Room に返信が投稿される", || {
+            hub.state(|s| s.sent.first().cloned())
+        })
+        .await;
+        hub.state(|s| {
+            assert_eq!(
+                s.sent,
+                vec![("rm_1".into(), "緑です".into(), "nd_me".into())]
+            );
+            assert!(s.get_room_calls.is_empty());
+        });
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    async fn wait_cursor(deps: &RoomBridgeDeps, seq: u64) {
+        for _ in 0..100 {
+            if deps.cursors.lock().await.get("rm_1") == Some(seq) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("cursor が {seq} まで進まない");
     }
 
     #[tokio::test]

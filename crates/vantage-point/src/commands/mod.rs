@@ -8,6 +8,8 @@ pub mod db;
 pub mod events;
 pub mod flow;
 pub mod lane_ctl;
+pub(crate) mod log_index;
+pub mod logs;
 #[cfg(feature = "midi")]
 pub mod midi;
 pub mod now;
@@ -17,6 +19,7 @@ pub mod process_client;
 pub mod remote;
 pub mod repos;
 pub mod restart_all;
+pub mod stats;
 pub mod sync;
 pub mod tidy;
 pub mod update;

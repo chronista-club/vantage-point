@@ -56,7 +56,7 @@ pub(crate) async fn handle_editor_command(
     let field_id = payload.get("id").and_then(|v| v.as_str()).map(String::from);
     let value = payload.get("value").cloned();
 
-    let request_id = crate::trace_log::new_trace_id();
+    let request_id = format!("ed-{}", uuid::Uuid::new_v4());
     let (tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
     let _guard = PendingGuard::register(ctx.pending, request_id.clone(), tx);
     ctx.hub.broadcast(RepoMessage::EditorCommand {

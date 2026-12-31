@@ -320,6 +320,8 @@ artifact の掃除は `VP_GC_DRY=1 mise run dev:gc` で対象を見てから `mi
 | `vp tidy [--repo] [--apply] [--json]` | 登録 repo 横断の整理整頓（既定は読むだけ。[design 96](docs/design/96-repo-tidy.md)） |
 | `vp daemon start\|stop\|status\|restart` | daemon 管理（全 repo に影響） |
 | `vp daemon install\|uninstall` | daemon の常駐設定 |
+| `vp logs [--service] [--trace] [--level] [--since] [-f] [--json]` | Chronista 共通 KDL v2 ログ横断 reader |
+| `vp stats [--since] [--service] [--json]` | ヘルス & KDL ログ派生 SQLite 集計（[spec 05](docs/spec/05-chronista-monitoring.md)） |
 | `vp app start\|stop` | GUI 起動・停止 |
 | `vp shot` | app window の PNG capture |
 | `vp lane new\|list\|history` | lane 作成・一覧・見送り履歴 |
@@ -371,8 +373,8 @@ tracing の優先順位は `VP_LOG` → `RUST_LOG` → `VANTAGE_DEBUG`。
 `VANTAGE_DEBUG=simple` は info、`detail` は debug。
 未指定時の CLI は warn、daemon は settings の `log-level` または info。
 `log-level` の変更は daemon の次回起動時に反映する。
-ログの定義は `crates/vantage-point/src/cli.rs`、daemon ログは通常
-`~/.local/state/vp/log/daemon.kdl.log`（dev profile は vp-dev）。
+ログの定義は `crates/vantage-point/src/cli.rs` と `crates/vp-paths/src/kdl_log.rs`、daemon ログは通常
+`~/.local/state/chronista/log/vp-daemon.kdl.log`（dev profile は `vp-daemon-dev.kdl.log`、上書きは `CHRONISTA_LOG_DIR`）。
 
 調査はログ・`vp lane capture`・MCP の `capture_window` を使い、実際のエラーと対象を記録する。
 GUI screenshot と console の text capture は別の観測手段。

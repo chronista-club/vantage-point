@@ -396,24 +396,39 @@ pub(crate) async fn handle_conversation_demand_stop(
     let Some(addr) = crate::repo::lane::parse_address(&lane) else {
         return Ok(serde_json::json!({"status": "noop", "lane": lane}));
     };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let dropped = state
-        .lane_pool
-        .write()
-        .await
-        .drop_idle_chat_engines(&addr, now_ms);
+    let dropped = sleep_idle_engines(state, &addr, crate::conversation::engine::now_ms()).await;
     if dropped.is_empty() {
         return Ok(serde_json::json!({"status": "kept", "lane": lane}));
     }
-    tracing::info!(
-        "idle chat engine を寝かせた（購読なし・turn なし・{}分無活動）: lane={lane} sessions={dropped:?}",
-        crate::repo::lane::idle_teardown_after_minutes(),
-    );
-    crate::repo::lane::lifecycle::emit_lane_update(state, &addr).await;
     Ok(serde_json::json!({"status": "slept", "lane": lane, "sessions": dropped}))
+}
+
+/// 見られていない lane の、暇な engine を寝かせる。
+///
+/// 表示中かどうかは pool の write lock の中で読む。start / stop は別々の task で届くので、遅れた stop や
+/// sweep の候補選びの後に lane が開かれることがある。表示の購読は engine の確保（同じ lock を取る）より先に
+/// 数えられるので、ここで「見られていない」なら、後から開いた側が必ず起こし直す。
+pub(crate) async fn sleep_idle_engines(
+    state: &RepoState,
+    addr: &crate::repo::lane::LaneAddress,
+    now_ms: u64,
+) -> Vec<crate::lane::session_registry::SessionKey> {
+    let topic = crate::repo::topic_router::TopicRouter::conversation_view_topic(&addr.to_string());
+    let dropped = {
+        let mut pool = state.lane_pool.write().await;
+        if state.topic_router.demand_active(&topic) {
+            return Vec::new();
+        }
+        pool.drop_idle_chat_engines(addr, now_ms)
+    };
+    if !dropped.is_empty() {
+        tracing::info!(
+            "idle chat engine を寝かせた（表示なし・turn なし・{}分無活動）: lane={addr} sessions={dropped:?}",
+            crate::repo::lane::idle_teardown_after_minutes(),
+        );
+        crate::repo::lane::lifecycle::emit_lane_update(state, addr).await;
+    }
+    dropped
 }
 
 /// 未回答の要求は transcript に載らないので、`ReplayStart` でカードを消した client に配り直す。

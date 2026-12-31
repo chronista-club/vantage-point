@@ -65,11 +65,4 @@ ignore = [
     "RUSTSEC-2026-0370", # zvariant ← zbus ← notify-rust ← vp-app (同上)
     "RUSTSEC-2026-0372", # zvariant_derive ← zvariant (同上)
 
-    # === zbus (Linux D-Bus 専用、macOS / Windows では未コンパイル、2026-12-28) ===
-    # 2026-12-26 公開 (medium 5.5、修正版 >=6.9.0)。経路は:
-    # - zbus 5.19.0 ← notify-rust 4.18.2 ← gpui_platform_linux 0.3.0 / vp-app
-    # - zbus 6.3.0 ← ashpd 0.14.3 / oo7 0.7.3 ← gpui_platform_linux 0.3.0
-    # どちらも `cargo tree -i zbus@<ver> --target aarch64-apple-darwin` と x86_64-pc-windows-msvc は空。
-    # 同一 Cargo.lock で 5.19.0 と 6.3.0 が併存しており、上流追従後に再確認して削除する。
-    "RUSTSEC-2026-0724", # zbus 5.19.0 / 6.3.0: unknown header field で D-Bus 切断
 ]

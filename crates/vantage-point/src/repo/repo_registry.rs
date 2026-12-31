@@ -20,7 +20,7 @@ pub(crate) struct RepoRuntimes {
     /// daemon が開いた唯一の DB handle を全 repo で共有する（surrealkv は db dir ごとに LOCK を取るので別に開かない）。
     daemon_db: Option<crate::db::SharedVpDb>,
     lane_change_tx: Option<tokio::sync::broadcast::Sender<String>>,
-    canvas_routers: Option<super::topic_router::CanvasRouters>,
+    canvas_routers: super::topic_router::CanvasRouters,
     /// shutdown 後の新規登録を拒む門。drain の後に進行中の [`start`](Self::start) が insert すると、その repo の task と
     /// SurrealDB handle が残りプロセスが終了できなくなる。
     closing: AtomicBool,
@@ -42,7 +42,7 @@ impl RepoRuntimes {
             node_lanes: Some(node_lanes),
             daemon_db: vpdb,
             lane_change_tx: Some(lane_change_tx),
-            canvas_routers: Some(canvas_routers),
+            canvas_routers,
             closing: AtomicBool::new(false),
         }
     }
@@ -61,17 +61,14 @@ impl RepoRuntimes {
         }
 
         let shutdown = CancellationToken::new();
-        let adopted_router = self.adopted_router_for(&key).await;
-        if adopted_router.is_some() {
-            tracing::info!("canvas placeholder router を養子縁組 (key={})", key);
-        }
+        let router = self.router_for(&key).await;
         let state = match super::server::start_repo(
             repo_dir.to_string(),
             shutdown.clone(),
             self.node_lanes.clone(),
             self.daemon_db.clone(),
             self.lane_change_tx.clone(),
-            adopted_router,
+            router,
         )
         .await
         {
@@ -83,7 +80,7 @@ impl RepoRuntimes {
             }
         };
 
-        let mut guard = self.inner.write().await;
+        let guard = self.inner.write().await;
         if guard.contains_key(&key) {
             drop(guard);
             shutdown.cancel();
@@ -97,26 +94,21 @@ impl RepoRuntimes {
             super::server::shutdown_repo(&state).await;
             anyhow::bail!("起動中に daemon の shutdown が始まったため巻き戻した (key={key})");
         }
-        let live_router = state.topic_router.clone();
-        let bridge_shutdown = shutdown.clone();
-        guard.insert(key.clone(), RepoRuntime { state, shutdown });
-        drop(guard);
-
-        if let Some(routers) = &self.canvas_routers
-            && bridge_orphan_placeholder(routers, &key, &live_router, bridge_shutdown).await
-        {
-            tracing::info!(
-                "spawn 中に滑り込んだ canvas placeholder へ橋渡し (key={})",
-                key
-            );
-        }
+        publish(guard, key, RepoRuntime { state, shutdown });
         Ok(true)
     }
 
-    async fn adopted_router_for(&self, key: &str) -> Option<Arc<super::topic_router::TopicRouter>> {
-        let routers = self.canvas_routers.as_ref()?;
-        let map = routers.read().await;
-        map.get(key).cloned()
+    #[cfg(test)]
+    pub(crate) async fn publish_for_test(&self, key: &str, state: Arc<super::state::RepoState>) {
+        let shutdown = CancellationToken::new();
+        let runtime = RepoRuntime { state, shutdown };
+        publish(self.inner.write().await, key.to_string(), runtime);
+    }
+
+    /// その repo の router。gui の購読と repo の起動はどちらが先でも同じ個体を使う
+    /// （別々に作ると、先に来た購読者へ event が届かず、表示中かどうかも repo から見えない）。
+    async fn router_for(&self, key: &str) -> Arc<super::topic_router::TopicRouter> {
+        super::topic_router::shared_router(&self.canvas_routers, key).await
     }
 
     pub async fn stop(&self, path_key: &str) -> bool {
@@ -172,38 +164,16 @@ impl RepoRuntimes {
     }
 }
 
-/// map は差し替えない。ここで live を先置きすると `canvas_router_for` の ptr_eq 早期 return で
-/// demand hook 登録がスキップされる。
-async fn bridge_orphan_placeholder(
-    routers: &super::topic_router::CanvasRouters,
-    key: &str,
-    live_router: &Arc<super::topic_router::TopicRouter>,
-    shutdown: CancellationToken,
-) -> bool {
-    let orphan = {
-        let map = routers.read().await;
-        map.get(key)
-            .filter(|existing| !Arc::ptr_eq(existing, live_router))
-            .cloned()
-    };
-    let Some(orphan) = orphan else {
-        return false;
-    };
-    let (sub_id, mut rx) = live_router.subscribe("#").await;
-    let live = live_router.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                msg = rx.recv() => {
-                    let Some((_topic, msg)) = msg else { break };
-                    orphan.route(msg).await;
-                }
-            }
-        }
-        live.unsubscribe(sub_id).await;
-    });
-    true
+/// repo を引けるようにしてから、起動の間に張られた購読の demand を撃ち直す（それまでの分は「未起動」で捨てられている）。
+fn publish(
+    mut runtimes: tokio::sync::RwLockWriteGuard<'_, HashMap<String, RepoRuntime>>,
+    key: String,
+    runtime: RepoRuntime,
+) {
+    let router = runtime.state.topic_router.clone();
+    runtimes.insert(key, runtime);
+    drop(runtimes);
+    router.refire_active_demands();
 }
 
 #[cfg(test)]
@@ -232,93 +202,18 @@ mod tests {
         assert!(runtimes.get("/anything").await.is_none());
     }
 
+    /// 購読と起動がどう交錯しても、repo の router は 1 個。
     #[tokio::test]
-    async fn adoption_lookup_returns_shared_placeholder() {
-        use crate::repo::topic_router::{CanvasRouters, TopicRouter};
-
-        let canvas_routers: CanvasRouters = Default::default();
-        let placeholder = Arc::new(TopicRouter::new());
-        canvas_routers
-            .write()
-            .await
-            .insert("/tmp/proj-a".to_string(), placeholder.clone());
-
+    async fn a_repo_shares_the_router_of_the_windows_that_came_first() {
+        use crate::repo::topic_router::shared_router;
         let (tx, _) = tokio::sync::broadcast::channel::<String>(4);
-        let runtimes =
-            RepoRuntimes::for_daemon(Default::default(), None, tx, canvas_routers.clone());
-
-        let adopted = runtimes
-            .adopted_router_for("/tmp/proj-a")
-            .await
-            .expect("placeholder が引けること");
-        assert!(
-            Arc::ptr_eq(&adopted, &placeholder),
-            "同一 Arc であること（購読者ごと養子縁組できる個体）"
-        );
-        assert!(runtimes.adopted_router_for("/tmp/other").await.is_none());
-        assert!(
-            RepoRuntimes::new()
-                .adopted_router_for("/tmp/proj-a")
-                .await
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn orphan_bridge_relays_live_messages() {
-        use crate::protocol::RepoMessage;
-        use crate::repo::topic_router::{CanvasRouters, TopicRouter};
-
-        let canvas_routers: CanvasRouters = Default::default();
-        let orphan = Arc::new(TopicRouter::new());
-        let (_sub, mut orphan_rx) = orphan.subscribe("#").await;
-        canvas_routers
-            .write()
-            .await
-            .insert("/tmp/p".to_string(), orphan.clone());
-
-        let live = Arc::new(TopicRouter::new());
-        let token = CancellationToken::new();
-        assert!(
-            bridge_orphan_placeholder(&canvas_routers, "/tmp/p", &live, token.clone()).await,
-            "別個体の placeholder が居るので橋が張られること"
-        );
-
-        live.route(RepoMessage::SwitchLane {
-            lane: "lead".to_string(),
-        })
-        .await;
-        let (topic, _) = tokio::time::timeout(std::time::Duration::from_secs(2), orphan_rx.recv())
-            .await
-            .expect("relay が 2s 以内に届くこと")
-            .expect("channel が生きていること");
-        assert_eq!(topic, "repo/board/event/switch-lane");
-        token.cancel();
-    }
-
-    #[tokio::test]
-    async fn adopted_or_absent_router_needs_no_bridge() {
-        use crate::repo::topic_router::{CanvasRouters, TopicRouter};
-
-        let canvas_routers: CanvasRouters = Default::default();
-        let live = Arc::new(TopicRouter::new());
-        canvas_routers
-            .write()
-            .await
-            .insert("/tmp/p".to_string(), live.clone());
-        assert!(
-            !bridge_orphan_placeholder(&canvas_routers, "/tmp/p", &live, CancellationToken::new())
-                .await
-        );
-        assert!(
-            !bridge_orphan_placeholder(
-                &canvas_routers,
-                "/tmp/none",
-                &live,
-                CancellationToken::new()
-            )
-            .await
-        );
+        let routers = crate::repo::topic_router::CanvasRouters::default();
+        let runtimes = RepoRuntimes::for_daemon(Default::default(), None, tx, routers.clone());
+        let window = shared_router(&routers, "/tmp/a").await;
+        assert!(Arc::ptr_eq(&window, &runtimes.router_for("/tmp/a").await));
+        let repo = runtimes.router_for("/tmp/b").await;
+        assert!(Arc::ptr_eq(&repo, &shared_router(&routers, "/tmp/b").await));
+        assert!(!Arc::ptr_eq(&window, &repo));
     }
 
     #[tokio::test]

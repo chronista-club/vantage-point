@@ -12,4 +12,5 @@ pub use address::{LaneAddress, ROOT_LANE_NAME, parse_address};
 pub use info::{LaneInfo, LaneLifecycle, LaneState, SystemEvent};
 pub use pool::{
     LanePool, ResolvedSession, deliver_nudge, deliver_nudge_checked, idle_teardown_after_minutes,
+    set_idle_teardown_after_minutes,
 };

@@ -36,12 +36,9 @@ const MAX_PENDING_ASSISTANT_CHARS: usize = 1600;
 const MAX_PENDING_USER_ITEMS: usize = 4;
 
 const SYSTEM_PROMPT: &str = "\
-会話の作業対象と作業内容を、簡潔な日本語の体言止めで表してください。\n\
-タイトル本文を1行だけ出力してください。\n\
-例:\n\
-右レールのショートカット追加\n\
-Codex 起動時エラーの調査\n\
-agent@machine 別名受理の実装\n";
+開発セッションの会話内容から、現在の作業対象と作業内容がひと目で分かる\
+簡潔な日本語の体言止めタイトルを1行だけ出力してください。\
+説明文・前置き・引用符・句点・ラベル・思考過程は出力しないでください。\n";
 
 /// 1 回目が英語だけだった時の補強指示（日本語必須ガード）。
 const JAPANESE_REINFORCEMENT: &str = "\
@@ -352,6 +349,9 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     temperature: f32,
     max_tokens: u32,
+    stop: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget_tokens: Option<u32>,
     messages: Vec<ChatMessage<'a>>,
 }
 
@@ -365,6 +365,51 @@ struct ChatMessage<'a> {
 struct ChatCompletionResponse {
     #[serde(default)]
     choices: Vec<ChatChoice>,
+    /// サーバーごとの想定外型（小数・負数・文字列）で命名全体を落とさないよう `Value` で受ける。
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+}
+
+/// Bokka 呼び出しメトリクスを KDL v2 ログ（`target = "vantage_point::bokka"`）へ出す。
+/// prompt / 応答本文は絶対に載せない。`observation/bokka.jsonl` へは二重書きしない。
+#[allow(clippy::too_many_arguments)]
+fn emit_bokka_metric(
+    role: &str,
+    brain: &str,
+    model: Option<&str>,
+    outcome: &str,
+    reason: Option<&str>,
+    elapsed_ms: u64,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+) {
+    if matches!(outcome, "error" | "timeout") {
+        tracing::warn!(
+            target: "vantage_point::bokka",
+            role,
+            brain,
+            model,
+            outcome,
+            reason,
+            elapsed_ms,
+            prompt_tokens,
+            completion_tokens,
+            "bokka call finished"
+        );
+    } else {
+        tracing::info!(
+            target: "vantage_point::bokka",
+            role,
+            brain,
+            model,
+            outcome,
+            reason,
+            elapsed_ms,
+            prompt_tokens,
+            completion_tokens,
+            "bokka call finished"
+        );
+    }
 }
 
 #[derive(Deserialize)]
@@ -414,18 +459,54 @@ impl LocalTitleInfer for LocalHttpInferClient {
         current_title: Option<&str>,
         strict_japanese: bool,
     ) -> Result<String, String> {
-        let ep = self
-            .call_endpoint()
-            .ok_or_else(|| "推論先が無効です（非 loopback / 未構成）".to_string())?;
+        let started = std::time::Instant::now();
+        let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let Some(ep) = self.call_endpoint() else {
+            emit_bokka_metric(
+                "session-naming",
+                "local",
+                self.chat_model_override.as_deref(),
+                "skipped",
+                Some("no_endpoint"),
+                elapsed_ms(),
+                None,
+                None,
+            );
+            return Err("推論先が無効です（非 loopback / 未構成）".to_string());
+        };
         let model = match &self.chat_model_override {
             Some(m) => m.clone(),
             None => {
-                let models = self.fetch_models(&ep).await.ok_or_else(|| {
-                    "/v1/models を取得できません（接続不可・タイムアウト・非 2xx・JSON 不正）"
-                        .to_string()
-                })?;
-                select_chat_model(&models)
-                    .ok_or_else(|| "命名に使えるチャットモデルがありません".to_string())?
+                let Some(models) = self.fetch_models(&ep).await else {
+                    emit_bokka_metric(
+                        "session-naming",
+                        "local",
+                        None,
+                        "error",
+                        Some("models_unavailable"),
+                        elapsed_ms(),
+                        None,
+                        None,
+                    );
+                    return Err(
+                        "/v1/models を取得できません（接続不可・タイムアウト・非 2xx・JSON 不正）"
+                            .to_string(),
+                    );
+                };
+                let Some(selected) = select_chat_model(&models) else {
+                    emit_bokka_metric(
+                        "session-naming",
+                        "local",
+                        None,
+                        "skipped",
+                        Some("no_chat_model"),
+                        elapsed_ms(),
+                        None,
+                        None,
+                    );
+                    return Err("命名に使えるチャットモデルがありません".to_string());
+                };
+                selected
             }
         };
         let user_content = build_title_user_prompt(prompt_context, current_title, strict_japanese);
@@ -434,66 +515,225 @@ impl LocalTitleInfer for LocalHttpInferClient {
         } else {
             SYSTEM_PROMPT.to_string()
         };
-        let req_body = ChatCompletionRequest {
-            model: &model,
-            temperature: if strict_japanese { 0.2 } else { 0.1 },
-            max_tokens: 64,
-            messages: vec![
-                ChatMessage {
-                    role: "system",
-                    content: &system,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: &user_content,
-                },
-            ],
-        };
         let url = format!("{}/v1/chat/completions", ep.base_url);
-        let resp = ep
-            .client
-            .post(&url)
-            .timeout(ep.chat_timeout)
-            .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::debug!(
-                    "session_title_watcher: /v1/chat/completions 失敗 (model={model}, no-op): {e}"
-                );
-                if e.is_timeout() {
-                    format!("推論がタイムアウトしました (model={model})")
-                } else {
-                    format!("推論先へ接続できません (model={model})")
+        let mut resp = None;
+        for thinking_budget_tokens in [Some(0), None] {
+            let req_body = ChatCompletionRequest {
+                model: &model,
+                temperature: if strict_japanese { 0.2 } else { 0.1 },
+                max_tokens: 64,
+                stop: &["</s>"],
+                thinking_budget_tokens,
+                messages: vec![
+                    ChatMessage {
+                        role: "system",
+                        content: &system,
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: &user_content,
+                    },
+                ],
+            };
+            let current = match ep
+                .client
+                .post(&url)
+                .timeout(ep.chat_timeout)
+                .json(&req_body)
+                .send()
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(
+                        "session_title_watcher: /v1/chat/completions 失敗 (model={model}, no-op): {e}"
+                    );
+                    let (outcome, reason, msg) = if e.is_timeout() {
+                        (
+                            "timeout",
+                            "timeout",
+                            format!("推論がタイムアウトしました (model={model})"),
+                        )
+                    } else {
+                        (
+                            "error",
+                            "connect",
+                            format!("推論先へ接続できません (model={model})"),
+                        )
+                    };
+                    emit_bokka_metric(
+                        "session-naming",
+                        "local",
+                        Some(&model),
+                        outcome,
+                        Some(reason),
+                        elapsed_ms(),
+                        None,
+                        None,
+                    );
+                    return Err(msg);
                 }
-            })?;
+            };
+            // 厳密な OpenAI 互換サーバー / 一部 LM Studio が thinking_budget_tokens を HTTP 400 で弾く場合のみ 1 回外して送る。
+            if thinking_budget_tokens.is_some()
+                && current.status() == reqwest::StatusCode::BAD_REQUEST
+            {
+                let status = current.status();
+                let err_body = current.text().await.unwrap_or_default();
+                if err_body.contains("thinking_budget_tokens") {
+                    tracing::debug!(
+                        "session_title_watcher: thinking_budget_tokens 非対応のため再送します (model={model})"
+                    );
+                    continue;
+                }
+                tracing::debug!(
+                    "session_title_watcher: /v1/chat/completions 非2xx (model={model}, status={status}, body={})",
+                    truncate_for_log(&err_body, 120)
+                );
+                emit_bokka_metric(
+                    "session-naming",
+                    "local",
+                    Some(&model),
+                    "error",
+                    Some("http_status"),
+                    elapsed_ms(),
+                    None,
+                    None,
+                );
+                return Err(format!(
+                    "推論先が HTTP {} を返しました (model={model})",
+                    status.as_u16()
+                ));
+            }
+            resp = Some(current);
+            break;
+        }
+        let Some(resp) = resp else {
+            emit_bokka_metric(
+                "session-naming",
+                "local",
+                Some(&model),
+                "error",
+                Some("connect"),
+                elapsed_ms(),
+                None,
+                None,
+            );
+            return Err(format!("推論先へ接続できません (model={model})"));
+        };
         if !resp.status().is_success() {
             tracing::debug!(
                 "session_title_watcher: /v1/chat/completions 非2xx (model={model}, status={})",
                 resp.status()
+            );
+            emit_bokka_metric(
+                "session-naming",
+                "local",
+                Some(&model),
+                "error",
+                Some("http_status"),
+                elapsed_ms(),
+                None,
+                None,
             );
             return Err(format!(
                 "推論先が HTTP {} を返しました (model={model})",
                 resp.status().as_u16()
             ));
         }
-        let body: ChatCompletionResponse = resp.json().await.map_err(|e| {
-            tracing::debug!("session_title_watcher: /v1/chat/completions JSON パース失敗: {e}");
-            format!("推論応答の JSON を解釈できません (model={model})")
-        })?;
-        let raw = body
+        let body: ChatCompletionResponse = match resp.json().await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::debug!("session_title_watcher: /v1/chat/completions JSON パース失敗: {e}");
+                emit_bokka_metric(
+                    "session-naming",
+                    "local",
+                    Some(&model),
+                    "error",
+                    Some("parse_json"),
+                    elapsed_ms(),
+                    None,
+                    None,
+                );
+                return Err(format!("推論応答の JSON を解釈できません (model={model})"));
+            }
+        };
+        let prompt_tokens = body
+            .usage
+            .as_ref()
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(serde_json::Value::as_u64);
+        let completion_tokens = body
+            .usage
+            .as_ref()
+            .and_then(|u| u.get("completion_tokens"))
+            .and_then(serde_json::Value::as_u64);
+        let Some(raw) = body
             .choices
             .into_iter()
             .next()
             .and_then(|c| c.message)
             .and_then(|m| m.content)
-            .ok_or_else(|| format!("推論応答が空です (model={model})"))?;
-        sanitize_generated_title(&raw).ok_or_else(|| {
-            format!(
+        else {
+            emit_bokka_metric(
+                "session-naming",
+                "local",
+                Some(&model),
+                "error",
+                Some("empty"),
+                elapsed_ms(),
+                prompt_tokens,
+                completion_tokens,
+            );
+            return Err(format!("推論応答が空です (model={model})"));
+        };
+        if raw.trim().is_empty() {
+            emit_bokka_metric(
+                "session-naming",
+                "local",
+                Some(&model),
+                "skipped",
+                Some("empty_raw"),
+                elapsed_ms(),
+                prompt_tokens,
+                completion_tokens,
+            );
+            return Err(format!(
                 "応答からタイトルを抽出できません (model={model}, raw=\"{}\")",
                 truncate_for_log(&raw, 80)
-            )
-        })
+            ));
+        }
+        match sanitize_generated_title(&raw) {
+            Some(title) => {
+                emit_bokka_metric(
+                    "session-naming",
+                    "local",
+                    Some(&model),
+                    "ok",
+                    None,
+                    elapsed_ms(),
+                    prompt_tokens,
+                    completion_tokens,
+                );
+                Ok(title)
+            }
+            None => {
+                emit_bokka_metric(
+                    "session-naming",
+                    "local",
+                    Some(&model),
+                    "error",
+                    Some("invalid_title"),
+                    elapsed_ms(),
+                    prompt_tokens,
+                    completion_tokens,
+                );
+                Err(format!(
+                    "応答からタイトルを抽出できません (model={model}, raw=\"{}\")",
+                    truncate_for_log(&raw, 80)
+                ))
+            }
+        }
     }
 
     async fn embed_text(&self, text: &str) -> Option<Vec<f32>> {
@@ -602,26 +842,98 @@ pub(crate) async fn generate_japanese_title_diag(
     prompt_context: &str,
     current_title: Option<&str>,
 ) -> Result<String, String> {
+    let is_cloud = infer.brain().is_cloud();
+    let cloud_label = is_cloud.then(|| infer.brain().label());
+    let started = std::time::Instant::now();
+    let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let first_err = match infer
         .generate_title_diag(prompt_context, current_title, false)
         .await
     {
-        Ok(first) if contains_japanese(&first) => return Ok(first),
+        Ok(first) if contains_japanese(&first) => {
+            if let Some(model) = cloud_label {
+                emit_bokka_metric(
+                    "session-naming",
+                    "cloud",
+                    Some(model),
+                    "ok",
+                    None,
+                    elapsed_ms(),
+                    None,
+                    None,
+                );
+            }
+            return Ok(first);
+        }
         Ok(first) => format!("日本語を含まない応答: {}", truncate_for_log(&first, 80)),
         // クラウドの失敗（未ログイン・期限切れ等）は、同じ会話を送り直さない。
-        Err(e) if infer.brain().is_cloud() => return Err(e),
+        Err(e) if is_cloud => {
+            emit_bokka_metric(
+                "session-naming",
+                "cloud",
+                cloud_label,
+                "error",
+                Some("cloud_error"),
+                elapsed_ms(),
+                None,
+                None,
+            );
+            return Err(e);
+        }
         Err(e) => e,
     };
     match infer
         .generate_title_diag(prompt_context, current_title, true)
         .await
     {
-        Ok(second) if contains_japanese(&second) => Ok(second),
-        Ok(second) => Err(format!(
-            "日本語を含まない応答（再試行後）: {}",
-            truncate_for_log(&second, 80)
-        )),
-        Err(e) => Err(format!("{e}（1 回目: {first_err}）")),
+        Ok(second) if contains_japanese(&second) => {
+            if let Some(model) = cloud_label {
+                emit_bokka_metric(
+                    "session-naming",
+                    "cloud",
+                    Some(model),
+                    "ok",
+                    None,
+                    elapsed_ms(),
+                    None,
+                    None,
+                );
+            }
+            Ok(second)
+        }
+        Ok(second) => {
+            if let Some(model) = cloud_label {
+                emit_bokka_metric(
+                    "session-naming",
+                    "cloud",
+                    Some(model),
+                    "error",
+                    Some("non_japanese"),
+                    elapsed_ms(),
+                    None,
+                    None,
+                );
+            }
+            Err(format!(
+                "日本語を含まない応答（再試行後）: {}",
+                truncate_for_log(&second, 80)
+            ))
+        }
+        Err(e) => {
+            if let Some(model) = cloud_label {
+                emit_bokka_metric(
+                    "session-naming",
+                    "cloud",
+                    Some(model),
+                    "error",
+                    Some("cloud_error"),
+                    elapsed_ms(),
+                    None,
+                    None,
+                );
+            }
+            Err(format!("{e}（1 回目: {first_err}）"))
+        }
     }
 }
 
@@ -733,11 +1045,18 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
     loop {
         let before = s.clone();
         s = s.trim().to_string();
+        if let Some(rest) = s.strip_suffix("</s>") {
+            s = rest.trim().to_string();
+        }
         for prefix in [
             "セッションタイトル：",
             "セッションタイトル:",
             "セッション名：",
             "セッション名:",
+            "現在の作業テーマ：",
+            "現在の作業テーマ:",
+            "作業テーマ：",
+            "作業テーマ:",
             "タイトル：",
             "タイトル:",
             "Title:",
@@ -2975,7 +3294,7 @@ mod tests {
     }
 
     #[test]
-    fn title_quality_prompt_uses_examples_without_15_character_limit() {
+    fn title_quality_prompt_omits_examples_and_15_character_limit() {
         for prompt in [
             SYSTEM_PROMPT.to_string(),
             build_title_user_prompt("会話", None, false),
@@ -2988,9 +3307,109 @@ mod tests {
             "Codex 起動時エラーの調査",
             "agent@machine 別名受理の実装",
         ] {
-            assert!(SYSTEM_PROMPT.contains(example));
+            assert!(!SYSTEM_PROMPT.contains(example), "{example}");
         }
         assert!(!SYSTEM_PROMPT.contains("アシスタント"));
+    }
+
+    #[test]
+    fn title_quality_strips_eos_marker_and_theme_prefix() {
+        assert_eq!(
+            sanitize_generated_title("現在の作業テーマ：常駐bokkaのスケジューリング機能設計</s>")
+                .as_deref(),
+            Some("常駐bokkaのスケジューリング機能設計")
+        );
+        assert_eq!(
+            sanitize_generated_title("作業テーマ: Codex と ChatHost のエラー調査。</s>").as_deref(),
+            Some("Codex と ChatHost のエラー調査")
+        );
+    }
+
+    #[test]
+    fn chat_completion_request_disables_thinking_and_stops_on_eos() {
+        let req = ChatCompletionRequest {
+            model: "sarashina",
+            temperature: 0.1,
+            max_tokens: 64,
+            stop: &["</s>"],
+            thinking_budget_tokens: Some(0),
+            messages: vec![ChatMessage {
+                role: "user",
+                content: "hi",
+            }],
+        };
+        let v = serde_json::to_value(req).unwrap();
+        assert_eq!(v["stop"], serde_json::json!(["</s>"]));
+        assert_eq!(v["thinking_budget_tokens"], 0);
+
+        let fallback = ChatCompletionRequest {
+            model: "sarashina",
+            temperature: 0.1,
+            max_tokens: 64,
+            stop: &["</s>"],
+            thinking_budget_tokens: None,
+            messages: vec![ChatMessage {
+                role: "user",
+                content: "hi",
+            }],
+        };
+        let fv = serde_json::to_value(fallback).unwrap();
+        assert!(fv.get("thinking_budget_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_http_infer_retries_once_without_thinking_budget_on_http_400() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for reply in [
+                (
+                    "400 Bad Request",
+                    r#"{"error":"unknown field thinking_budget_tokens"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"互換タイトル</s>"}}]}"#,
+                ),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                bodies.push(body);
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply.0,
+                    reply.1.len(),
+                    reply.1
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+
+        let client = LocalHttpInferClient::new(WatcherConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            follow_resident: false,
+            chat_model_override: Some("sarashina".into()),
+            embed_model_override: None,
+        });
+        let got = client
+            .generate_title_diag("会話", None, false)
+            .await
+            .unwrap();
+        assert_eq!(got, "互換タイトル");
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("thinking_budget_tokens"));
+        assert!(!bodies[1].contains("thinking_budget_tokens"));
     }
 
     #[test]

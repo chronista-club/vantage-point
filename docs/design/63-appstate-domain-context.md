@@ -251,7 +251,7 @@ CI は `cargo clippy --workspace --all-targets -- -D warnings`。**`AppState` �
 | **共有実体**（最重要） | 組み立てに渡した cache を**非初期値へ変更**し、HTTP が同じ値を返す。ACTIONS は items と rev、hub は status / nodes / auth、update は available と version、presence は代表例。`Arc` 同一性の比較は補助 |
 | **停止 signal** | 組み立て口に渡した token が HTTP shutdown で cancel。update restart も同じ token |
 | **health の契約** | 正常 daemon / DB なし / midi 有無。**`started_at` は構築時に 1 度確定し、複数回の health で不変**。`repo_dir` 等の削除は「承認済み差分」として baseline と分ける |
-| **repo 間の分離** | 同じ DB を使う 2 repo で A の board 更新と B の取得が混ざらない。A 停止後も B が利用可能。topic router 養子縁組と lane 通知の同一実体も維持 |
+| **repo 間の分離** | 同じ DB を使う 2 repo で A の board 更新と B の取得が混ざらない。A 停止後も B が利用可能。topic router の共有（`shared_router`）と lane 通知の同一実体も維持 |
 | **静的検査** | CI 相当 clippy + **server crate の `--no-default-features`**（`crates/vantage-point/Cargo.toml:14` が「Daemon-only build (Linux の ALSA 無し環境で通す)」と明記。PR-3 で `machine_capabilities` local が midi 無効側で完全に未使用になる） |
 
 **`Router::merge` の作法**: 各群を `Router<()>` に揃えてから merge し、**共通 CORS は合流後に掛ける**。
@@ -316,7 +316,7 @@ CI は `cargo clippy --workspace --all-targets -- -D warnings`。**`AppState` �
 |---|---|---|---|---|---|---|
 | `hub` | `Hub`（値だが内部 `broadcast::Sender`） | 各 ctor が `Hub::new()` | 自分 | **ctor ごとに独立** | prod 9 / test 5、5 file | Sender 落ちで自然閉塞 |
 | `shutdown_token` | `CancellationToken`（値だが内部 Arc） | repo = `RepoRuntimes::start`（`repo_registry.rs:141`）/ daemon = `run_daemon` | **外**（`AppState` は借りている側） | repo は `RepoRuntime.shutdown` と 2 者 / daemon は全 task | 読み 3（すべて `cancel()`） | `RepoRuntimes::stop` / `shutdown_all` / health・unison・update |
-| `topic_router` | `Arc<TopicRouter>` | repo = 養子縁組 or 新規 / daemon = 新規 | repo ごと | 養子縁組時のみ `DaemonState.canvas_routers` と同一 Arc | prod 17（+ daemon 1）/ test 17、8 file | Arc drop |
+| `topic_router` | `Arc<TopicRouter>` | repo = `shared_router`（gui の購読と起動の先に来た方が作る）/ daemon = 新規 | repo ごと | repo は常に `DaemonState.canvas_routers` と同一 Arc | prod 17（+ daemon 1）/ test 17、8 file | Arc drop |
 | `lane_pool` | `Arc<RwLock<LanePool>>` | repo = `with_root` / daemon = `new()`（空） | 自分 | 独立 | **`.lane_pool` の行 = prod 59 / test 40、7 file（最大）** | **`PtySlot::drop` が子プロセス回収の唯一の経路** |
 | `terminal_pumps` | `Arc<RwLock<TerminalPumps>>` | ctor が空 map | 自分 | 独立 | prod 5 / test 10、3 file | **`JoinHandle` に `Drop` 無し** |
 | `system_event_tx` | `broadcast::Sender<SystemEvent>` | ctor（capacity 64） | 自分 | 独立 | prod 7 / test 2、3 file | 閉じ手なし |

@@ -211,10 +211,15 @@ class SwapPhaseTest < Minitest::Test
     singleton_class.send(:remove_method, :app_log_path)
   end
 
+  def test_app_log_path_points_to_chronista_log_file
+    assert_equal VP.chronista_log_file('vp-app'), app_log_path
+    assert_match(%r{vp-app(-[^/]+)?\.kdl\.log\z}, app_log_path)
+  end
+
   def test_wait_app_ready_accepts_gpui_and_legacy_bundle_markers_after_base
     ENV.delete('VP_CHAIN_RUN_ID')
     Dir.mktmpdir do |dir|
-      log = File.join(dir, 'app.kdl.log')
+      log = File.join(dir, 'vp-app.kdl.log')
       define_singleton_method(:app_log_path) { log }
       with_vp_stub do
         File.write(log, "info \"[vp-gpui] ready\"\n")
@@ -225,6 +230,22 @@ class SwapPhaseTest < Minitest::Test
         base2 = File.size(log)
         File.open(log, 'a') { |f| f.puts('info "[vp-bundle] ready"') }
         assert_equal true, wait_app_ready(base2, timeout: 1)
+
+        # ローテーションで縮小・置換された場合も先頭から ready を検知する
+        File.write(log, "info \"[vp-gpui] ready\"\n")
+        assert_equal true, wait_app_ready({ size: 10_485_761, ino: File.stat(log).ino }, timeout: 1)
+        assert_equal true, wait_app_ready({ size: 0, ino: File.stat(log).ino + 1 }, timeout: 1)
+
+        # 同一 inode で縮小観測した後に再伸長しても、基点が復活せず ready を検知する
+        File.write(log, "info \"booting\"\n")
+        ino = File.stat(log).ino
+        polls = 0
+        with_stub(:sleep, lambda do |*|
+          polls += 1
+          File.open(log, 'a') { |f| f.puts("info \"#{'x' * 120} [vp-gpui] ready\"") } if polls == 1
+        end) do
+          assert_equal true, wait_app_ready({ size: 100, ino: ino }, timeout: 1)
+        end
       end
     ensure
       singleton_class.send(:remove_method, :app_log_path)

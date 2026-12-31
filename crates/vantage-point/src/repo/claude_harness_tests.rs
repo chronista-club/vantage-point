@@ -159,6 +159,20 @@ impl Rig {
     }
 
     async fn attach(&self, host: ClaudeHost, pump: tokio::task::JoinHandle<()>) {
+        // 0 は「活動未観測」で、寝かせる対象にならない。
+        self.attach_with(host, pump, (Arc::new(1.into()), Default::default()))
+            .await;
+    }
+
+    async fn attach_with(
+        &self,
+        host: ClaudeHost,
+        pump: tokio::task::JoinHandle<()>,
+        (last_event_at, turn_active): (
+            Arc<std::sync::atomic::AtomicU64>,
+            Arc<std::sync::atomic::AtomicBool>,
+        ),
+    ) {
         self.state
             .lane_pool
             .write()
@@ -169,9 +183,8 @@ impl Rig {
                 ChatEngineSlot {
                     host: ChatHost::Claude(Box::new(host)),
                     pump,
-                    // 0 は「活動未観測」で、寝かせる対象にならない。
-                    last_event_at: Arc::new(1.into()),
-                    turn_active: Default::default(),
+                    last_event_at,
+                    turn_active,
                 },
             );
         self.until("initialize 応答", |r| r.notified() >= 1).await;
@@ -515,6 +528,8 @@ async fn start_with_feed(rig: &Rig) -> ContextFeed {
     );
     let (_, rx) = router.subscribe(&topic).await;
     let host = rig.spawn_host();
+    // `ensure_chat_engine` が作る slot と同じく、活動の記録を pump と共有する。
+    let activity = crate::conversation::engine::fresh_activity();
     let pump =
         crate::repo::conversation_pump::spawn_recovering_conversation_pump_with_title_watcher(
             rig.addr.canonical(),
@@ -522,8 +537,8 @@ async fn start_with_feed(rig: &Rig) -> ContextFeed {
             host.subscribe(),
             router,
             None,
-            Default::default(),
-            Default::default(),
+            Arc::clone(&activity.0),
+            Arc::clone(&activity.1),
             None,
             None,
             None,
@@ -531,7 +546,7 @@ async fn start_with_feed(rig: &Rig) -> ContextFeed {
             Some(host.prompt_suggestions()),
             host.send_queue(),
         );
-    rig.attach(host, pump).await;
+    rig.attach_with(host, pump, activity).await;
     ContextFeed(rx)
 }
 
@@ -1492,6 +1507,153 @@ async fn background_shell_keeps_the_idle_engine_awake() {
         let mut pool = rig.state.lane_pool.write().await;
         assert_eq!(pool.drop_idle_chat_engines(&rig.addr, u64::MAX), dropped);
     }
+}
+
+const IDLE_MS: u64 = 15 * 60_000;
+
+async fn last_activity(rig: &Rig) -> u64 {
+    rig.state.lane_pool.read().await.session_activity(&rig.addr)[&1]
+}
+
+async fn sleep_at(rig: &Rig, now_ms: u64) -> Vec<u32> {
+    crate::repo::conversation_replay::sleep_idle_engines(&rig.state, &rig.addr, now_ms).await
+}
+
+/// 開いて replay しただけの engine。会話 id の有無は、控えから配る経路と transcript の経路。
+/// vpcode は replay の経路だけを見る（host はどれも偽の claude）。
+#[tokio::test]
+async fn a_replayed_engine_without_a_turn_sleeps_after_the_idle_time() {
+    for (agent, conversation) in [
+        ("claude", None),
+        ("claude", Some("no-such-transcript")),
+        ("vpcode", None),
+    ] {
+        let rig = Rig::new("replayed-idle").await;
+        let mut registry = session_registry::load(&rig.addr.repo, "lead", "claude");
+        registry.sessions[0].agent = agent.into();
+        let base = crate::config::vp_state_dir();
+        session_registry::save_in(&base, &rig.addr.repo, "lead", &registry).unwrap();
+        session_registry::set_conversation(&rig.addr.repo, "lead", "claude", 1, conversation)
+            .unwrap();
+        let mut feed = start_with_feed(&rig).await;
+        rig.call("conversation_demand_start", json!({"session": 1}))
+            .await;
+        feed.next("replay_end").await;
+        rig.settle().await;
+        let last = last_activity(&rig).await;
+        assert!(
+            sleep_at(&rig, last + IDLE_MS - 1).await.is_empty(),
+            "{agent}/{conversation:?}: 猶予の間は起きている"
+        );
+        assert_eq!(
+            sleep_at(&rig, last + IDLE_MS).await,
+            [1],
+            "{agent}/{conversation:?}"
+        );
+    }
+}
+
+/// 表示の demand で起こした engine も、同じ猶予で寝る（slot は全 engine が `ensure_chat_engine` で作る）。
+#[tokio::test]
+async fn an_engine_started_by_demand_sleeps_after_the_idle_time() {
+    let rig = Rig::new("demand-idle").await;
+    let cli = rig.dir.join("fake-claude").to_string_lossy().into_owned();
+    rig.state.lane_pool.write().await.claude_cli_for_test = Some(cli);
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    rig.settle().await;
+    let last = last_activity(&rig).await;
+    assert!(sleep_at(&rig, last + IDLE_MS - 1).await.is_empty());
+    assert_eq!(sleep_at(&rig, last + IDLE_MS).await, [1]);
+}
+
+/// 長い tool の実行中は、未確定の本文が無い。replay がそれを turn の終わりと読むと、実行中の engine を落とす。
+#[tokio::test]
+async fn a_replay_during_a_silent_tool_does_not_end_the_turn() {
+    let rig = Rig::new("silent-tool").await;
+    let mut feed = start_with_feed(&rig).await;
+    // 会話 id があると、replay は transcript と未確定の本文から組み立てる。
+    session_registry::set_conversation("silent-tool", "lead", "claude", 1, Some("no-such"))
+        .unwrap();
+    let stream = |event: Value| json!({"type": "stream_event", "event": event});
+    emit_frames(
+        &rig,
+        &[
+            stream(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}})),
+            stream(json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"make\"}"}})),
+            stream(json!({"type": "content_block_stop", "index": 0})),
+        ],
+    )
+    .await;
+    feed.next("tool_call").await;
+    rig.call("conversation_demand_start", json!({"session": 1}))
+        .await;
+    assert_eq!(feed.next("replay_end").await["event"]["in_flight"], false);
+    assert!(sleep_at(&rig, u64::MAX).await.is_empty());
+}
+
+/// 裏の作業の質問は、turn が終わった後も残る。
+#[tokio::test]
+async fn an_unanswered_card_keeps_the_engine_awake_after_the_turn_ends() {
+    let rig = Rig::new("card-awake").await;
+    let mut feed = start_with_feed(&rig).await;
+    ask_two(&rig, &mut feed).await;
+    emit_frames(&rig, &[turn_result()]).await;
+    feed.next("turn_completed").await;
+    rig.settle().await;
+    assert!(sleep_at(&rig, u64::MAX).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_view_subscription_keeps_an_idle_engine_awake() {
+    use crate::repo::topic_router::TopicRouter;
+    let rig = Rig::new("view-awake").await;
+    let _sidebar = start_with_feed(&rig).await;
+    let router = Arc::clone(&rig.state.topic_router);
+    let view = TopicRouter::conversation_view_topic(&rig.addr.canonical());
+    assert_eq!(view, "repo/conversation/view/view-awake~lane~lead/active");
+
+    let (first, _rx1) = router.subscribe(&view).await;
+    let (second, _rx2) = router.subscribe(&view).await;
+    assert!(sleep_at(&rig, u64::MAX).await.is_empty(), "表示中");
+    // 別々の task で届く stop は、開き直した後に着くことがある。
+    rig.state
+        .lane_pool
+        .read()
+        .await
+        .set_last_activity_for_test(&rig.addr, 1, 1);
+    let late = rig.call("conversation_demand_stop", json!({})).await;
+    assert_eq!(
+        late["status"], "kept",
+        "遅れた stop で表示中の engine を落とさない"
+    );
+    router.unsubscribe(first).await;
+    assert!(
+        sleep_at(&rig, u64::MAX).await.is_empty(),
+        "もう 1 つの window が表示中"
+    );
+    router.unsubscribe(second).await;
+    assert_eq!(
+        sleep_at(&rig, u64::MAX).await,
+        [1],
+        "sidebar の購読だけでは起こしておかない"
+    );
+}
+
+#[tokio::test]
+async fn a_submission_counts_as_activity() {
+    let rig = Rig::new("submit-activity").await;
+    let _feed = start_with_feed(&rig).await;
+    rig.state
+        .lane_pool
+        .read()
+        .await
+        .set_last_activity_for_test(&rig.addr, 1, 1);
+    rig.call("conversation_submit", json!({"prompt": "hello"}))
+        .await;
+    assert!(last_activity(&rig).await > 1);
 }
 
 #[tokio::test]

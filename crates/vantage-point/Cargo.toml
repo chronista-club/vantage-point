@@ -96,6 +96,7 @@ unison = { workspace = true }
 sha2 = "0.11"
 regex = "1"
 rusqlite = "0.41"
+sysinfo = "0.37"
 rand = "0.10"
 url = "2"
 # `.drawio.svg` から埋め込みの `<mxfile>` を取り出す（Creorize。vp-app の drawio.rs と同じ版）

@@ -21,6 +21,8 @@ pub type AttachFuture = Pin<Box<dyn Future<Output = Result<ReplayAttach, String>
 pub trait ReplaySource: Send + Sync + 'static {
     fn attach(&self) -> AttachFuture;
     fn session_init(&self) -> Option<ConversationEvent>;
+    /// 今 turn の最中か、受け取ってまだ送っていない発話があるか。控えを取った後に来た発話も見える。
+    fn is_busy(&self) -> bool;
 }
 
 pub struct ReplayPort {

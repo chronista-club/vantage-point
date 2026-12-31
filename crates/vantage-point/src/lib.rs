@@ -54,7 +54,6 @@ pub mod spawn_env;
 pub mod terminal;
 #[cfg(test)]
 pub(crate) mod test_env;
-pub mod trace_log;
 pub mod usage;
 
 #[cfg(feature = "midi")]

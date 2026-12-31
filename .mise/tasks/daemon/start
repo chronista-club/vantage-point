@@ -20,7 +20,8 @@ require File.join(ENV.fetch("MISE_PROJECT_ROOT"), "scripts/mise/vp.rb")
 VP.dev_profile! # ⚠️ log_dir より前 (log dir は profile で分かれる)
 
 FileUtils.mkdir_p(VP.log_dir)
-daemon_log = File.join(VP.log_dir, "daemon.kdl.log")  # tracing 経由 KDL (structured)
+daemon_log = VP.chronista_log_file("vp-daemon")       # Chronista 共通 KDL v2 (structured)
+FileUtils.mkdir_p(File.dirname(daemon_log))
 stdout_log = File.join(VP.log_dir, "daemon.stdout.log") # stdout/stderr (panic 等の chaotic 出力)
 FileUtils.touch([daemon_log, stdout_log])
 

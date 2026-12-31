@@ -16,6 +16,7 @@
 # 設計方針 (CLAUDE.md): data / calculations / actions を分離。
 #   - calculations = 純粋関数 (path 計算のみ、 副作用なし)
 #   - actions      = sh / exec / die / log (副作用あり)
+require "pathname"
 require "rbconfig"
 
 module VP
@@ -150,6 +151,35 @@ module VP
   # 同じ profile 分離 (brew の LaunchAgent daemon と dev daemon が同じ file に書き込まないため)。
   # VP_LOG_DIR で上書き可。
   def log_dir = ENV["VP_LOG_DIR"] || File.join(ENV["XDG_STATE_HOME"] || File.join(Dir.home, ".local", "state"), app_dir_name, "log")
+
+  # Chronista 共通 1 行 KDL v2 ログ dir (vp_paths::kdl_log::chronista_log_dir と同形)。
+  # CHRONISTA_LOG_DIR (絶対パス) → XDG_STATE_HOME/chronista/log
+  # → (Windows) LOCALAPPDATA/chronista/log → ~/.local/state/chronista/log
+  def chronista_log_dir
+    override = ENV["CHRONISTA_LOG_DIR"]&.strip
+    return override if override && !override.empty? && Pathname.new(override).absolute?
+
+    xdg = ENV["XDG_STATE_HOME"]&.strip
+    if xdg && !xdg.empty? && Pathname.new(xdg).absolute?
+      return File.join(xdg, "chronista", "log")
+    end
+
+    if windows?
+      local_data = ENV["LOCALAPPDATA"]&.strip
+      if local_data && !local_data.empty? && Pathname.new(local_data).absolute?
+        return File.join(local_data, "chronista", "log")
+      end
+    end
+
+    File.join(Dir.home, ".local", "state", "chronista", "log")
+  end
+
+  # サービスごとの .kdl.log パス (VP_PROFILE が非空なら <service>-<profile>.kdl.log で分離)。
+  def chronista_log_file(service)
+    profile = ENV["VP_PROFILE"]&.strip
+    name = profile && !profile.empty? ? "#{service}-#{profile}.kdl.log" : "#{service}.kdl.log"
+    File.join(chronista_log_dir, name)
+  end
 
   # ── actions (副作用) ──────────────────────────────────────
 

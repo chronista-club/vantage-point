@@ -47,12 +47,12 @@ vp bokka (CLI) ──▶ crates/vp-bokka (GPUI / SurrealDB / candle 非依存)
 | 常駐 `llama-server` ポート | `VP_BOKKA_RESIDENT_PORT` | `39281`（`127.0.0.1` 専用） |
 | 常駐アイドル TTL（秒） | `VP_BOKKA_IDLE_TTL_SECS` | `0`（常時ウォーム常駐。正の値なら最終推論からの経過秒数で自動アンロード） |
 | 常駐 supervisor 有効化 | `VP_BOKKA_RESIDENT` | `on`（`0` / `false` / `off` / `no` で無効化） |
-| 常駐用 GGUF 明示パス | `VP_BOKKA_GGUF` | なし（未指定時は `~/.lmstudio/models` と `Bokka Base` を探索） |
+| 常駐用 GGUF 明示パス | `VP_BOKKA_GGUF` → `bokka.kdl` の `resident gguf="..."` | なし（未指定時は `~/.lmstudio/models` と `Bokka Base` を探索） |
 | `llama-server` バイナリパス | `VP_BOKKA_LLAMA_SERVER` | `/opt/homebrew/bin/llama-server` → `/usr/local/bin/llama-server` → `PATH` |
 
 ## Data Model
 
-### `bokka.kdl`（pin 設定と役割 `role`）
+### `bokka.kdl`（pin 設定・役割 `role`・常駐 `resident`）
 
 ```kdl
 pin "pfnet/plamo-embedding-1b"
@@ -62,6 +62,11 @@ pin "pfnet/Qwen3-1.7B-pfn-qfin"
 
 role "session-naming" enabled=#true
 role "topic-shift" enabled=#true
+
+// 任意: 常駐 llama-server で優先する .gguf の絶対パス（VP_BOKKA_GGUF があれば env が優先）
+// supervisor が管理する llama-server は変更・削除で入れ替える（構文エラー時は維持。
+// 孤児プロセスを Existing(Resident) として拾った場合は、対象プロセス停止後か次回起動時に反映）
+resident gguf="/path/to/sarashina2.2-3b-instruct-v0.1-Q4_K_M.gguf"
 ```
 
 - **役割（`BokkaRole`）**:
@@ -173,7 +178,7 @@ HTTP 401 / 403 の場合はモデルページ URL と `HF_TOKEN`（または `HU
 
 ## 母語セッション命名と `session:title` Chain
 
-- **タイトル品質**: プロンプトは作業対象と内容を短い肯定形と例で示す。出力は表示幅 44 に収め、自己言及文（`AIアシスタント` 等）と comma / semicolon を含む短い ASCII の `:` 接頭辞を拒否する。通常の `Codex:`・ファイル名・開発識別子は保持する。
+- **タイトル品質**: プロンプトは例示を含めず（小型モデルの例示エコー防止）、作業対象と作業内容を 1 行の日本語体言止めで求める。リクエストは `stop: ["</s>"]` と `thinking_budget_tokens: 0`（PLaMo の思考モード暴走対策。HTTP 400 の場合のみ 1 回外して再送）を添える。出力は `</s>` と `現在の作業テーマ：` / `作業テーマ：` 接頭辞を剥がしたうえで表示幅 44 に収め、自己言及文（`AIアシスタント` 等）と comma / semicolon を含む短い ASCII の `:` 接頭辞を拒否する。通常の `Codex:`・ファイル名・開発識別子は保持する。
 - **日本語必須ガード**: 生成タイトルに日本語文字（ひらがな・カタカナ・漢字）が含まれない英語のみ出力だった場合、日本語必須の補強プロンプトを添えて最大 1 回リトライする。2 回目も日本語を含まない場合は英語タイトルで上書きしない。
 - **Lead & Sub-lane 全経路対応**:
   - GUI Chat: `SessionTurnWindow` の `TurnCompleted` で初回命名と話題追従（クールダウン + Embedding コサイン類似度 / 文字 bigram Jaccard + ブランチ段遷移即更新）を実行する。

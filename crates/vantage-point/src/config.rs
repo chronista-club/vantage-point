@@ -3,6 +3,7 @@ use club_kdl::KdlDeserialize;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub use vp_paths::kdl_log::{chronista_cache_dir, chronista_log_file, chronista_log_index_file};
 pub use vp_paths::{migrate_legacy_paths, vp_config_dir, vp_data_dir, vp_log_dir, vp_state_dir};
 
 pub fn config_dir() -> PathBuf {
