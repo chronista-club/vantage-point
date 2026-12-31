@@ -191,6 +191,33 @@ pub struct ChatEngineSlot {
     pub turn_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 起動した engine の（活動時刻, turn 中か）。
+///
+/// 起動しただけの engine も、起動時刻から数えて暇になれば寝かせる。最初の event までの窓は起動時刻が守る。
+/// turn 中かは投入か turn の event だけが立てる。true で始めると、turn の無い engine が永久に寝ない。
+/// replay で下ろすこともできない: Claude の未確定の本文は、長い tool の実行中も空なので turn の終わりと区別できない。
+pub(crate) fn fresh_activity() -> (
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    (Arc::new(now_ms().into()), Arc::new(false.into()))
+}
+
+impl ChatEngineSlot {
+    /// 発話・回答の投入も活動に数える（最初の event が出るまで、古い活動時刻で寝かせない）。
+    pub(crate) fn touch(&self) {
+        self.last_event_at
+            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Drop for ChatEngineSlot {
     fn drop(&mut self) {
         self.host.stop();
@@ -330,6 +357,15 @@ impl ChatHost {
 
     pub fn has_background_shell(&self) -> bool {
         matches!(self, ChatHost::Claude(h) if h.shells().any_in_background())
+    }
+
+    /// 利用者の回答を待っている要求があるか。ACP は pump が控えのカードから `turn_active` に反映する。
+    pub fn awaits_answer(&self) -> bool {
+        match self {
+            ChatHost::Claude(h) => !h.pending_interaction_events().is_empty(),
+            ChatHost::Codex(h) => h.awaits_answer(),
+            _ => false,
+        }
     }
 
     pub fn acp_config(&self) -> Option<super::acp_config::AcpConfigView> {

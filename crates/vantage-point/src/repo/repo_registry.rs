@@ -113,6 +113,15 @@ impl RepoRuntimes {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn insert_for_test(&self, key: &str, state: Arc<super::state::RepoState>) {
+        let shutdown = CancellationToken::new();
+        self.inner
+            .write()
+            .await
+            .insert(key.to_string(), RepoRuntime { state, shutdown });
+    }
+
     async fn adopted_router_for(&self, key: &str) -> Option<Arc<super::topic_router::TopicRouter>> {
         let routers = self.canvas_routers.as_ref()?;
         let map = routers.read().await;

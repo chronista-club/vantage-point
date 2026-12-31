@@ -81,8 +81,11 @@ crates/vp-app/src/
 - **boot 窓の catch-up は 1 つの list**（`AppEvent::WebviewReady` の handler）。roster の指紋 gate を通す経路と通さない経路は「どの関数を呼ぶか」で区別する（doc 53 §11）。module を跨いで散らさない。
 - **再接続は `SharedDaemonConn` の manager だけが所有**。購読 loop は自前の reconnect を持たない。
 - **lane ごとの cmd channel は再接続を跨いで生きる**（切断中に積まれた write / resize は次接続で送る）。
-- **conversation の demand は初回も再接続も毎回撃つ**（前任 GUI の残留購読で edge が立たない事故の対策）。
-- **購読の寿命は会話の可視性**（1→0 で daemon の demand hook が engine を寝かせる）。見えている場所は accordion（名簿）と main area（active lane）の 2 つ — 畳んだ repo でも active lane は購読を残す（`keeps_conversation_subscription`、2026-10-10 に表示中の Chat が寝かされた実機事故から）。
+- **表示中の conversation の demand は、初回も再接続も lane の切り替えも毎回撃つ**（前任 GUI の残留購読で edge が立たない事故の対策）。event は retained でないので、必ず event の購読が立ってから撃つ。
+- **会話の購読は 2 本で、役割を分ける**（2026-12-31。1 本で兼ねていた時は、sidebar に出ているだけの lane の engine まで起きたままになった）。
+  - `repo/conversation/data/{lane}/event` = **event を受け取るだけ**。展開中の repo の全 lane と、畳んだ repo の active lane が張る（`keeps_conversation_subscription`）。engine を起こさず、寝かせるのも止めない。
+  - `repo/conversation/view/{lane}/active` = **main area に出している印**。active lane だけが張る（`sync_conversation_view`）。message は流れない。daemon はこの購読の 0→1 で engine を起こして replay し、購読がある間は寝かせない（2026-10-10 に表示中の Chat が寝かされた実機事故から）。
+- **寝かせる条件**（daemon、`sleep_idle_engines`）: 表示中でなく、turn・背景の shell・未回答の質問が無く、最後の活動から `idle-timeout-minutes`（既定 15 分）が過ぎた engine。起動しただけの engine は起動時刻から数える。設定の変更は保存した時から効く。
 - `lane_key_to_wire_agent` と逆写像 `wire_agent_to_lane_display` は対で動く（doc 44）。逆写像は crate を跨ぐ（`vantage-point::repo::delivery_actor`）ので同居できず、往復は両側の test で固定する。
 
 ## 4. 再接続 loop 6 本の方針（契約。共通化は出荷条件にしない）
@@ -94,7 +97,7 @@ crates/vp-app/src/
 | lanes | 12 秒で `LanesError` を UI に出す（stalled 表示 → user が daemon restart できる）| 再試行を続ける | app 終了 | — |
 | canvas | 待つ | session error は 500 ms 待って再試行 | app 終了 | — |
 | terminal | 待つ | 再試行。`cmd_rx` を再接続越しに保持 | 送り手（`LaneTerminal`）消失で終了 | — |
-| conversation | 待つ | 再試行。購読後に毎回 demand | collapse 等で終了 | 明示 `unsubscribe` |
+| conversation | 待つ | 再試行。表示中なら event の購読後に毎回 view の購読 + demand | collapse 等で終了 | event / view とも明示 `unsubscribe` |
 | device | 待つ | 指数 backoff、`MAX_FAILURES` で終了（MIDI 非提供時の意図した縮退） | 上限到達で終了 | 切断で失敗回数 reset |
 | repos（b-7、`ReposChanged` → 50 ms で drain → `fetch_repos_with_ports` → `ReposLoaded`） | 待つ | 指数 backoff（500 ms → 16 s）、give-up しない（古い daemon で channel 不在でも新 daemon で立つ） | app 終了 | 切断で失敗回数 reset。daemon 側が Lagged を `ReposChanged` 1 発に変換するので client に Lagged 分岐は無い |
 
@@ -125,7 +128,7 @@ crates/vp-app/src/
 | 起動 | sidebar / console / chat が出る（boot 窓 catch-up）。snapshot 未着中の保存で復元値を消さない |
 | lanes 待機 | daemon が戻らなくても 12 秒で UI に error、その後の復帰も拾う |
 | device | MIDI 非提供時は規定回数で終了。切断は失敗回数 reset |
-| conversation | 初回・再接続とも demand、collapse で unsubscribe、期限切れ submit は再送しない |
+| conversation | active lane は初回・再接続・切り替えのたびに demand、ほかの lane は event の購読だけ、collapse で unsubscribe、期限切れ submit は再送しない |
 | repo ask（統合 1 後） | 並行操作で宛先 / 応答が混ざらない。失敗 / timeout 後に stream が残らない |
 | sidebar | toggle / reorder の保存、再描画の抑制、効果の順序 |
 | 再接続 | daemon 再起動で lanes / canvas / device / terminal / chat が全部復帰。accordion 折り畳みで購読解除（active lane は残る） |

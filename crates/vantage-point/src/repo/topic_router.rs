@@ -72,6 +72,15 @@ impl TopicRouter {
         lane.replace('/', "~")
     }
 
+    /// Main Area に出している lane が購読する topic。流れる message は無く、購読者数だけを
+    /// 「見られているか」として読む。会話の event の購読（sidebar も張る）とは別に数える。
+    pub(crate) fn conversation_view_topic(lane: &str) -> String {
+        format!(
+            "repo/conversation/view/{}/active",
+            Self::terminal_lane_key(lane)
+        )
+    }
+
     fn message_to_topic(msg: &RepoMessage) -> String {
         match msg {
             RepoMessage::Show { pane_id, lane, .. } => {

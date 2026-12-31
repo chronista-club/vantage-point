@@ -73,7 +73,7 @@ impl EngineProfile {
     }
 }
 
-pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 5;
+pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 15;
 
 /// Rrail `+` メニューの候補と ⌘D（非 Mac は Ctrl+Shift+D）で即追加する枠。
 ///

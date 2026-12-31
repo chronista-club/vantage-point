@@ -295,7 +295,7 @@ pub(crate) async fn start_repo(
     Ok(state)
 }
 
-/// demand hook は購読が切れた瞬間に 1 回しか撃たれず、その時点で暇でなかった engine は永久に落ちない。
+/// demand hook は表示の購読が切れた瞬間に 1 回しか撃たれず、その時点で暇でなかった engine は永久に落ちない。
 /// その時間差を定期 sweep で埋める。
 async fn spawn_idle_engine_sweep(state: Arc<RepoState>, shutdown: CancellationToken) -> Result<()> {
     let registry = state.actor_registry.clone();
@@ -311,36 +311,10 @@ async fn spawn_idle_engine_sweep(state: Arc<RepoState>, shutdown: CancellationTo
                     return;
                 }
             }
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let candidates: Vec<crate::repo::lane::LaneAddress> = {
-                let pool = state.lane_pool.read().await;
-                pool.lanes_with_chat_engines()
-                    .into_iter()
-                    .filter(|addr| {
-                        let topic = format!(
-                            "repo/conversation/data/{}/event",
-                            addr.to_string().replace('/', "~")
-                        );
-                        !state.topic_router.demand_active(&topic)
-                    })
-                    .collect()
-            };
-            for addr in candidates {
-                let dropped = {
-                    let mut pool = state.lane_pool.write().await;
-                    pool.drop_idle_chat_engines(&addr, now_ms)
-                };
-                if dropped.is_empty() {
-                    continue;
-                }
-                tracing::info!(
-                    "idle chat engine を寝かせた（sweep: 購読なし・turn なし・{}分無活動）: lane={addr} sessions={dropped:?}",
-                    crate::repo::lane::idle_teardown_after_minutes(),
-                );
-                crate::repo::lane::lifecycle::emit_lane_update(&state, &addr).await;
+            let now_ms = crate::conversation::engine::now_ms();
+            let lanes = state.lane_pool.read().await.lanes_with_chat_engines();
+            for addr in lanes {
+                crate::repo::conversation_replay::sleep_idle_engines(&state, &addr, now_ms).await;
             }
         }
     };

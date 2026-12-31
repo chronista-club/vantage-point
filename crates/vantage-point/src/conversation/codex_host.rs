@@ -394,6 +394,11 @@ pub struct CodexAgentHost {
     reader: Option<JoinHandle<()>>,
 }
 
+/// 利用者が答えられる要求か。答えられない表示だけのカードは engine を起こしておく理由にならない。
+pub(crate) fn waits_for_user(request: &super::event::CodexInteraction) -> bool {
+    request.item_id.is_none() || request.can_accept
+}
+
 impl CodexAgentHost {
     pub fn exited(&self) -> bool {
         self.inner.state.lock().expect("rpc state lock").dead
@@ -690,6 +695,17 @@ impl CodexAgentHost {
             .expect("rpc state lock")
             .in_flight
             .clone()
+    }
+
+    pub fn awaits_answer(&self) -> bool {
+        let snapshot = self
+            .inner
+            .state
+            .lock()
+            .expect("rpc state lock")
+            .interaction_snapshot();
+        matches!(&snapshot, ConversationEvent::CodexInteractions { requests }
+            if requests.iter().any(waits_for_user))
     }
 
     pub fn commit_seq(&self) -> u64 {
@@ -3774,6 +3790,85 @@ for line in sys.stdin:
                 .async_questions
                 .contains(&id)
         );
+    }
+
+    #[tokio::test]
+    async fn a_replayed_codex_engine_sleeps_only_when_nothing_is_open() {
+        use std::sync::atomic::Ordering;
+        let _state = crate::test_env::state_dir_async().await;
+        for (turn, question, sleeps) in [
+            (false, false, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let host = response_test_host();
+            let router = Arc::new(crate::repo::topic_router::TopicRouter::new());
+            let (_id, mut events) = router
+                .subscribe("repo/conversation/data/codex-idle~lane~lead/event")
+                .await;
+            let (last_event_at, turn_active) = super::super::engine::fresh_activity();
+            let addr = crate::repo::lane::LaneAddress::root("codex-idle");
+            let pump = crate::repo::conversation_pump::spawn_lane_conversation_pump(
+                addr.canonical(),
+                1,
+                host.subscribe(),
+                router,
+                None,
+                last_event_at.clone(),
+                turn_active.clone(),
+            );
+            if question {
+                host.inner.state.lock().unwrap().async_questions.observe(&serde_json::json!({"turnId":"turn","item":{
+                    "id":"q","type":"agentMessage","delivery":"async","questions":[{"title":"回答？","options":null}]
+                }}));
+            }
+            let turns = if turn {
+                serde_json::json!([{"id":"t1","status":"inProgress","items":[]}])
+            } else {
+                serde_json::json!([])
+            };
+            host.inner
+                .adopt_thread(&serde_json::json!({"id":"thread","turns":turns}), "thread")
+                .await;
+            // `CodexInteractions` は replay の列の最後に出る。
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (_, message) = events.recv().await.expect("router");
+                    if matches!(
+                        message,
+                        crate::protocol::RepoMessage::ConversationEvent {
+                            event: ConversationEvent::CodexInteractions { .. },
+                            ..
+                        }
+                    ) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("replay");
+            assert_eq!(turn_active.load(Ordering::Relaxed), turn || question);
+            // turn の終わりの後に残った質問も、host に訊けば分かる。
+            if question {
+                turn_active.store(false, Ordering::Relaxed);
+            }
+            let mut pool = crate::repo::lane::LanePool::default();
+            pool.insert_chat_engine_for_test(
+                &addr,
+                1,
+                super::super::engine::ChatEngineSlot {
+                    host: super::super::engine::ChatHost::Codex(host),
+                    pump,
+                    last_event_at,
+                    turn_active,
+                },
+            );
+            assert_eq!(
+                pool.drop_idle_chat_engines(&addr, u64::MAX),
+                if sleeps { vec![1] } else { vec![] },
+                "turn={turn} question={question}"
+            );
+        }
     }
 
     #[tokio::test]

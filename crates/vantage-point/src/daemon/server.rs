@@ -267,6 +267,13 @@ where
     Ok(settings)
 }
 
+/// 保存できた値だけを、動いている daemon に効かせる。`SETTINGS_FILE_LOCK` の中で呼ぶ（並ぶ保存と順序を揃える）。
+fn save_user_settings(s: &crate::settings_file::SettingsFile) -> Result<(), String> {
+    s.save().map_err(|e| e.to_string())?;
+    crate::repo::lane::set_idle_teardown_after_minutes(s.idle_timeout_minutes_effective());
+    Ok(())
+}
+
 /// 未設定の key は `null` でなく省略し、「未設定」と「明示的に空」を wire 上で区別する。
 fn user_settings_json(s: &crate::settings_file::SettingsFile) -> serde_json::Value {
     let mut out = serde_json::Map::new();
@@ -869,7 +876,7 @@ pub(crate) async fn handle_daemon_control(
             let settings = update_settings_with_store(
                 &SETTINGS_FILE_LOCK,
                 crate::settings_file::SettingsFile::load,
-                |s| s.save().map_err(|e| e.to_string()),
+                save_user_settings,
                 &payload,
             )?;
             Ok(user_settings_json(&settings))
@@ -1290,7 +1297,8 @@ fn register_conversation_demand(
         router,
         control_channels,
         path_key,
-        "repo/conversation/data/+/event",
+        // 会話の event（`data/.../event`）は sidebar も購読するので、engine を起こす理由に数えない。
+        "repo/conversation/view/+/active",
         "conversation_demand_start",
         "conversation_demand_stop",
     );
@@ -3689,6 +3697,70 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("shell"), "理由が分かるエラー文: {err}");
+    }
+
+    #[test]
+    fn a_saved_idle_timeout_takes_effect_without_a_restart() {
+        use crate::repo::lane::idle_teardown_after_minutes;
+        let lock = std::sync::Mutex::new(());
+        let set = |minutes: serde_json::Value| {
+            update_settings_with_store(
+                &lock,
+                Default::default,
+                save_user_settings,
+                &serde_json::json!({ "idle_timeout_minutes": minutes }),
+            )
+        };
+        set(serde_json::json!(3)).unwrap();
+        assert_eq!(idle_teardown_after_minutes(), 3);
+        assert!(set(serde_json::json!(0)).is_err());
+        assert_eq!(idle_teardown_after_minutes(), 3, "断った値は効かせない");
+        set(serde_json::Value::Null).unwrap();
+        assert_eq!(idle_teardown_after_minutes(), 15, "未設定に戻すと既定");
+    }
+
+    /// sidebar は全 lane の event を購読する。それで engine を起こすと、見ていない lane の数だけ常駐する。
+    #[tokio::test]
+    async fn only_the_view_subscription_demands_a_replay() {
+        use crate::conversation::ConversationEvent;
+        use crate::protocol::RepoMessage;
+        let isolated = crate::test_env::state_dir_async().await;
+        let state = crate::repo::state::build_test_app_state().await;
+        let mode = crate::lane::session_registry::SessionMode::Gui;
+        let addr = crate::repo::state::insert_test_lane(&state, "view-demand", mode).await;
+        {
+            // 本物の CLI を起こさない。
+            let mut pool = state.lane_pool.write().await;
+            let mut lane = pool.get(&addr).unwrap().clone();
+            lane.cwd = isolated.path().join("absent").to_string_lossy().into();
+            pool.insert(lane);
+        }
+        let runtimes: ControlChannels = Arc::new(crate::repo::repo_registry::RepoRuntimes::new());
+        runtimes.insert_for_test("/w/view-demand", state).await;
+        let router = canvas_router_for(&Default::default(), &runtimes, "/w/view-demand").await;
+
+        let (_, mut events) = router
+            .subscribe("repo/conversation/data/view-demand~lane~lead/event")
+            .await;
+        let quiet = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(quiet, events.recv()).await.is_err(),
+            "event の購読だけでは demand を出さない"
+        );
+        let (_, _view) = router
+            .subscribe("repo/conversation/view/view-demand~lane~lead/active")
+            .await;
+        let (_, first) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .expect("replay が届かない")
+            .unwrap();
+        assert!(matches!(
+            first,
+            RepoMessage::ConversationEvent {
+                event: ConversationEvent::ReplayStart,
+                ..
+            }
+        ));
     }
 
     #[test]

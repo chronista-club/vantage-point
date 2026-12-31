@@ -80,6 +80,20 @@ pub(crate) fn interrupt_failure<E: std::fmt::Display>(
 
 pub(crate) struct LaneConversation {
     pub(crate) cmd_tx: tokio::sync::mpsc::UnboundedSender<ConversationCmd>,
+    in_view: tokio::sync::watch::Sender<bool>,
+}
+
+impl LaneConversation {
+    #[cfg(test)]
+    pub(crate) fn in_view(&self) -> bool {
+        *self.in_view.borrow()
+    }
+
+    /// Main Area に出しているか。出している間だけ engine を起こしておく購読を持つ。
+    pub(crate) fn set_in_view(&self, in_view: bool) {
+        self.in_view
+            .send_if_modified(|current| std::mem::replace(current, in_view) != in_view);
+    }
 }
 
 pub(crate) fn spawn_conversation_session(
@@ -90,10 +104,11 @@ pub(crate) fn spawn_conversation_session(
     lane_key: String,
 ) -> LaneConversation {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (in_view, view_rx) = tokio::sync::watch::channel(false);
     rt_handle.spawn(conversation_session_loop(
-        proxy, conn, repo_path, lane_key, cmd_rx,
+        proxy, conn, repo_path, lane_key, cmd_rx, view_rx,
     ));
-    LaneConversation { cmd_tx }
+    LaneConversation { cmd_tx, in_view }
 }
 
 async fn conversation_session_loop(
@@ -102,13 +117,23 @@ async fn conversation_session_loop(
     repo_path: String,
     lane_key: String,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<ConversationCmd>,
+    in_view: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
         let client = match conn.wait_client().await {
             Some(c) => c,
             None => return,
         };
-        match run_conversation_session(&proxy, &repo_path, &lane_key, &client, &mut cmd_rx).await {
+        match run_conversation_session(
+            &proxy,
+            &repo_path,
+            &lane_key,
+            &client,
+            &mut cmd_rx,
+            in_view.clone(),
+        )
+        .await
+        {
             Ok(SubscriptionOutcome::AppClosing) => return,
             Ok(SubscriptionOutcome::Disconnected) => {}
             Err(e) => {
@@ -119,15 +144,119 @@ async fn conversation_session_loop(
     }
 }
 
+/// Main Area に出している間だけ持つ購読。daemon はこの購読の有無で engine を起こし、寝かせる。
+trait ViewDemand {
+    async fn enter(&mut self) -> Result<(), String>;
+    /// 購読が切れるまで待つ。
+    async fn lost(&mut self);
+    async fn leave(&mut self);
+}
+
+struct DaemonView<'a> {
+    client: &'a unison::ProtocolClient,
+    repo_path: &'a str,
+    lane_key: &'a str,
+    channel: Option<unison::network::UnisonChannel>,
+}
+
+impl ViewDemand for DaemonView<'_> {
+    async fn enter(&mut self) -> Result<(), String> {
+        let channel = self
+            .client
+            .open_channel("gui")
+            .await
+            .map_err(|e| format!("open gui channel (conversation view): {e}"))?;
+        // 応答の前に中断されても `leave` が降りられるよう、先に持つ。
+        let channel = self.channel.insert(channel);
+        let topic = format!(
+            "repo/conversation/view/{}/active",
+            self.lane_key.replace('/', "~")
+        );
+        channel
+            .request::<serde_json::Value, serde_json::Value>(
+                "subscribe",
+                &serde_json::json!({ "repo_path": self.repo_path, "pattern": topic }),
+            )
+            .await
+            .map_err(|e| format!("conversation view subscribe handshake: {e}"))?;
+        // 購読の直後に engine 復活 + replay の demand を毎回明示的に撃つ。daemon の hook は再起動レースで
+        // 取りこぼすことがあり、chat が空で始まる。冪等なので二重発火は無害。
+        if let Err(e) = channel
+            .request::<serde_json::Value, serde_json::Value>(
+                "conversation_demand_start",
+                &serde_json::json!({ "lane": self.lane_key }),
+            )
+            .await
+        {
+            tracing::warn!(
+                "conversation view demand_start 失敗（次 submit の self-heal に委ねる, lane={}）: {e}",
+                self.lane_key
+            );
+        }
+        tracing::info!("conversation view enter: lane={}", self.lane_key);
+        Ok(())
+    }
+
+    async fn lost(&mut self) {
+        if let Some(channel) = &self.channel {
+            while channel.recv().await.is_ok() {}
+        }
+        self.channel = None;
+    }
+
+    // channel を drop するだけでは daemon の demand は下がらない。明示的に購読を降りる。
+    async fn leave(&mut self) {
+        let Some(channel) = self.channel.take() else {
+            return;
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            channel.request::<serde_json::Value, serde_json::Value>(
+                "unsubscribe",
+                &serde_json::json!({}),
+            ),
+        )
+        .await;
+        tracing::info!("conversation view leave: lane={}", self.lane_key);
+    }
+}
+
+const VIEW_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `in_view` に合わせて購読を出し入れする。終わるのは呼び手が future を落とした時だけ。
+async fn hold_view(
+    view: &mut impl ViewDemand,
+    mut in_view: tokio::sync::watch::Receiver<bool>,
+) -> std::convert::Infallible {
+    // 送り手が消えたら（lane の会話を閉じた）、もう入り直さない。
+    while in_view.has_changed().is_ok() && in_view.wait_for(|on| *on).await.is_ok() {
+        if let Err(e) = view.enter().await {
+            tracing::warn!("{e}");
+            view.leave().await;
+            tokio::time::sleep(VIEW_RETRY).await;
+            continue;
+        }
+        let left = tokio::select! {
+            _ = in_view.wait_for(|on| !*on) => true,
+            _ = view.lost() => false,
+        };
+        if left {
+            view.leave().await;
+        } else {
+            tokio::time::sleep(VIEW_RETRY).await;
+        }
+    }
+    std::future::pending().await
+}
+
 async fn run_conversation_session(
     proxy: &EventLoopProxy<AppEvent>,
     repo_path: &str,
     lane_key: &str,
     client: &unison::ProtocolClient,
     cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ConversationCmd>,
+    in_view: tokio::sync::watch::Receiver<bool>,
 ) -> Result<SubscriptionOutcome, String> {
-    use unison::network::MessageType;
-
     let channel = client
         .open_channel("gui")
         .await
@@ -149,21 +278,28 @@ async fn run_conversation_session(
         topic
     );
 
-    // 購読直後に engine 復活 + replay の demand を毎回明示的に撃つ。daemon の購読 0→1 hook は再起動レースや
-    // 前任 GUI の残留購読（1→2 で edge が立たない）で取りこぼし、chat が空で始まる。冪等なので二重発火は無害。
-    if let Err(e) = channel
-        .request::<serde_json::Value, serde_json::Value>(
-            "conversation_demand_start",
-            &serde_json::json!({ "lane": lane_key }),
-        )
-        .await
-    {
-        tracing::warn!(
-            "conversation attach demand_start 失敗（次 submit の self-heal に委ねる, lane={}）: {}",
-            lane_key,
-            e
-        );
-    }
+    // 会話の event は retained でない。上の購読より先に表示の demand を出すと、replay が誰にも届かず chat が空になる。
+    let mut view = DaemonView {
+        client,
+        repo_path,
+        lane_key,
+        channel: None,
+    };
+    let outcome = tokio::select! {
+        outcome = pump_conversation(proxy, lane_key, &channel, cmd_rx) => outcome,
+        never = hold_view(&mut view, in_view) => match never {},
+    };
+    view.leave().await;
+    outcome
+}
+
+async fn pump_conversation(
+    proxy: &EventLoopProxy<AppEvent>,
+    lane_key: &str,
+    channel: &unison::network::UnisonChannel,
+    cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ConversationCmd>,
+) -> Result<SubscriptionOutcome, String> {
+    use unison::network::MessageType;
 
     loop {
         tokio::select! {
@@ -258,8 +394,7 @@ async fn run_conversation_session(
                             )
                             .await;
                     }
-                    // channel を drop するだけでは daemon の demand は下がらない（engine の idle teardown が永久に発火しない）。
-                    // 明示的に購読を降りてから抜ける。
+                    // channel を drop するだけでは daemon の購読は残る。明示的に降りてから抜ける。
                     None => {
                         let _ = channel
                             .request::<serde_json::Value, serde_json::Value>(
@@ -391,5 +526,202 @@ mod tests {
             None,
             "届いた停止は失敗にしない"
         );
+    }
+
+    /// daemon の `gui` channel の代わり。届いた要求を（topic か method で）順に記録する。
+    async fn fake_daemon() -> (
+        unison::network::ServerHandle,
+        std::sync::Arc<unison::ProtocolClient>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        use unison::network::MessageType;
+        use unison::network::channel::UnisonChannel;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = std::sync::Arc::new(unison::ProtocolServer::with_identity("t", "1", "test"));
+        server
+            .register_channel("gui", move |_ctx, stream| {
+                let seen = seen.clone();
+                async move {
+                    let ch: UnisonChannel = UnisonChannel::new(stream);
+                    let mut topic = String::new();
+                    while let Ok(msg) = ch.recv().await {
+                        if msg.msg_type != MessageType::Request {
+                            continue;
+                        }
+                        if msg.method == "subscribe" {
+                            topic = msg.payload_as_value().unwrap_or_default()["pattern"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                        }
+                        let _ = seen.send(format!("{} {topic}", msg.method));
+                        ch.send_response(msg.id, &msg.method, &serde_json::json!({}))
+                            .await?;
+                    }
+                    Ok(())
+                }
+            })
+            .await;
+        let handle = server.listener("[::1]:0").spawn().await.unwrap();
+        let transport = unison::network::quic::QuicClient::insecure_localhost().unwrap();
+        let client = std::sync::Arc::new(unison::ProtocolClient::new(transport));
+        client
+            .connect(&handle.local_addr().to_string())
+            .await
+            .unwrap();
+        (handle, client, requests)
+    }
+
+    const DATA: &str = "repo/conversation/data/vp~lane~lead/event";
+    const VIEW: &str = "repo/conversation/view/vp~lane~lead/active";
+
+    async fn next(requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+            .await
+            .expect("要求が届かない")
+            .expect("daemon")
+    }
+
+    async fn assert_quiet(requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let more =
+            tokio::time::timeout(std::time::Duration::from_millis(200), requests.recv()).await;
+        assert!(more.is_err(), "余分な要求: {more:?}");
+    }
+
+    /// engine を起こすのは表示中だけ。replay を受け取れるよう、表示の demand は event の購読より後に出す。
+    #[tokio::test]
+    async fn only_the_lane_in_view_demands_an_engine() {
+        let (_server, client, mut requests) = fake_daemon().await;
+        let (proxy, _events) = EventLoopProxy::channel(None);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (in_view, view_rx) = tokio::sync::watch::channel(false);
+        let lane = LaneConversation { cmd_tx, in_view };
+        let session = tokio::task::LocalSet::new();
+        session
+            .run_until(async {
+                let running = tokio::task::spawn_local(async move {
+                    run_conversation_session(
+                        &proxy,
+                        "/w/vp",
+                        "vp/lane/lead",
+                        &client,
+                        &mut cmd_rx,
+                        view_rx,
+                    )
+                    .await
+                });
+                assert_eq!(next(&mut requests).await, format!("subscribe {DATA}"));
+                assert_quiet(&mut requests).await;
+
+                for _ in 0..2 {
+                    lane.set_in_view(true);
+                    assert_eq!(next(&mut requests).await, format!("subscribe {VIEW}"));
+                    assert_eq!(
+                        next(&mut requests).await,
+                        format!("conversation_demand_start {VIEW}")
+                    );
+                    lane.set_in_view(true);
+                    assert_quiet(&mut requests).await;
+                    lane.set_in_view(false);
+                    assert_eq!(next(&mut requests).await, format!("unsubscribe {VIEW}"));
+                }
+
+                // 表示したまま lane の会話を閉じても、両方の購読を降りる。
+                lane.set_in_view(true);
+                next(&mut requests).await;
+                next(&mut requests).await;
+                drop(lane);
+                let mut closed = [next(&mut requests).await, next(&mut requests).await];
+                closed.sort();
+                assert_eq!(
+                    closed,
+                    [format!("unsubscribe {DATA}"), format!("unsubscribe {VIEW}")]
+                );
+                assert!(matches!(
+                    running.await.unwrap(),
+                    Ok(SubscriptionOutcome::AppClosing)
+                ));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_in_view_subscribes_events_before_the_view() {
+        let (_server, client, mut requests) = fake_daemon().await;
+        let (proxy, _events) = EventLoopProxy::channel(None);
+        let (_cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_in_view, view_rx) = tokio::sync::watch::channel(true);
+        let session = run_conversation_session(
+            &proxy,
+            "/w/vp",
+            "vp/lane/lead",
+            &client,
+            &mut cmd_rx,
+            view_rx,
+        );
+        let order = async {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                seen.push(next(&mut requests).await);
+            }
+            seen
+        };
+        tokio::select! {
+            _ = session => panic!("切断していない"),
+            seen = order => assert_eq!(
+                seen,
+                [
+                    format!("subscribe {DATA}"),
+                    format!("subscribe {VIEW}"),
+                    format!("conversation_demand_start {VIEW}"),
+                ]
+            ),
+        }
+    }
+
+    #[derive(Default)]
+    struct FlakyView {
+        failures: usize,
+        losses: usize,
+        log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    }
+
+    impl ViewDemand for FlakyView {
+        async fn enter(&mut self) -> Result<(), String> {
+            self.log.borrow_mut().push("enter");
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err("refused".into());
+            }
+            Ok(())
+        }
+        async fn lost(&mut self) {
+            if self.losses == 0 {
+                std::future::pending::<()>().await;
+            }
+            self.losses -= 1;
+        }
+        async fn leave(&mut self) {
+            self.log.borrow_mut().push("leave");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_view_that_failed_or_was_lost_is_taken_again_while_in_view() {
+        for (failures, losses, expected) in [
+            (1, 0, vec!["enter", "leave", "enter"]),
+            (0, 1, vec!["enter", "enter"]),
+        ] {
+            let mut view = FlakyView {
+                failures,
+                losses,
+                ..Default::default()
+            };
+            let log = view.log.clone();
+            let (_in_view, rx) = tokio::sync::watch::channel(true);
+            let _ = tokio::time::timeout(VIEW_RETRY * 4, hold_view(&mut view, rx)).await;
+            assert_eq!(*log.borrow(), expected);
+        }
     }
 }

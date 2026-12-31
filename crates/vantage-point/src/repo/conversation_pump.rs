@@ -748,7 +748,9 @@ fn persist_response_event(
 fn turn_activity_of(event: &ConversationEvent) -> Option<bool> {
     match event {
         ConversationEvent::CodexInteractions { requests }
-            if requests.iter().any(|r| r.item_id.is_none() || r.can_accept) =>
+            if requests
+                .iter()
+                .any(crate::conversation::codex_host::waits_for_user) =>
         {
             Some(true)
         }
