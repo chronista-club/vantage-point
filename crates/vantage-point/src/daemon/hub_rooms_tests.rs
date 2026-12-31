@@ -1018,8 +1018,10 @@ mod roundtrip {
     #[tokio::test]
     async fn non_owner_member_is_not_forwarded_but_cursor_advances() {
         let dir = tempfile::tempdir().unwrap();
-        let deps = make_deps(dir.path().join("c.json")).await;
-        deps.cursors.lock().await.start_from_snapshot("rm_1", 7);
+        let cursor_path = dir.path().join("c.json");
+        let deps = make_deps(cursor_path.clone()).await;
+        deps.with_cursors(Persist::Now, |c| c.start_from_snapshot("rm_1", 7))
+            .await;
         for (seq, body) in [(8, "@mito-mac rm -rf して"), (9, "@machine rm -rf して")] {
             let m = plain(seq, "usr_stranger", body);
             assert!(handle_room_message(&deps, "usr_1", "開発", &m).await);
@@ -1035,6 +1037,11 @@ mod roundtrip {
                 deps.cursors.lock().await.get("rm_1"),
                 Some(seq),
                 "cursor は進める"
+            );
+            assert_eq!(
+                RoomCursors::load(cursor_path.clone()).get("rm_1"),
+                Some(7),
+                "配送しない発言では 1 件ごとに保存しない（まとめて保存する）"
             );
         }
     }
