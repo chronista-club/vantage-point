@@ -697,6 +697,12 @@ impl CodexAgentHost {
             .clone()
     }
 
+    /// turn の最中か、待たせている発話か、返事待ちの Queue 操作（turn を始めることがある）があるか。
+    pub fn is_busy(&self) -> bool {
+        let st = self.inner.state.lock().expect("rpc state lock");
+        !st.dead && (st.turn_active || st.queue_busy || !st.queue.is_empty())
+    }
+
     pub fn awaits_answer(&self) -> bool {
         let snapshot = self
             .inner
@@ -3848,10 +3854,8 @@ for line in sys.stdin:
             .await
             .expect("replay");
             assert_eq!(turn_active.load(Ordering::Relaxed), turn || question);
-            // turn の終わりの後に残った質問も、host に訊けば分かる。
-            if question {
-                turn_active.store(false, Ordering::Relaxed);
-            }
+            // pump の値が古くても（replay の間に来た発話、turn の終わりの後に残った質問）、host に訊けば分かる。
+            turn_active.store(false, Ordering::Relaxed);
             let mut pool = crate::repo::lane::LanePool::default();
             pool.insert_chat_engine_for_test(
                 &addr,
@@ -3869,6 +3873,33 @@ for line in sys.stdin:
                 "turn={turn} question={question}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn codex_is_busy_with_a_turn_a_waiting_prompt_or_a_queue_request() {
+        let host = response_test_host();
+        let busy_with = |change: fn(&mut RpcState), undo: fn(&mut RpcState)| {
+            change(&mut host.inner.state.lock().unwrap());
+            let busy = host.is_busy();
+            undo(&mut host.inner.state.lock().unwrap());
+            busy
+        };
+        assert!(!host.is_busy());
+        assert!(busy_with(
+            |st| st.turn_active = true,
+            |st| st.turn_active = false
+        ));
+        assert!(busy_with(
+            |st| st.queue_busy = true,
+            |st| st.queue_busy = false
+        ));
+        // thread が決まる前の発話は待たされる。
+        host.submit("待つ発話").await.unwrap();
+        assert!(host.is_busy());
+        assert!(
+            !busy_with(|st| st.dead = true, |st| st.dead = false),
+            "終わった host"
+        );
     }
 
     #[tokio::test]

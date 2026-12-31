@@ -1842,6 +1842,8 @@ impl LanePool {
     ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static>
     {
         let slot = self.chat_slot(addr, Some(session))?;
+        // 待たせていた発話の開始などで turn が始まる。host が覚えるのは future が動いてからなので、それまでを猶予で守る。
+        slot.touch();
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
                 Ok(host.codex_input(thread, action))

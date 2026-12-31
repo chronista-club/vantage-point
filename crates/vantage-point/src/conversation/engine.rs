@@ -368,7 +368,8 @@ impl ChatHost {
             | ChatHost::Agy(h)
             | ChatHost::Muse(h)
             | ChatHost::Bokka(h) => h.is_busy(),
-            ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => false,
+            ChatHost::Codex(h) => h.is_busy(),
+            ChatHost::Claude(_) | ChatHost::Vpcode(_) => false,
         }
     }
 
