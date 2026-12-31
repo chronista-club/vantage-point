@@ -11578,7 +11578,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vantage-point"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "agent-chat-acp",
  "agent-chat-host",
@@ -11674,7 +11674,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 
 [[package]]
 name = "vp-app"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -11733,7 +11733,7 @@ dependencies = [
 
 [[package]]
 name = "vp-bokka"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "async-channel",
  "axum",
@@ -11759,7 +11759,7 @@ dependencies = [
 
 [[package]]
 name = "vp-chains"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "club-kdl",
  "club-nostos",
@@ -11776,7 +11776,7 @@ dependencies = [
 
 [[package]]
 name = "vp-cli"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -11793,7 +11793,7 @@ dependencies = [
 
 [[package]]
 name = "vp-local-urls"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "reqwest 0.13.5",
  "serde",
@@ -11804,7 +11804,7 @@ dependencies = [
 
 [[package]]
 name = "vp-midi-script"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "mlua",
  "serde",
@@ -11816,7 +11816,7 @@ dependencies = [
 
 [[package]]
 name = "vp-paths"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "club-kdl",
  "dirs",
@@ -11828,7 +11828,7 @@ dependencies = [
 
 [[package]]
 name = "vpw"
-version = "0.116.0"
+version = "0.117.0"
 dependencies = [
  "dunce",
  "tempfile",
