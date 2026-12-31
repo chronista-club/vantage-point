@@ -11,6 +11,7 @@ chain "scripts/chains/security-preflight.luau"
 chain "scripts/chains/sync.luau"
 chain "scripts/chains/tidy.luau"
 chain "scripts/chains/dev-gc.luau"
+chain "scripts/chains/plugins-update.luau"
 // 3. dogfood 差し替え（app-swap slot、launchd detached）
 chain "scripts/chains/app-swap.luau"
 chain "scripts/chains/app-swap-full.luau"

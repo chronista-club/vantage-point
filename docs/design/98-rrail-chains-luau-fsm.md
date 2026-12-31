@@ -261,7 +261,7 @@ path は `validate_relative_path`（空・絶対・`..`・drive prefix を字面
 
 ### VP 本体の標準 Chains（`.vp.kdl`）
 
-VP 本体の `.vp.kdl` は次の 10 本を順に登録する（`crates/vp-chains/tests/standard_chains.rs` で全定義の評価と `Topology::from_phases` を検査する）:
+VP 本体の `.vp.kdl` は次の 11 本を順に登録する（`crates/vp-chains/tests/standard_chains.rs` で全定義の評価と `Topology::from_phases` を検査する）:
 
 | id | 定義 | slot | 役割 |
 |---|---|---|---|
@@ -272,6 +272,7 @@ VP 本体の `.vp.kdl` は次の 10 本を順に登録する（`crates/vp-chains
 | `sync` | `scripts/chains/sync.luau` | `git-sync` | `origin/nightly` の fetch → clean な `nightly` のみ `--ff-only`（clean なら submodule も同期）→ 全 worktree の ahead/behind 一覧 |
 | `tidy` | `scripts/chains/tidy.luau` | `repo-tidy` | `vp tidy` の dry-run で回収対象があれば `reborn_exit = 75` で一時停止し、Resume 承認後に `--apply` |
 | `dev:gc` | `scripts/chains/dev-gc.luau` | `cargo-build` | `VP_GC_DRY=1 mise run dev:gc` で削除対象があれば `reborn_exit = 75` で一時停止し、Resume 承認後に本回収 |
+| `plugins:update` | `scripts/chains/plugins-update.luau` | `plugins-update` | `chronista-plugins`（`chronista-style` / `vantage-point` / `creo-memories` / `team-bucciarati`）を Claude（user scope に入っているものだけ `claude plugin update --scope user`）→ Antigravity（`agy plugin import claude --force`）→ Codex（`codex plugin marketplace upgrade` + `plugin add`。`grok` があれば `marketplace upgrade` を best-effort で試し、失敗は警告のみ）の順に更新し、3 箇所の版数を横並びで報告。各 CLI が PATH に無ければ Phase ごと skip |
 | `app:swap:detached` | `scripts/chains/app-swap.luau` | `app-swap` | GUI のみ差し替え（`detached = true`、4 段） |
 | `app:swap:full` | `scripts/chains/app-swap-full.luau` | `app-swap` | 各段に `VP_SWAP_RESTART_DAEMON=1` を渡し、予告後に GUI と daemon を差し替え（`detached = true`、4 段） |
 | `session:title` | `scripts/chains/session-title.luau` | `session:title` | 歩荷くんの頭脳（既定はローカル SLM）による 3 段母語セッション命名（`Collect Context` → `Generate Title (JA)` → `Apply Title`、[design 99](99-vp-bokka.md)） |

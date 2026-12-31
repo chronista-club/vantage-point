@@ -295,7 +295,223 @@ class StandardChainsTest < Minitest::Test
     end
   end
 
+  # ── plugins:update（Claude / Antigravity / Codex 横断更新） ─────────────────
+
+  def test_plugins_targets_fall_back_to_four_when_marketplace_unreadable
+    fallback = %w[chronista-style vantage-point creo-memories team-bucciarati]
+    assert_equal fallback, ChainSteps.plugins_target_names(nil)
+    assert_equal fallback, ChainSteps.plugins_target_names('not json')
+    assert_equal fallback, ChainSteps.plugins_target_names('{"plugins":[]}')
+  end
+
+  def test_plugins_targets_read_names_from_marketplace_json
+    json = JSON.generate('plugins' => [{ 'name' => 'a' }, { 'name' => 'b' }, { 'x' => 1 }])
+    assert_equal %w[a b], ChainSteps.plugins_target_names(json)
+  end
+
+  def test_plugins_targets_drop_names_that_could_be_parsed_as_flags_or_paths
+    json = JSON.generate('plugins' => [{ 'name' => '--force' }, { 'name' => '../x' }, { 'name' => 'ok-1' }, { 'name' => 'A b' }])
+    assert_equal %w[ok-1], ChainSteps.plugins_target_names(json)
+    only_bad = JSON.generate('plugins' => [{ 'name' => '-x' }])
+    assert_equal ChainSteps::PLUGINS_FALLBACK, ChainSteps.plugins_target_names(only_bad)
+  end
+
+  def test_plugins_claude_update_commands_pin_user_scope
+    cmds = ChainSteps.plugins_claude_update_commands(%w[chronista-style vantage-point])
+    assert_equal ['claude', 'plugin', 'marketplace', 'update', 'chronista-plugins'], cmds.first
+    assert_includes cmds, ['claude', 'plugin', 'update', '--scope', 'user', 'chronista-style@chronista-plugins']
+    assert_includes cmds, ['claude', 'plugin', 'update', '--scope', 'user', 'vantage-point@chronista-plugins']
+    assert_equal 3, cmds.length
+  end
+
+  def test_plugins_codex_commands_upgrade_marketplace_then_add_each
+    cmds = ChainSteps.plugins_codex_commands(%w[chronista-style])
+    assert_equal ['codex', 'plugin', 'marketplace', 'upgrade', 'chronista-plugins'], cmds.first
+    assert_includes cmds, ['codex', 'plugin', 'add', 'chronista-style@chronista-plugins']
+  end
+
+  def test_plugins_claude_versions_use_only_user_scope_of_chronista_marketplace
+    installed = {
+      'version' => 2,
+      'plugins' => {
+        'vantage-point@chronista-plugins' => [
+          { 'scope' => 'local', 'version' => '0.1.0' },
+          { 'scope' => 'user', 'version' => '0.29.2' }
+        ],
+        'chronista-style@chronista-plugins' => [{ 'scope' => 'local', 'version' => '9.9.9' }],
+        'other@elsewhere' => [{ 'scope' => 'user', 'version' => '1.0.0' }]
+      }
+    }
+    got = ChainSteps.plugins_claude_versions(installed)
+    assert_equal({ 'vantage-point' => '0.29.2' }, got)
+    assert_equal({}, ChainSteps.plugins_claude_versions(nil))
+  end
+
+  def test_plugins_pick_latest_version_dir_compares_numerically
+    assert_equal '0.10.0', ChainSteps.plugins_latest_version(%w[0.9.0 0.10.0 0.2.1])
+    assert_nil ChainSteps.plugins_latest_version([])
+  end
+
+  def test_plugins_report_table_marks_missing_as_dash_and_adds_restart_note
+    out = ChainSteps.format_plugins_report(
+      %w[chronista-style vantage-point],
+      { 'chronista-style' => '0.39.0' },
+      { 'chronista-style' => '0.39.0', 'vantage-point' => '0.29.2' },
+      {}
+    )
+    lines = out.lines.map(&:chomp)
+    assert_match(/Plugin.*Claude\(user\).*Antigravity.*Codex/, lines.first)
+    row_style = lines.find { |l| l.start_with?('chronista-style') }
+    row_vp = lines.find { |l| l.start_with?('vantage-point') }
+    assert_match(/0\.39\.0.*0\.39\.0.*-/, row_style)
+    assert_match(/-.*0\.29\.2.*-/, row_vp)
+    assert_match(/再起動/, lines.last)
+  end
+
+  def test_plugins_steps_skip_with_exit_zero_when_cli_missing
+    Dir.mktmpdir do |dir|
+      empty_bin = File.join(dir, 'bin')
+      FileUtils.mkdir_p(empty_bin)
+      env = { 'PATH' => empty_bin, 'HOME' => dir }
+      %w[plugins-claude plugins-agy plugins-codex].each do |step|
+        out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, step, chdir: dir)
+        assert st.success?, "#{step}: CLI 不在は skip で exit 0 のはず: #{out}"
+        assert_match(/skip/, out)
+      end
+    end
+  end
+
+  def test_plugins_claude_step_runs_marketplace_update_then_user_scope_updates
+    Dir.mktmpdir do |dir|
+      bin = File.join(dir, 'bin')
+      FileUtils.mkdir_p(bin)
+      log = File.join(dir, 'calls.log')
+      File.write(File.join(bin, 'claude'), "#!/bin/sh\necho \"$@\" >> '#{log}'\n")
+      FileUtils.chmod(0o755, File.join(bin, 'claude'))
+      write_installed_plugins(dir, ChainSteps::PLUGINS_FALLBACK)
+      env = { 'PATH' => "#{bin}:/usr/bin:/bin", 'HOME' => dir }
+      out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'plugins-claude', chdir: dir)
+      assert st.success?, out
+      calls = File.read(log).lines.map(&:chomp)
+      assert_equal 'plugin marketplace update chronista-plugins', calls.first
+      assert_includes calls, 'plugin update --scope user vantage-point@chronista-plugins'
+      assert_equal 5, calls.length
+    end
+  end
+
+  def test_plugins_claude_step_fails_when_a_plugin_update_fails_but_tries_all
+    Dir.mktmpdir do |dir|
+      bin = File.join(dir, 'bin')
+      FileUtils.mkdir_p(bin)
+      log = File.join(dir, 'calls.log')
+      script = "#!/bin/sh\necho \"$@\" >> '#{log}'\ncase \"$*\" in *chronista-style*) exit 3;; esac\n"
+      File.write(File.join(bin, 'claude'), script)
+      FileUtils.chmod(0o755, File.join(bin, 'claude'))
+      write_installed_plugins(dir, ChainSteps::PLUGINS_FALLBACK)
+      env = { 'PATH' => "#{bin}:/usr/bin:/bin", 'HOME' => dir }
+      out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'plugins-claude', chdir: dir)
+      refute st.success?, "更新失敗は exit 非 0: #{out}"
+      assert_equal 5, File.read(log).lines.length, '失敗しても残りのプラグインは試す'
+    end
+  end
+
+  def test_plugins_agy_step_imports_claude_with_force
+    Dir.mktmpdir do |dir|
+      bin = File.join(dir, 'bin')
+      FileUtils.mkdir_p(bin)
+      log = File.join(dir, 'calls.log')
+      File.write(File.join(bin, 'agy'), "#!/bin/sh\necho \"$@\" >> '#{log}'\n")
+      FileUtils.chmod(0o755, File.join(bin, 'agy'))
+      env = { 'PATH' => "#{bin}:/usr/bin:/bin", 'HOME' => dir }
+      _out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'plugins-agy', chdir: dir)
+      assert st.success?
+      assert_equal ['plugin import claude --force'], File.read(log).lines.map(&:chomp)
+    end
+  end
+
+  def test_plugins_report_step_tolerates_missing_files_and_reads_three_places
+    Dir.mktmpdir do |home|
+      # Claude: installed_plugins.json
+      FileUtils.mkdir_p(File.join(home, '.claude/plugins'))
+      File.write(File.join(home, '.claude/plugins/installed_plugins.json'), JSON.generate(
+        'plugins' => { 'vantage-point@chronista-plugins' => [{ 'scope' => 'user', 'version' => '0.29.2' }] }
+      ))
+      # Antigravity: .claude-plugin/plugin.json、plugin.json フォールバック
+      FileUtils.mkdir_p(File.join(home, '.gemini/config/plugins/vantage-point/.claude-plugin'))
+      File.write(File.join(home, '.gemini/config/plugins/vantage-point/.claude-plugin/plugin.json'), '{"version":"0.29.2"}')
+      FileUtils.mkdir_p(File.join(home, '.gemini/config/plugins/chronista-style'))
+      File.write(File.join(home, '.gemini/config/plugins/chronista-style/plugin.json'), '{"version":"0.39.0"}')
+      # Codex: 版数ディレクトリ
+      FileUtils.mkdir_p(File.join(home, '.codex/plugins/cache/chronista-plugins/vantage-point/0.9.0'))
+      FileUtils.mkdir_p(File.join(home, '.codex/plugins/cache/chronista-plugins/vantage-point/0.29.2'))
+
+      out, st = Open3.capture2e({ 'HOME' => home, 'PATH' => '/usr/bin:/bin' }, RbConfig.ruby, STEPS_PATH, 'plugins-report', chdir: home)
+      assert st.success?, out
+      row = out.lines.find { |l| l.start_with?('vantage-point') }
+      assert_match(/0\.29\.2.*0\.29\.2.*0\.29\.2/, row)
+      assert_match(/0\.39\.0/, out.lines.find { |l| l.start_with?('chronista-style') })
+      assert_match(/creo-memories\s+-\s+-\s+-/, out)
+    end
+  end
+
+  def test_plugins_claude_targets_are_intersection_with_user_installed
+    assert_equal %w[a c], ChainSteps.plugins_claude_targets(%w[a b c], { 'a' => '1', 'c' => '2', 'z' => '3' })
+    assert_equal [], ChainSteps.plugins_claude_targets(%w[a], {})
+  end
+
+  def test_plugins_claude_step_skips_plugins_not_installed_in_user_scope
+    Dir.mktmpdir do |dir|
+      log = File.join(dir, 'calls.log')
+      bin = fake_cli(dir, 'claude', "echo \"$@\" >> '#{log}'")
+      write_installed_plugins(dir, %w[vantage-point])
+      env = { 'PATH' => "#{bin}:/usr/bin:/bin", 'HOME' => dir }
+      out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'plugins-claude', chdir: dir)
+      assert st.success?, out
+      assert_equal ['plugin marketplace update chronista-plugins',
+                    'plugin update --scope user vantage-point@chronista-plugins'], File.read(log).lines.map(&:chomp)
+      assert_match(/skip: creo-memories/, out)
+    end
+  end
+
+  def test_plugins_codex_step_adds_each_and_grok_failure_is_only_a_warning
+    Dir.mktmpdir do |dir|
+      log = File.join(dir, 'calls.log')
+      bin = fake_cli(dir, 'codex', "echo \"codex $@\" >> '#{log}'")
+      fake_cli(dir, 'grok', "echo \"grok $@\" >> '#{log}'; exit 9")
+      env = { 'PATH' => "#{bin}:/usr/bin:/bin", 'HOME' => dir }
+      out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'plugins-codex', chdir: dir)
+      assert st.success?, "grok の失敗で Codex Phase を落とさない: #{out}"
+      calls = File.read(log).lines.map(&:chomp)
+      assert_equal 'codex plugin marketplace upgrade chronista-plugins', calls.first
+      assert_includes calls, 'codex plugin add vantage-point@chronista-plugins'
+      assert(calls.any? { |c| c.start_with?('grok ') })
+    end
+  end
+
+  def test_plugins_codex_step_fails_when_codex_update_fails
+    Dir.mktmpdir do |dir|
+      bin = fake_cli(dir, 'codex', 'exit 4')
+      env = { 'PATH' => "#{bin}:/usr/bin:/bin", 'HOME' => dir }
+      _out, st = Open3.capture2e(env, RbConfig.ruby, STEPS_PATH, 'plugins-codex', chdir: dir)
+      refute st.success?
+    end
+  end
+
   private
+
+  def write_installed_plugins(home, names)
+    FileUtils.mkdir_p(File.join(home, '.claude/plugins'))
+    plugins = names.to_h { |n| ["#{n}@chronista-plugins", [{ 'scope' => 'user', 'version' => '1.0.0' }]] }
+    File.write(File.join(home, '.claude/plugins/installed_plugins.json'), JSON.generate('plugins' => plugins))
+  end
+
+  def fake_cli(dir, name, body)
+    bin = File.join(dir, 'bin')
+    FileUtils.mkdir_p(bin)
+    File.write(File.join(bin, name), "#!/bin/sh\n#{body}\n")
+    FileUtils.chmod(0o755, File.join(bin, name))
+    bin
+  end
 
   def clean_git_env
     %w[
