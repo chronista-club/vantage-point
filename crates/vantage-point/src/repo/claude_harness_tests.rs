@@ -1519,7 +1519,8 @@ async fn sleep_at(rig: &Rig, now_ms: u64) -> Vec<u32> {
     crate::repo::conversation_replay::sleep_idle_engines(&rig.state, &rig.addr, now_ms).await
 }
 
-/// 開いて replay しただけの engine。会話 id の有無は、控えから配る経路（Vpcode も通る）と transcript の経路。
+/// 開いて replay しただけの engine。会話 id の有無は、控えから配る経路と transcript の経路。
+/// vpcode は replay の経路だけを見る（host はどれも偽の claude）。
 #[tokio::test]
 async fn a_replayed_engine_without_a_turn_sleeps_after_the_idle_time() {
     for (agent, conversation) in [

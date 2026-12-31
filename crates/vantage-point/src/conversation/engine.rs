@@ -359,6 +359,19 @@ impl ChatHost {
         matches!(self, ChatHost::Claude(h) if h.shells().any_in_background())
     }
 
+    /// host 自身が知っている turn の有無。pump が `turn_active` へ写す値は、replay の間に来た発話を
+    /// 知らない古い控えのことがある。`false` は「turn が無い」ではなく「host からは分からない」も含む。
+    pub fn is_busy(&self) -> bool {
+        match self {
+            ChatHost::Grok(h)
+            | ChatHost::OpenCode(h)
+            | ChatHost::Agy(h)
+            | ChatHost::Muse(h)
+            | ChatHost::Bokka(h) => h.is_busy(),
+            ChatHost::Claude(_) | ChatHost::Codex(_) | ChatHost::Vpcode(_) => false,
+        }
+    }
+
     /// 利用者の回答を待っている要求があるか。ACP は pump が控えのカードから `turn_active` に反映する。
     /// Vpcode の承認は turn の中でしか出ない。
     pub fn awaits_answer(&self) -> bool {

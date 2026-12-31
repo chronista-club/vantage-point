@@ -206,7 +206,7 @@ impl ViewDemand for DaemonView<'_> {
 
     // channel を drop するだけでは daemon の demand は下がらない。明示的に購読を降りる。
     async fn leave(&mut self) {
-        let Some(channel) = self.channel.take() else {
+        let Some(channel) = &self.channel else {
             return;
         };
         let _ = tokio::time::timeout(
@@ -217,6 +217,8 @@ impl ViewDemand for DaemonView<'_> {
             ),
         )
         .await;
+        // 応答を待つ間に中断されたら、次の `leave` がもう一度降りる。
+        self.channel = None;
         tracing::info!("conversation view leave: lane={}", self.lane_key);
     }
 }

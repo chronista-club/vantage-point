@@ -426,6 +426,11 @@ impl AcpAgentHost {
             .take()
     }
 
+    /// turn の最中か、受け取ってまだ送っていない発話があるか。
+    pub fn is_busy(&self) -> bool {
+        self.host.is_busy()
+    }
+
     pub fn request_replay(&self) -> bool {
         self.replay.request()
     }
@@ -609,6 +614,10 @@ impl ReplaySource for AcpReplaySource {
 
     fn session_init(&self) -> Option<ConversationEvent> {
         self.0.host.session_init()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.0.host.is_busy()
     }
 }
 

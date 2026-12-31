@@ -307,6 +307,9 @@ pub(crate) fn spawn_recovering_conversation_pump_with_engine(
                         replaying = false;
                         // 控えの真値に合わせる — 終わった turn を「実行中」のまま残すと idle の engine が寝かされない。
                         if let Some(in_flight) = in_flight {
+                            // 控えを取ってから配り終えるまでに来た発話を、終わった turn と取り違えない。
+                            let in_flight = in_flight
+                                || replay.as_ref().is_some_and(|port| port.source.is_busy());
                             // 配ったカードは新しい受け口から来ても捨てるので、回答待ちはここで反映する。
                             turn_active.store(
                                 in_flight || !open.is_empty(),
@@ -1830,7 +1833,35 @@ mod tests {
         let _ = tx.send(event);
     }
 
+    /// 控えを取った直後、配り終える前に発話が来る。
+    struct SubmittedDuringReplay(Arc<FakeSource>);
+
+    impl ReplaySource for SubmittedDuringReplay {
+        fn attach(&self) -> AttachFuture {
+            let source = Arc::clone(&self.0);
+            Box::pin(async move {
+                let attached = source.attach().await;
+                source
+                    .in_flight
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                attached
+            })
+        }
+
+        fn session_init(&self) -> Option<ConversationEvent> {
+            None
+        }
+
+        fn is_busy(&self) -> bool {
+            self.0.is_busy()
+        }
+    }
+
     impl ReplaySource for FakeSource {
+        fn is_busy(&self) -> bool {
+            self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn attach(&self) -> AttachFuture {
             let (tx, history, fail, late, in_flight) = (
                 self.tx.clone(),
@@ -2073,6 +2104,45 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_submitted_during_the_replay_is_not_taken_for_a_finished_turn() {
+        use crate::conversation::progress::ProgressPhase;
+        let router = Arc::new(TopicRouter::new());
+        let (_id, mut topic) = router.subscribe(TOPIC).await;
+        let source = FakeSource::new(None);
+        source
+            .in_flight
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (requester, requests) = ReplayRequester::channel();
+        let turn_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _pump = spawn_recovering_conversation_pump(
+            "vp/root".into(),
+            2,
+            source.tx.subscribe(),
+            router.clone(),
+            None,
+            Default::default(),
+            turn_active.clone(),
+            None,
+            Some(ReplayPort {
+                source: Arc::new(SubmittedDuringReplay(source.clone())),
+                requests,
+                answered: None,
+            }),
+        );
+        source.emit(chunk("a"));
+        assert_eq!(next_event(&mut topic).await, chunk("a"));
+        assert!(requester.request());
+        while !matches!(
+            next_event(&mut topic).await,
+            ConversationEvent::ReplayEnd { in_flight: false }
+        ) {}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(turn_active.load(std::sync::atomic::Ordering::Relaxed));
+        let progress = router.conversation_progress.view("vp/root", 2);
+        assert_eq!(progress.map(|v| v.phase), Some(ProgressPhase::Working));
     }
 
     #[tokio::test]

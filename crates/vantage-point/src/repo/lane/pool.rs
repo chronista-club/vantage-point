@@ -2081,7 +2081,9 @@ impl LanePool {
             .iter()
             .filter(|(_, slot)| {
                 // 活動時刻だけで判定すると無音の長い tool 実行中の engine を殺すので turn を先に見る。
-                if slot.turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                if slot.turn_active.load(std::sync::atomic::Ordering::Relaxed)
+                    || slot.host.is_busy()
+                {
                     return false;
                 }
                 // 背景の shell は turn の外で無音のまま走る。engine を落とすと結果を受け取る相手が居なくなる。
@@ -3804,6 +3806,7 @@ mod tests {
         assert_eq!(idle_teardown_after_ms(), 3 * 60_000);
         set_idle_teardown_after_minutes(0);
         assert_eq!(idle_teardown_after_minutes(), 1, "0 を無効化と読ませない");
+        set_idle_teardown_after_minutes(15);
 
         let cell = AtomicU64::new(0);
         let ms = load_or_init_idle_ms(&cell, || {
@@ -3996,6 +3999,11 @@ mod tests {
                 if prompting { vec![] } else { vec![1] },
                 "prompting={prompting}"
             );
+            if prompting {
+                // replay の途中で来た発話は、pump が古い控えで「turn なし」に戻すことがある。
+                turn_active.store(false, Ordering::Relaxed);
+                assert!(pool.drop_idle_chat_engines(&addr, u64::MAX).is_empty());
+            }
         }
     }
 

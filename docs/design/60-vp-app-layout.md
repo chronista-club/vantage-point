@@ -86,6 +86,7 @@ crates/vp-app/src/
   - `repo/conversation/data/{lane}/event` = **event を受け取るだけ**。展開中の repo の全 lane と、畳んだ repo の active lane が張る（`keeps_conversation_subscription`）。engine を起こさず、寝かせるのも止めない。
   - `repo/conversation/view/{lane}/active` = **main area に出している印**。active lane だけが張る（`sync_conversation_view`）。message は流れない。daemon はこの購読の 0→1 で engine を起こして replay し、購読がある間は寝かせない（2026-10-10 に表示中の Chat が寝かされた実機事故から）。
 - **寝かせる条件**（daemon、`sleep_idle_engines`）: 表示中でなく、turn・背景の shell・未回答の質問が無く、最後の活動から `idle-timeout-minutes`（既定 15 分）が過ぎた engine。起動しただけの engine は起動時刻から数える。設定の変更は保存した時から効く。
+  - **既知の制約**: Claude CLI の中のタイマー（`/loop` の待機など）は、会話の event も背景の shell も伴わないので VP から見えない。表示していない lane でこの時間を超えて待つと、engine ごと止まる。
 - `lane_key_to_wire_agent` と逆写像 `wire_agent_to_lane_display` は対で動く（doc 44）。逆写像は crate を跨ぐ（`vantage-point::repo::delivery_actor`）ので同居できず、往復は両側の test で固定する。
 
 ## 4. 再接続 loop 6 本の方針（契約。共通化は出荷条件にしない）
