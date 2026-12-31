@@ -49,7 +49,7 @@ fn stage_repo_chains(dst_parent: &Path) -> PathBuf {
 }
 
 #[test]
-fn repo_manifest_discovers_all_ten_standard_chains_without_broken_entries() {
+fn repo_manifest_discovers_all_eleven_standard_chains_without_broken_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let root = stage_repo_chains(tmp.path());
 
@@ -89,11 +89,12 @@ fn repo_manifest_discovers_all_ten_standard_chains_without_broken_entries() {
             "sync",
             "tidy",
             "dev:gc",
+            "plugins:update",
             "app:swap:detached",
             "app:swap:full",
             "session:title",
         ],
-        ".vp.kdl の標準 10 本の ID と並び順"
+        ".vp.kdl の標準 11 本の ID と並び順"
     );
 
     // OS 分岐を持つ `.luau`（`function(ctx)` 形式）も含め、macos / linux / windows の 3 OS で評価と Topology 検証を通す
@@ -189,6 +190,32 @@ fn repo_manifest_discovers_all_ten_standard_chains_without_broken_entries() {
         assert_eq!(spec.phases[0].reborn_exit, Some(75));
         assert_eq!(spec.phases[1].id, second_id);
     }
+
+    // plugins:update の 4 Phase 契約（Claude → Antigravity → Codex → Report）
+    let pu = find_chain(&entries, "plugins:update").expect("plugins:update");
+    assert_eq!(pu.label, "Plugins Update");
+    assert_eq!(pu.slot, "plugins-update");
+    assert!(!pu.detached);
+    let pu_phases: Vec<(&str, &str, &str)> = pu
+        .phases
+        .iter()
+        .map(|p| {
+            (
+                p.id.as_str(),
+                p.label.as_str(),
+                p.cmd.last().map(String::as_str).unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pu_phases,
+        vec![
+            ("claude", "Claude", "plugins-claude"),
+            ("agy", "Antigravity", "plugins-agy"),
+            ("codex", "Codex", "plugins-codex"),
+            ("report", "Report", "plugins-report"),
+        ]
+    );
 
     // session:title の 3 Phase 契約（session_title_watcher の TITLE_CHAIN_ID / TITLE_CHAIN_PHASES と一致）
     let st = find_chain(&entries, "session:title").expect("session:title");

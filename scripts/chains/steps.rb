@@ -615,6 +615,164 @@ module ChainSteps
     run_system(*args)
   end
 
+  # ── plugins:update（Chronista プラグインの Claude / Antigravity / Codex 横断更新） ──
+
+  PLUGINS_MARKETPLACE = 'chronista-plugins'
+  PLUGINS_FALLBACK = %w[chronista-style vantage-point creo-memories team-bucciarati].freeze
+
+  # marketplace.json の `plugins[].name`。読めない・空なら固定 4 件に倒す（calculation）。
+  def plugins_target_names(marketplace_json_text)
+    data = JSON.parse(marketplace_json_text.to_s)
+    names = Array(data.is_a?(Hash) ? data['plugins'] : nil).map { |p| p.is_a?(Hash) ? p['name'] : nil }.compact
+    names.empty? ? PLUGINS_FALLBACK.dup : names
+  rescue JSON::ParserError
+    PLUGINS_FALLBACK.dup
+  end
+
+  # worktree の `local` scope だけが更新される罠を避けるため `--scope user` を明示する。
+  # user scope に入っていない plugin は `update` が失敗するので、marketplace 一覧との共通部分だけを更新する。
+  def plugins_claude_targets(names, installed_versions)
+    names.select { |n| installed_versions.key?(n) }
+  end
+
+  def plugins_claude_update_commands(names)
+    [['claude', 'plugin', 'marketplace', 'update', PLUGINS_MARKETPLACE]] +
+      names.map { |n| ['claude', 'plugin', 'update', '--scope', 'user', "#{n}@#{PLUGINS_MARKETPLACE}"] }
+  end
+
+  def plugins_codex_commands(names)
+    [['codex', 'plugin', 'marketplace', 'upgrade', PLUGINS_MARKETPLACE]] +
+      names.map { |n| ['codex', 'plugin', 'add', "#{n}@#{PLUGINS_MARKETPLACE}"] }
+  end
+
+  def plugins_grok_commands
+    [['grok', 'plugin', 'marketplace', 'upgrade', PLUGINS_MARKETPLACE]]
+  end
+
+  # installed_plugins.json から `@chronista-plugins` の user scope 版数だけを拾う。
+  def plugins_claude_versions(installed)
+    plugins = installed.is_a?(Hash) ? installed['plugins'] : nil
+    return {} unless plugins.is_a?(Hash)
+
+    suffix = "@#{PLUGINS_MARKETPLACE}"
+    plugins.each_with_object({}) do |(key, entries), acc|
+      next unless key.end_with?(suffix)
+
+      user = Array(entries).find { |e| e.is_a?(Hash) && e['scope'] == 'user' }
+      acc[key.delete_suffix(suffix)] = user['version'].to_s if user && user['version']
+    end
+  end
+
+  def plugins_version_key(version)
+    version.to_s.split('.').map { |part| part.to_i }
+  end
+
+  def plugins_latest_version(versions)
+    versions.max_by { |v| plugins_version_key(v) }
+  end
+
+  def format_plugins_report(names, claude, agy, codex)
+    rows = [['Plugin', 'Claude(user)', 'Antigravity', 'Codex']]
+    names.each { |n| rows << [n, claude[n] || '-', agy[n] || '-', codex[n] || '-'] }
+    widths = (0..3).map { |i| rows.map { |r| r[i].length }.max }
+    lines = rows.map { |r| r.each_with_index.map { |c, i| c.ljust(widths[i]) }.join('  ').rstrip }
+    lines << '更新を反映するには、各 agent の新しいセッションを再起動してください。'
+    lines.join("\n") + "\n"
+  end
+
+  def command_available?(name, env = ENV)
+    env['PATH'].to_s.split(File::PATH_SEPARATOR).any? do |dir|
+      path = File.join(dir, name)
+      File.file?(path) && File.executable?(path)
+    end
+  end
+
+  def plugins_marketplace_json_path(home = ENV['HOME'])
+    File.join(home.to_s, '.claude/plugins/marketplaces', PLUGINS_MARKETPLACE, '.claude-plugin/marketplace.json')
+  end
+
+  def plugins_read_targets(home = ENV['HOME'])
+    path = plugins_marketplace_json_path(home)
+    plugins_target_names(File.file?(path) ? File.read(path) : nil)
+  end
+
+  def read_json_file(path)
+    File.file?(path) ? JSON.parse(File.read(path)) : nil
+  rescue JSON::ParserError, SystemCallError
+    nil
+  end
+
+  def plugins_agy_versions(names, home = ENV['HOME'])
+    names.each_with_object({}) do |n, acc|
+      base = File.join(home.to_s, '.gemini/config/plugins', n)
+      manifest = read_json_file(File.join(base, '.claude-plugin/plugin.json')) || read_json_file(File.join(base, 'plugin.json'))
+      acc[n] = manifest['version'].to_s if manifest.is_a?(Hash) && manifest['version']
+    end
+  end
+
+  def plugins_codex_versions(names, home = ENV['HOME'])
+    names.each_with_object({}) do |n, acc|
+      dir = File.join(home.to_s, '.codex/plugins/cache', PLUGINS_MARKETPLACE, n)
+      next unless File.directory?(dir)
+
+      latest = plugins_latest_version(Dir.children(dir).select { |c| File.directory?(File.join(dir, c)) })
+      acc[n] = latest if latest
+    end
+  end
+
+  # 全コマンドを順に試し、失敗があっても残りを続け、失敗件数を返す（action）。
+  def plugins_run_all(cmds)
+    $stdout.sync = true
+    failed = 0
+    cmds.each do |cmd|
+      puts "$ #{cmd.join(' ')}"
+      rc = run_system(*cmd)
+      next if rc == 0
+
+      warn "✗ 失敗 (exit #{rc}): #{cmd.join(' ')}"
+      failed += 1
+    end
+    failed
+  end
+
+  def plugins_step(cli, cmds)
+    unless command_available?(cli)
+      puts "skip: #{cli} CLI が PATH に無い"
+      return 0
+    end
+    plugins_run_all(cmds).zero? ? 0 : 1
+  end
+
+  def cmd_plugins_claude
+    all = plugins_read_targets
+    installed = plugins_claude_versions(read_json_file(File.join(ENV['HOME'].to_s, '.claude/plugins/installed_plugins.json')))
+    targets = plugins_claude_targets(all, installed)
+    (all - targets).each { |n| puts "skip: #{n} は user scope に未インストール" }
+    plugins_step('claude', plugins_claude_update_commands(targets))
+  end
+
+  def cmd_plugins_agy
+    plugins_step('agy', [['agy', 'plugin', 'import', 'claude', '--force']])
+  end
+
+  def cmd_plugins_codex
+    rc = plugins_step('codex', plugins_codex_commands(plugins_read_targets))
+    if command_available?('grok')
+      # grok の subcommand は実機未確認の best-effort。失敗は警告に留め、Phase を落とさない。
+      warn '! grok の更新に失敗（best-effort のため続行）' unless plugins_run_all(plugins_grok_commands).zero?
+    else
+      puts 'skip: grok CLI が PATH に無い'
+    end
+    rc
+  end
+
+  def cmd_plugins_report
+    names = plugins_read_targets
+    claude = plugins_claude_versions(read_json_file(File.join(ENV['HOME'].to_s, '.claude/plugins/installed_plugins.json')))
+    puts format_plugins_report(names, claude, plugins_agy_versions(names), plugins_codex_versions(names))
+    0
+  end
+
   def main(argv)
     case argv.first
     when 'flow-classify' then exit(cmd_flow_classify)
@@ -629,8 +787,12 @@ module ChainSteps
     when 'session-title-collect' then exit(cmd_session_title_collect)
     when 'session-title-infer' then exit(cmd_session_title_infer)
     when 'session-title-apply' then exit(cmd_session_title_apply)
+    when 'plugins-claude' then exit(cmd_plugins_claude)
+    when 'plugins-agy' then exit(cmd_plugins_agy)
+    when 'plugins-codex' then exit(cmd_plugins_codex)
+    when 'plugins-report' then exit(cmd_plugins_report)
     else
-      warn '使い方: ruby scripts/chains/steps.rb <flow-classify|tidy-scan|tidy-apply|dev-gc-dry|dev-gc-collect|sync-ff|sync-lanes-report|cargo-audit|workspace-sanity|session-title-collect|session-title-infer|session-title-apply>'
+      warn '使い方: ruby scripts/chains/steps.rb <flow-classify|tidy-scan|tidy-apply|dev-gc-dry|dev-gc-collect|sync-ff|sync-lanes-report|cargo-audit|workspace-sanity|session-title-collect|session-title-infer|session-title-apply|plugins-claude|plugins-agy|plugins-codex|plugins-report>'
       exit(2)
     end
   end
