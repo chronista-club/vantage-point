@@ -52,7 +52,8 @@ flowchart LR
 - **専用 Tokio スレッドの分離**: `app::boot::TokioThread` が専用 OS スレッド（`vp-tokio-rt`）上で multi-thread Tokio Runtime を所有し、その `Handle` を `AppRuntime` / `WindowRuntime` へ渡す。`crates/vp-app/clippy.toml` による `tokio::spawn` / `tokio::task::spawn` 禁止ルールは GPUI 移行後も維持する。
 - **0ms リアクティブ配信（ポーリング禁止）**: `EventLoopProxy<AppEvent>` は `tao` 非依存となり、`async_channel::unbounded()` を内包する。`VpShell::new` は `cx.spawn` 内で `event_rx.recv().await` を直接待ち受け、到着したバーストを `try_recv()` でまとめて `dispatch_routed_event` へ流し 1 回の `cx.notify()` で再描画する。
 - **再接続の単一所有者**: `SharedDaemonConn` のみが daemon 再接続を所有する。`repos` / `lanes` / `canvas` / `device` / `usage` / `conversation` / `terminal` の各購読ループは自前の再接続ロジックを持たず、`LaneConversation` / `LaneTerminal` の `cmd_tx` は再接続越しに保持する。
-- **会話購読と可視性の契約**: `app::lane_view::keeps_conversation_subscription` の通り、展開中の repo 配下の lane と、折り畳み中 repo であっても active lane であるものは購読を維持し、初回・再接続ともに `conversation_demand_start` を発行する。
+- **会話購読と可視性の契約**: `app::lane_view::keeps_conversation_subscription` の通り、展開中の repo 配下の lane と、折り畳み中 repo であっても active lane であるものは event の購読（`repo/conversation/data/{lane}/event`）を維持する。この購読は受け取るだけで、engine を起こさず、寝かせるのも止めない。
+- **表示中 demand の契約**: engine を起こしておくのは active lane だけ。`app::lane_view::sync_conversation_view` が event 処理の終わりに active lane へ合わせ、その lane の会話 session だけが `repo/conversation/view/{lane}/active` を購読する。順序は event の購読 → view の購読 → `conversation_demand_start`（逆にすると replay が誰にも届かない）で、初回・再接続・lane の切り替えのたびに発行する。詳細は [doc 60](60-vp-app-layout.md) §3。
 - **永続化の所有権**: ウィンドウ矩形・折り畳み状態・active lane 復元カーソル・ウィンドウ個別テーマ上書き（`SessionState.theme`）は引き続き `app::persist::Persist` が単独所有し、GPUI の `observe_window_bounds` / `on_window_should_close` / `Quit` から論理 px ベースの `WindowMetrics` を渡して保存する。
 
 ## 3. `crates/vp-app/src/ui/*` のモジュール責務分割

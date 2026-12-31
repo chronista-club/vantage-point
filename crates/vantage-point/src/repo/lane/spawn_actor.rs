@@ -244,6 +244,11 @@ async fn handle_cmd(
         started.elapsed().as_millis() as u64
     );
 
+    // lane が載る前に開いた window の demand は「lane なし」で空振りしている。
+    topic_router.refire_demand(
+        &crate::repo::topic_router::TopicRouter::conversation_view_topic(&addr.to_string()),
+    );
+
     if let Err(e) = system_event_tx.send(SystemEvent::Lane(Diff::Add { payload: info })) {
         tracing::warn!(
             "Lane spawn actor: SystemEvent publish 失敗 addr={} err={}",
@@ -329,6 +334,35 @@ mod tests {
             .await
             .expect("actor は Sender drop で 1s 以内に正常終了するはず")
             .expect("actor task は panic せず終了するはず");
+    }
+
+    /// 記録のある sub は repo の起動後に載る。先に開いていた window の demand は、その時に届ける。
+    #[tokio::test]
+    async fn a_lane_already_in_view_is_demanded_once_it_is_registered() {
+        use crate::lane::session_registry::{SessionMode, set_root_mode};
+        use crate::repo::topic_router::TopicRouter;
+        let _state = crate::test_env::state_dir_async().await;
+        set_root_mode("proj", "feat", "claude", SessionMode::Gui).unwrap();
+        let router = Arc::new(TopicRouter::new());
+        let view = TopicRouter::conversation_view_topic("proj/lane/feat");
+        let (_, _rx) = router.subscribe(&view).await;
+        let pool = Arc::new(RwLock::new(LanePool::new()));
+        let (demanded, mut demands) = tokio::sync::mpsc::unbounded_channel();
+        let known = pool.clone();
+        router.register_demand("repo/conversation/view/+/active", move |topic, _| {
+            let _ = demanded.send((topic, known.try_read().is_ok_and(|p| p.count() == 1)));
+        });
+        let (tx, _events) = tokio::sync::broadcast::channel::<SystemEvent>(8);
+        let cmd = LaneCmd::SpawnLane {
+            repo_id: "proj".into(),
+            name: "feat".into(),
+            cwd: "/nonexistent".into(),
+            agent: "claude".into(),
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        let shutdown = CancellationToken::new();
+        handle_cmd(cmd, pool, tx, Default::default(), router, slots, shutdown).await;
+        assert_eq!(demands.try_recv().unwrap(), (view, true));
     }
 
     #[tokio::test]

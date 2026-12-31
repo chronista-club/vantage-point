@@ -14,12 +14,58 @@ struct ChatEngineSpawnError {
     error: anyhow::Error,
 }
 
-static IDLE_TEARDOWN_AFTER_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// 0 = 未初期化（最初の読み取りで settings.kdl から入れる）。
+#[cfg(not(test))]
+static IDLE_TEARDOWN_AFTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// 値を変える test が並列の test の判定を動かさないよう、test では thread ごとに持つ（`SettingsFile` の test 用と同じ）。
+#[cfg(test)]
+thread_local! {
+    static IDLE_TEARDOWN_AFTER_MS: &'static std::sync::atomic::AtomicU64 =
+        Box::leak(Box::new(std::sync::atomic::AtomicU64::new(0)));
+}
+
+fn idle_teardown_cell() -> &'static std::sync::atomic::AtomicU64 {
+    #[cfg(not(test))]
+    return &IDLE_TEARDOWN_AFTER_MS;
+    #[cfg(test)]
+    return IDLE_TEARDOWN_AFTER_MS.with(|cell| *cell);
+}
+
+fn idle_minutes_to_ms(minutes: u64) -> u64 {
+    minutes.max(1).saturating_mul(60_000)
+}
 
 fn idle_teardown_after_ms() -> u64 {
-    *IDLE_TEARDOWN_AFTER_MS.get_or_init(|| {
-        crate::settings_file::SettingsFile::load().idle_timeout_minutes_effective() * 60_000
+    load_or_init_idle_ms(idle_teardown_cell(), || {
+        crate::settings_file::SettingsFile::load().idle_timeout_minutes_effective()
     })
+}
+
+/// 読み込み中に [`set_idle_teardown_after_minutes`] が入れた値を、古い file の値で上書きしない。
+fn load_or_init_idle_ms(
+    cell: &std::sync::atomic::AtomicU64,
+    load_minutes: impl FnOnce() -> u64,
+) -> u64 {
+    use std::sync::atomic::Ordering;
+    match cell.load(Ordering::Relaxed) {
+        0 => {
+            let loaded = idle_minutes_to_ms(load_minutes());
+            match cell.compare_exchange(0, loaded, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => loaded,
+                Err(newer) => newer,
+            }
+        }
+        ms => ms,
+    }
+}
+
+/// 設定の保存に合わせて呼ぶ。次の判定から効く（daemon の再起動は要らない）。
+pub fn set_idle_teardown_after_minutes(minutes: u64) {
+    idle_teardown_cell().store(
+        idle_minutes_to_ms(minutes),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// settings.kdl を読み直さず必ず [`idle_teardown_after_ms`] から導く（GUI 表示と teardown 判定の値をずらさない）。
@@ -29,6 +75,8 @@ pub fn idle_teardown_after_minutes() -> u64 {
 
 #[derive(Default)]
 pub struct LanePool {
+    #[cfg(test)]
+    pub(crate) claude_cli_for_test: Option<String>,
     conversation_progress: std::sync::Arc<crate::conversation::progress::ConversationProgressStore>,
     lanes: HashMap<LaneAddress, LaneInfo>,
     /// `Mutex` で包むのは PtySlot が Sync でないため（pool は `Arc<RwLock<_>>` で thread 間共有される）。
@@ -656,6 +704,26 @@ impl LanePool {
             ChatHost::Grok(host) => Ok(host.config_handle()),
             _ => Err(format!("session {session} は grok ではありません")),
         }
+    }
+
+    /// `None` は host の既定の探し方。test は本物の CLI の代わりを差し込む。
+    fn claude_cli_path(&self) -> Option<String> {
+        #[cfg(test)]
+        return self.claude_cli_for_test.clone();
+        #[cfg(not(test))]
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_activity_for_test(
+        &self,
+        addr: &LaneAddress,
+        session: SessionKey,
+        ms: u64,
+    ) {
+        self.chat_engines[addr][&session]
+            .last_event_at
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn session_activity(&self, addr: &LaneAddress) -> HashMap<SessionKey, u64> {
@@ -1608,7 +1676,7 @@ impl LanePool {
                             resume_session_id: resume,
                             settings,
                             permission_mode: resolved.permission_mode.clone(),
-                            claude_cli_path: None,
+                            claude_cli_path: self.claude_cli_path(),
                         },
                         Some(std::sync::Arc::clone(&self.claude_catalog)),
                         self.projection_notify.clone(),
@@ -1648,9 +1716,7 @@ impl LanePool {
             }),
             _ => None,
         };
-        // turn_active の初期値は true（false だと最初の event 前の窓で idle teardown 対象になる）。
-        let last_event_at = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let turn_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (last_event_at, turn_active) = crate::conversation::engine::fresh_activity();
         let history_recovery = match &host {
             ChatHost::Codex(host) => Some(host.history_recovery()),
             _ => None,
@@ -1776,6 +1842,8 @@ impl LanePool {
     ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>> + Send + 'static>
     {
         let slot = self.chat_slot(addr, Some(session))?;
+        // 待たせていた発話の開始などで turn が始まる。host が覚えるのは future が動いてからなので、それまでを猶予で守る。
+        slot.touch();
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
                 Ok(host.codex_input(thread, action))
@@ -1869,6 +1937,7 @@ impl LanePool {
         if let Some(watcher) = self.title_watchers.get(&(addr.clone(), resolved.key)) {
             watcher.record_user_prompt(prompt);
         }
+        slot.touch();
         match &slot.host {
             crate::conversation::engine::ChatHost::Codex(host) => {
                 anyhow::ensure!(
@@ -1958,6 +2027,7 @@ impl LanePool {
         let slot = self
             .chat_slot(addr, session)
             .map_err(|e| anyhow::anyhow!("{e} — 応答先が無い"))?;
+        slot.touch();
         // 回答が届かなかった時は、自分が立てた turn_active だけ下ろす（立てたままだと engine が居座る）。
         let was_active = slot
             .turn_active
@@ -2013,11 +2083,17 @@ impl LanePool {
             .iter()
             .filter(|(_, slot)| {
                 // 活動時刻だけで判定すると無音の長い tool 実行中の engine を殺すので turn を先に見る。
-                if slot.turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                if slot.turn_active.load(std::sync::atomic::Ordering::Relaxed)
+                    || slot.host.is_busy()
+                {
                     return false;
                 }
                 // 背景の shell は turn の外で無音のまま走る。engine を落とすと結果を受け取る相手が居なくなる。
                 if slot.host.has_background_shell() {
+                    return false;
+                }
+                // turn の終わりや replay は turn_active を下ろすので、残っている質問は host に直接訊く。
+                if slot.host.awaits_answer() {
                     return false;
                 }
                 // 活動未観測（0）はまだ暇と決めない（u64 の 0 を「大昔」に化けさせない）。
@@ -3724,6 +3800,24 @@ mod tests {
         assert!(slot.last_output_at_ms().is_some());
     }
 
+    #[test]
+    fn idle_timeout_follows_the_settings_without_a_restart() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        assert_eq!(idle_teardown_after_minutes(), 15, "未設定の既定");
+        set_idle_teardown_after_minutes(3);
+        assert_eq!(idle_teardown_after_ms(), 3 * 60_000);
+        set_idle_teardown_after_minutes(0);
+        assert_eq!(idle_teardown_after_minutes(), 1, "0 を無効化と読ませない");
+        set_idle_teardown_after_minutes(15);
+
+        let cell = AtomicU64::new(0);
+        let ms = load_or_init_idle_ms(&cell, || {
+            cell.store(idle_minutes_to_ms(7), Ordering::Relaxed);
+            15
+        });
+        assert_eq!(ms, 7 * 60_000, "読み込み中に保存された値が勝つ");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn drop_idle_chat_engines_spares_busy_and_fresh() {
@@ -3809,6 +3903,110 @@ mod tests {
             pool.drop_idle_chat_engines(&addr, now).is_empty(),
             "投入直後の engine は活動時刻が古くても落とさない"
         );
+    }
+
+    #[tokio::test]
+    async fn a_replayed_acp_engine_sleeps_only_when_its_turn_is_over() {
+        use crate::conversation::acp_host::testing::{FakeAgent, Script};
+        use std::sync::atomic::Ordering;
+        let _state = crate::test_env::state_dir_async().await;
+        for prompting in [false, true] {
+            let addr = LaneAddress::root("vp");
+            let mut pool = LanePool::new();
+            insert_chat_lane(&mut pool, &addr);
+            let (agent, connector) = FakeAgent::new(Script::default());
+            let host = crate::conversation::AcpAgentHost::spawn_with(
+                crate::conversation::AcpHostConfig {
+                    engine: crate::conversation::AcpEngine::Agy,
+                    cwd: std::env::temp_dir().to_string_lossy().to_string(),
+                    repo: addr.repo.clone(),
+                    lane: "fake-engine".into(),
+                    lane_label: "fake-engine".into(),
+                    session_key: 1,
+                    session_id: None,
+                    config_intent: Vec::new(),
+                    additional_directories: Vec::new(),
+                },
+                connector,
+            )
+            .expect("偽の agy");
+            let router = std::sync::Arc::new(crate::repo::topic_router::TopicRouter::new());
+            let (_id, mut events) = router
+                .subscribe("repo/conversation/data/vp~lane~lead/event")
+                .await;
+            let (last_event_at, turn_active) = crate::conversation::engine::fresh_activity();
+            let pump = crate::repo::conversation_pump::spawn_recovering_conversation_pump(
+                addr.canonical(),
+                1,
+                host.subscribe(),
+                router,
+                None,
+                last_event_at.clone(),
+                turn_active.clone(),
+                None,
+                host.take_replay_port(),
+            );
+            pool.insert_chat_engine_for_test(
+                &addr,
+                1,
+                crate::conversation::ChatEngineSlot {
+                    host: crate::conversation::ChatHost::Agy(host),
+                    pump,
+                    last_event_at: last_event_at.clone(),
+                    turn_active: turn_active.clone(),
+                },
+            );
+            if prompting {
+                pool.submit_chat(&addr, Some(1), "hello", &[])
+                    .await
+                    .unwrap();
+                agent.wait_for("session/prompt").await;
+            } else {
+                // 前の turn の終わりを見落とした pump も、replay の控えに合わせる。
+                turn_active.store(true, Ordering::Relaxed);
+            }
+            pool.request_acp_replay(&addr, 1).unwrap();
+            let in_flight = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let (_, message) = events.recv().await.expect("router");
+                    if let crate::protocol::RepoMessage::ConversationEvent {
+                        event: crate::conversation::ConversationEvent::ReplayEnd { in_flight },
+                        ..
+                    } = message
+                    {
+                        return in_flight;
+                    }
+                }
+            })
+            .await
+            .expect("ReplayEnd");
+            assert_eq!(in_flight, prompting);
+            // turn の状態は、列を配り終えた後に合わせる。
+            let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while turn_active.load(Ordering::Relaxed) != prompting {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            });
+            settled.await.expect("turn の状態が控えに揃わない");
+            let last = last_event_at.load(Ordering::Relaxed);
+            assert!(last > 0);
+            let idle = idle_teardown_after_ms();
+            assert!(
+                pool.drop_idle_chat_engines(&addr, last + idle - 1)
+                    .is_empty()
+            );
+            assert_eq!(
+                pool.drop_idle_chat_engines(&addr, last + idle),
+                if prompting { vec![] } else { vec![1] },
+                "prompting={prompting}"
+            );
+            if prompting {
+                // replay の途中で来た発話は、pump が古い控えで「turn なし」に戻すことがある。
+                turn_active.store(false, Ordering::Relaxed);
+                assert!(pool.drop_idle_chat_engines(&addr, u64::MAX).is_empty());
+            }
+        }
     }
 
     #[tokio::test]

@@ -1242,6 +1242,10 @@ impl VpShell {
             self.sync_inspector_active_lane(cx);
         } else if plan.clear_active_lane {
             self.ui.sidebar_state.active_lane_address = None;
+            crate::app::lane_view::sync_conversation_view(
+                &self.ui.sidebar_state,
+                &self.ui.sessions.conversation_sessions,
+            );
             self.sync_rrail_subscriptions();
             self.sync_inspector_active_lane(cx);
         }

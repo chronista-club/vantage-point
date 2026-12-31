@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use tokio::sync::{RwLock, mpsc};
 
@@ -23,6 +23,7 @@ pub struct TopicRouter {
     next_id: AtomicU64,
     demands: Mutex<Vec<DemandHook>>,
     demand_counts: Mutex<HashMap<String, usize>>,
+    demand_hooks: Once,
 }
 
 struct TopicSubscription {
@@ -32,10 +33,14 @@ struct TopicSubscription {
     tx: mpsc::Sender<(String, RepoMessage)>,
 }
 
-/// subscribe が先なら placeholder を作り、repo 起動が後から同じ entry を引き継ぐ。
-/// これが無いと boot 窓の購読者に実 router の broadcast が永遠に届かない。
+/// repo ごとの router。購読と repo の起動はどちらが先でもよく、必ず [`shared_router`] で取る。
 pub(crate) type CanvasRouters =
     std::sync::Arc<RwLock<std::collections::HashMap<String, Arc<TopicRouter>>>>;
+
+pub(crate) async fn shared_router(routers: &CanvasRouters, key: &str) -> Arc<TopicRouter> {
+    let mut routers = routers.write().await;
+    routers.entry(key.to_string()).or_default().clone()
+}
 
 impl TopicRouter {
     pub fn new() -> Self {
@@ -46,6 +51,7 @@ impl TopicRouter {
             next_id: AtomicU64::new(0),
             demands: Mutex::new(Vec::new()),
             demand_counts: Mutex::new(HashMap::new()),
+            demand_hooks: Once::new(),
         }
     }
 
@@ -70,6 +76,15 @@ impl TopicRouter {
 
     fn terminal_lane_key(lane: &str) -> String {
         lane.replace('/', "~")
+    }
+
+    /// Main Area に出している lane が購読する topic。流れる message は無く、購読者数だけを
+    /// 「見られているか」として読む。会話の event の購読（sidebar も張る）とは別に数える。
+    pub(crate) fn conversation_view_topic(lane: &str) -> String {
+        format!(
+            "repo/conversation/view/{}/active",
+            Self::terminal_lane_key(lane)
+        )
     }
 
     fn message_to_topic(msg: &RepoMessage) -> String {
@@ -155,6 +170,12 @@ impl TopicRouter {
         }
     }
 
+    /// demand hook を 1 回だけ登録する。戻った時には、別の task が登録していても必ず終わっている
+    /// （登録の途中で購読すると、その demand は誰にも届かない）。
+    pub(crate) fn init_demand_hooks(&self, register: impl FnOnce()) {
+        self.demand_hooks.call_once(register);
+    }
+
     pub fn register_demand<F>(&self, pattern: &str, cb: F)
     where
         F: Fn(String, bool) + Send + Sync + 'static,
@@ -201,6 +222,10 @@ impl TopicRouter {
                 counts.remove(topic);
             }
         }
+        self.call_demand_hooks(topic, added);
+    }
+
+    fn call_demand_hooks(&self, topic: &str, added: bool) {
         let to_call: Vec<DemandCallback> = {
             let demands = self.demands.lock().unwrap();
             let path = TopicPath::parse(topic);
@@ -215,29 +240,19 @@ impl TopicRouter {
         }
     }
 
-    /// repo control channel 不在中の demand_start は reverse-route で捨てられるので、再接続時に撃ち直す。
+    /// repo や lane がまだ無い間に撃った demand は届かず、購読は張られたままなので次の契機も来ない。
+    /// 受け手が揃った時に撃ち直す。
     pub fn refire_active_demands(&self) {
-        let active: Vec<String> = {
-            let counts = self.demand_counts.lock().unwrap();
-            counts
-                .iter()
-                .filter(|(_, c)| **c > 0)
-                .map(|(t, _)| t.clone())
-                .collect()
-        };
+        let active: Vec<String> = self.demand_counts.lock().unwrap().keys().cloned().collect();
         for topic in active {
-            let to_call: Vec<DemandCallback> = {
-                let demands = self.demands.lock().unwrap();
-                let path = TopicPath::parse(&topic);
-                demands
-                    .iter()
-                    .filter(|h| path.matches(&h.pattern))
-                    .map(|h| h.cb.clone())
-                    .collect()
-            };
-            for cb in to_call {
-                cb(topic.clone(), true);
-            }
+            self.call_demand_hooks(&topic, true);
+        }
+    }
+
+    /// [`Self::refire_active_demands`] の 1 topic 分。
+    pub(crate) fn refire_demand(&self, topic: &str) {
+        if self.demand_active(topic) {
+            self.call_demand_hooks(topic, true);
         }
     }
 
@@ -256,6 +271,35 @@ impl Default for TopicRouter {
 mod tests {
     use super::*;
     use crate::protocol::{Content, RepoMessage};
+
+    #[test]
+    fn nobody_gets_past_the_demand_hooks_while_they_are_being_registered() {
+        let router = TopicRouter::new();
+        let (entered, registering) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (passed, second) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let router = &router;
+            scope.spawn(move || {
+                router.init_demand_hooks(|| {
+                    entered.send(()).unwrap();
+                    finished.recv().unwrap();
+                });
+            });
+            registering.recv().unwrap();
+            scope.spawn(move || {
+                router.init_demand_hooks(|| panic!("2 度目の登録"));
+                passed.send(()).unwrap();
+            });
+            let quiet = std::time::Duration::from_millis(200);
+            assert!(
+                second.recv_timeout(quiet).is_err(),
+                "登録の途中で先へ進んだ"
+            );
+            finish.send(()).unwrap();
+            second.recv().unwrap();
+        });
+    }
 
     #[test]
     fn editor_command_topic_is_under_board_and_not_retained() {

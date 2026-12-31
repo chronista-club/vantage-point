@@ -619,4 +619,5 @@ pub(crate) fn dispatch_window_event(
     {
         tray.apply_prefs(prefs, boot.app().usage.borrow().as_ref());
     }
+    lane_view::sync_conversation_view(&ui.sidebar_state, &ui.sessions.conversation_sessions);
 }

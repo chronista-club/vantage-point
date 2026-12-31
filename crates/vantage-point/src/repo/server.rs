@@ -76,8 +76,8 @@ pub(crate) async fn start_repo(
     node_lanes: Option<NodeLaneView>,
     vpdb: Option<crate::db::SharedVpDb>,
     lane_change_tx: Option<tokio::sync::broadcast::Sender<String>>,
-    // 先行 subscribe の placeholder router。demand hook は生成時に登録済みなので二重登録しない。
-    adopted_router: Option<Arc<TopicRouter>>,
+    // 先に来た購読者がいれば、もう購読が張られている。
+    topic_router: Arc<TopicRouter>,
 ) -> Result<Arc<RepoState>> {
     let config_for_init = crate::config::Config::load().unwrap_or_default();
 
@@ -91,7 +91,6 @@ pub(crate) async fn start_repo(
 
     let actor_registry = Arc::new(RwLock::new(crate::capability::ActorRegistry::new()));
 
-    let topic_router = adopted_router.unwrap_or_else(|| Arc::new(TopicRouter::new()));
     {
         let router_clone = topic_router.clone();
         let mut hub_rx = hub.subscribe();
@@ -222,7 +221,7 @@ pub(crate) async fn start_repo(
             );
         }
 
-        // 養子縁組した router では demand の 0→1 edge が来ないので、level 読みの reconcile が要る。
+        // 先に来た購読者の demand の 0→1 edge はもう過ぎているので、level 読みの reconcile が要る。
         // repo 名は `state.repo_name` を使う（`subs_repo_id` は dir 名で登録名と異なり得る）。
         let lead_addr = super::lane::LaneAddress::root(&state.repo_name);
         super::lane::reconcile::reconcile_lane(
@@ -295,7 +294,7 @@ pub(crate) async fn start_repo(
     Ok(state)
 }
 
-/// demand hook は購読が切れた瞬間に 1 回しか撃たれず、その時点で暇でなかった engine は永久に落ちない。
+/// demand hook は表示の購読が切れた瞬間に 1 回しか撃たれず、その時点で暇でなかった engine は永久に落ちない。
 /// その時間差を定期 sweep で埋める。
 async fn spawn_idle_engine_sweep(state: Arc<RepoState>, shutdown: CancellationToken) -> Result<()> {
     let registry = state.actor_registry.clone();
@@ -311,36 +310,10 @@ async fn spawn_idle_engine_sweep(state: Arc<RepoState>, shutdown: CancellationTo
                     return;
                 }
             }
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let candidates: Vec<crate::repo::lane::LaneAddress> = {
-                let pool = state.lane_pool.read().await;
-                pool.lanes_with_chat_engines()
-                    .into_iter()
-                    .filter(|addr| {
-                        let topic = format!(
-                            "repo/conversation/data/{}/event",
-                            addr.to_string().replace('/', "~")
-                        );
-                        !state.topic_router.demand_active(&topic)
-                    })
-                    .collect()
-            };
-            for addr in candidates {
-                let dropped = {
-                    let mut pool = state.lane_pool.write().await;
-                    pool.drop_idle_chat_engines(&addr, now_ms)
-                };
-                if dropped.is_empty() {
-                    continue;
-                }
-                tracing::info!(
-                    "idle chat engine を寝かせた（sweep: 購読なし・turn なし・{}分無活動）: lane={addr} sessions={dropped:?}",
-                    crate::repo::lane::idle_teardown_after_minutes(),
-                );
-                crate::repo::lane::lifecycle::emit_lane_update(&state, &addr).await;
+            let now_ms = crate::conversation::engine::now_ms();
+            let lanes = state.lane_pool.read().await.lanes_with_chat_engines();
+            for addr in lanes {
+                crate::repo::conversation_replay::sleep_idle_engines(&state, &addr, now_ms).await;
             }
         }
     };
@@ -566,7 +539,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
 
     // 以下は DaemonState より先に作り、repo 側と daemon 側の両方へ同じ実体を配る（分裂すると到達不能）。
     let (lane_change_tx, _) = tokio::sync::broadcast::channel::<String>(64);
-    // repo 起動が先行 subscribe の placeholder を養子縁組できるよう、両方より先に作る。
+    // repo の起動と gui の購読が同じ router を使えるよう、両方より先に作る。
     let canvas_routers: super::topic_router::CanvasRouters = Default::default();
     let control_channels: crate::daemon::server::ControlChannels =
         std::sync::Arc::new(super::repo_registry::RepoRuntimes::for_daemon(

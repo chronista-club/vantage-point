@@ -112,6 +112,39 @@ impl WindowRuntime {
     pub(crate) fn app(&self) -> &AppRuntime {
         &self.app
     }
+
+    /// daemon にも tray にもつながない window。
+    #[cfg(test)]
+    pub(crate) fn offline_for_test() -> Self {
+        let (event_tx, _) = async_channel::unbounded();
+        let tokio = TokioThread::spawn().expect("tokio thread");
+        let nowhere = std::path::Path::new("/nonexistent");
+        let window_id = WindowId(1);
+        Self {
+            window_id,
+            proxy: EventLoopProxy::from_sender(event_tx.clone(), Some(window_id)),
+            fleet_feedback_tx: tokio::sync::watch::channel(serde_json::Value::Null).0,
+            actions_persist_tx: tokio::sync::watch::channel(None).0,
+            settings_rpc_tx: tokio::sync::mpsc::unbounded_channel().0,
+            instance_index: 0,
+            app: Rc::new(AppRuntime {
+                menu_ids: crate::menu::MenuIds::new(),
+                tray: None,
+                usage: Default::default(),
+                auth_in_flight: Default::default(),
+                app_proxy: EventLoopProxy::from_sender(event_tx.clone(), None),
+                event_tx,
+                usage_refresh_tx: tokio::sync::watch::channel(0).0,
+                daemon_conn: SharedDaemonConn::disconnected_for_test(),
+                rt_handle: tokio.handle.clone(),
+                midi_pins: crate::midi_pins::MidiPins::load_in(nowhere).into(),
+                _tokio: tokio,
+                _log: crate::log_init::LogInitResult {
+                    log_dir: nowhere.into(),
+                },
+            }),
+        }
+    }
 }
 
 impl std::ops::Deref for WindowRuntime {

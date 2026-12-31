@@ -273,7 +273,7 @@ server は既に **「どの pane が存在すべきか」を知っている** �
 
 1. **demand は edge でなく level で読む** — `TopicRouter::demand_active(topic)`（購読者数の
    直読）。計上（`demand_counts`）は hook の有無に依らない常時計上に変更 —
-   router 養子縁組の boot 窓（hook 登録前に subscribe が立つ）で計上が抜けないため。
+   router 共有の boot 窓（hook 登録前に subscribe が立つ）で計上が抜けないため。
    restart の `had_pump`（「pump 残留 = 購読者が居た証跡」の間接推論）はこれで消えた。
    start / stop の hook は**同じ reconcile の契機**になった（嘘の edge が届いても level が勝つ）。
 2. **pump の identity = 張った先の slot の pid**（`TerminalPump.slot_pid`）。「差し替わったか」を
