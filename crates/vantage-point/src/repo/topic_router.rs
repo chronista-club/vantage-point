@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 use tokio::sync::{RwLock, mpsc};
 
@@ -23,7 +23,7 @@ pub struct TopicRouter {
     next_id: AtomicU64,
     demands: Mutex<Vec<DemandHook>>,
     demand_counts: Mutex<HashMap<String, usize>>,
-    demand_hooks_claimed: AtomicBool,
+    demand_hooks: Once,
 }
 
 struct TopicSubscription {
@@ -51,7 +51,7 @@ impl TopicRouter {
             next_id: AtomicU64::new(0),
             demands: Mutex::new(Vec::new()),
             demand_counts: Mutex::new(HashMap::new()),
-            demand_hooks_claimed: AtomicBool::new(false),
+            demand_hooks: Once::new(),
         }
     }
 
@@ -170,9 +170,10 @@ impl TopicRouter {
         }
     }
 
-    /// demand hook を登録する役を 1 回だけ引き受ける（router は購読と repo の起動のどちらからも作られる）。
-    pub(crate) fn claim_demand_hooks(&self) -> bool {
-        !self.demand_hooks_claimed.swap(true, Ordering::Relaxed)
+    /// demand hook を 1 回だけ登録する。戻った時には、別の task が登録していても必ず終わっている
+    /// （登録の途中で購読すると、その demand は誰にも届かない）。
+    pub(crate) fn init_demand_hooks(&self, register: impl FnOnce()) {
+        self.demand_hooks.call_once(register);
     }
 
     pub fn register_demand<F>(&self, pattern: &str, cb: F)
@@ -270,6 +271,35 @@ impl Default for TopicRouter {
 mod tests {
     use super::*;
     use crate::protocol::{Content, RepoMessage};
+
+    #[test]
+    fn nobody_gets_past_the_demand_hooks_while_they_are_being_registered() {
+        let router = TopicRouter::new();
+        let (entered, registering) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (passed, second) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let router = &router;
+            scope.spawn(move || {
+                router.init_demand_hooks(|| {
+                    entered.send(()).unwrap();
+                    finished.recv().unwrap();
+                });
+            });
+            registering.recv().unwrap();
+            scope.spawn(move || {
+                router.init_demand_hooks(|| panic!("2 度目の登録"));
+                passed.send(()).unwrap();
+            });
+            let quiet = std::time::Duration::from_millis(200);
+            assert!(
+                second.recv_timeout(quiet).is_err(),
+                "登録の途中で先へ進んだ"
+            );
+            finish.send(()).unwrap();
+            second.recv().unwrap();
+        });
+    }
 
     #[test]
     fn editor_command_topic_is_under_board_and_not_retained() {

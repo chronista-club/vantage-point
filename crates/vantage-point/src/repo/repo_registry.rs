@@ -68,7 +68,7 @@ impl RepoRuntimes {
             self.node_lanes.clone(),
             self.daemon_db.clone(),
             self.lane_change_tx.clone(),
-            router.clone(),
+            router,
         )
         .await
         {
@@ -94,21 +94,15 @@ impl RepoRuntimes {
             super::server::shutdown_repo(&state).await;
             anyhow::bail!("起動中に daemon の shutdown が始まったため巻き戻した (key={key})");
         }
-        guard.insert(key.clone(), RepoRuntime { state, shutdown });
-        drop(guard);
-
-        // 起動の間に張られた購読の demand は「未起動」で捨てられている。
-        router.refire_active_demands();
+        publish(guard, key, RepoRuntime { state, shutdown });
         Ok(true)
     }
 
     #[cfg(test)]
-    pub(crate) async fn insert_for_test(&self, key: &str, state: Arc<super::state::RepoState>) {
+    pub(crate) async fn publish_for_test(&self, key: &str, state: Arc<super::state::RepoState>) {
         let shutdown = CancellationToken::new();
-        self.inner
-            .write()
-            .await
-            .insert(key.to_string(), RepoRuntime { state, shutdown });
+        let runtime = RepoRuntime { state, shutdown };
+        publish(self.inner.write().await, key.to_string(), runtime);
     }
 
     /// その repo の router。gui の購読と repo の起動はどちらが先でも同じ個体を使う
@@ -168,6 +162,18 @@ impl RepoRuntimes {
             .await
             .map_err(|e| format!("repo dispatch 失敗 (key={}): {}", path_key, e))
     }
+}
+
+/// repo を引けるようにしてから、起動の間に張られた購読の demand を撃ち直す（それまでの分は「未起動」で捨てられている）。
+fn publish(
+    mut runtimes: tokio::sync::RwLockWriteGuard<'_, HashMap<String, RepoRuntime>>,
+    key: String,
+    runtime: RepoRuntime,
+) {
+    let router = runtime.state.topic_router.clone();
+    runtimes.insert(key, runtime);
+    drop(runtimes);
+    router.refire_active_demands();
 }
 
 #[cfg(test)]

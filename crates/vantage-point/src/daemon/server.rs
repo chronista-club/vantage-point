@@ -1233,10 +1233,10 @@ async fn canvas_router_for(
     path_key: &str,
 ) -> Arc<crate::repo::topic_router::TopicRouter> {
     let router = crate::repo::topic_router::shared_router(canvas_routers, path_key).await;
-    if router.claim_demand_hooks() {
+    router.init_demand_hooks(|| {
         register_terminal_demand(&router, control_channels.clone(), path_key.to_string());
         register_conversation_demand(&router, control_channels.clone(), path_key.to_string());
-    }
+    });
     router
 }
 
@@ -3764,54 +3764,85 @@ mod tests {
         assert!(routers.values().any(|router| router.demand_active(topic)));
     }
 
-    /// sidebar は全 lane の event を購読する。それで engine を起こすと、見ていない lane の数だけ常駐する。
-    #[tokio::test]
-    async fn only_the_view_subscription_demands_a_replay() {
-        use crate::conversation::ConversationEvent;
-        use crate::protocol::RepoMessage;
-        let isolated = crate::test_env::state_dir_async().await;
+    /// 見せる会話はあるが CLI は起こせない lane と、まだ起動していない repo。
+    async fn repo_about_to_start(
+        name: &str,
+        dir: &std::path::Path,
+    ) -> (
+        ControlChannels,
+        crate::repo::topic_router::CanvasRouters,
+        Arc<crate::repo::state::RepoState>,
+    ) {
         let state = crate::repo::state::build_test_app_state().await;
         let mode = crate::lane::session_registry::SessionMode::Gui;
-        let addr = crate::repo::state::insert_test_lane(&state, "view-demand", mode).await;
+        let addr = crate::repo::state::insert_test_lane(&state, name, mode).await;
         {
-            // 本物の CLI を起こさない。
             let mut pool = state.lane_pool.write().await;
             let mut lane = pool.get(&addr).unwrap().clone();
-            lane.cwd = isolated.path().join("absent").to_string_lossy().into();
+            lane.cwd = dir.join("absent").to_string_lossy().into();
             pool.insert(lane);
         }
-        let runtimes: ControlChannels = Arc::new(crate::repo::repo_registry::RepoRuntimes::new());
         let routers: crate::repo::topic_router::CanvasRouters = Default::default();
         let shared = state.topic_router.clone();
-        routers
-            .write()
-            .await
-            .insert("/w/view-demand".into(), shared);
-        runtimes.insert_for_test("/w/view-demand", state).await;
-        let router = canvas_router_for(&routers, &runtimes, "/w/view-demand").await;
+        routers.write().await.insert(format!("/w/{name}"), shared);
+        let runtimes = Arc::new(crate::repo::repo_registry::RepoRuntimes::new());
+        (runtimes, routers, state)
+    }
 
-        let (_, mut events) = router
-            .subscribe("repo/conversation/data/view-demand~lane~lead/event")
-            .await;
+    type Events = tokio::sync::mpsc::Receiver<(String, crate::protocol::RepoMessage)>;
+
+    async fn assert_no_event(events: &mut Events, why: &str) {
         let quiet = std::time::Duration::from_millis(300);
-        assert!(
-            tokio::time::timeout(quiet, events.recv()).await.is_err(),
-            "event の購読だけでは demand を出さない"
-        );
-        let (_, _view) = router
-            .subscribe("repo/conversation/view/view-demand~lane~lead/active")
-            .await;
-        let (_, first) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        let event = tokio::time::timeout(quiet, events.recv()).await;
+        assert!(event.is_err(), "{why}");
+    }
+
+    async fn assert_replay_starts(events: &mut Events) {
+        let limit = std::time::Duration::from_secs(5);
+        let (_, first) = tokio::time::timeout(limit, events.recv())
             .await
             .expect("replay が届かない")
             .unwrap();
         assert!(matches!(
             first,
-            RepoMessage::ConversationEvent {
-                event: ConversationEvent::ReplayStart,
+            crate::protocol::RepoMessage::ConversationEvent {
+                event: crate::conversation::ConversationEvent::ReplayStart,
                 ..
             }
         ));
+    }
+
+    /// sidebar は全 lane の event を購読する。それで engine を起こすと、見ていない lane の数だけ常駐する。
+    #[tokio::test]
+    async fn only_the_view_subscription_demands_a_replay() {
+        let isolated = crate::test_env::state_dir_async().await;
+        let (runtimes, routers, state) = repo_about_to_start("demand", isolated.path()).await;
+        runtimes.publish_for_test("/w/demand", state).await;
+        let router = canvas_router_for(&routers, &runtimes, "/w/demand").await;
+        let (_, mut events) = router
+            .subscribe("repo/conversation/data/demand~lane~lead/event")
+            .await;
+        assert_no_event(&mut events, "event の購読だけでは demand を出さない").await;
+        let (_, _view) = router
+            .subscribe("repo/conversation/view/demand~lane~lead/active")
+            .await;
+        assert_replay_starts(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn a_window_opened_before_the_repo_started_gets_its_replay() {
+        let isolated = crate::test_env::state_dir_async().await;
+        let (runtimes, routers, state) = repo_about_to_start("early", isolated.path()).await;
+        let router = canvas_router_for(&routers, &runtimes, "/w/early").await;
+        let (_, mut events) = router
+            .subscribe("repo/conversation/data/early~lane~lead/event")
+            .await;
+        let (_, _view) = router
+            .subscribe("repo/conversation/view/early~lane~lead/active")
+            .await;
+        assert_no_event(&mut events, "まだ起動していない").await;
+        runtimes.publish_for_test("/w/early", state).await;
+        assert_replay_starts(&mut events).await;
     }
 
     #[test]

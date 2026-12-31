@@ -251,7 +251,7 @@ CI は `cargo clippy --workspace --all-targets -- -D warnings`。**`AppState` �
 | **共有実体**（最重要） | 組み立てに渡した cache を**非初期値へ変更**し、HTTP が同じ値を返す。ACTIONS は items と rev、hub は status / nodes / auth、update は available と version、presence は代表例。`Arc` 同一性の比較は補助 |
 | **停止 signal** | 組み立て口に渡した token が HTTP shutdown で cancel。update restart も同じ token |
 | **health の契約** | 正常 daemon / DB なし / midi 有無。**`started_at` は構築時に 1 度確定し、複数回の health で不変**。`repo_dir` 等の削除は「承認済み差分」として baseline と分ける |
-| **repo 間の分離** | 同じ DB を使う 2 repo で A の board 更新と B の取得が混ざらない。A 停止後も B が利用可能。topic router 養子縁組と lane 通知の同一実体も維持 |
+| **repo 間の分離** | 同じ DB を使う 2 repo で A の board 更新と B の取得が混ざらない。A 停止後も B が利用可能。topic router の共有（`shared_router`）と lane 通知の同一実体も維持 |
 | **静的検査** | CI 相当 clippy + **server crate の `--no-default-features`**（`crates/vantage-point/Cargo.toml:14` が「Daemon-only build (Linux の ALSA 無し環境で通す)」と明記。PR-3 で `machine_capabilities` local が midi 無効側で完全に未使用になる） |
 
 **`Router::merge` の作法**: 各群を `Router<()>` に揃えてから merge し、**共通 CORS は合流後に掛ける**。
