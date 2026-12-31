@@ -618,12 +618,14 @@ module ChainSteps
   # ── plugins:update（Chronista プラグインの Claude / Antigravity / Codex 横断更新） ──
 
   PLUGINS_MARKETPLACE = 'chronista-plugins'
+  # argv にそのまま渡すので、フラグ（`-` 始まり）やパス区切りになり得る名前は捨てる。
+  PLUGINS_VALID_NAME = /\A[a-z0-9][a-z0-9_-]*\z/.freeze
   PLUGINS_FALLBACK = %w[chronista-style vantage-point creo-memories team-bucciarati].freeze
 
   # marketplace.json の `plugins[].name`。読めない・空なら固定 4 件に倒す（calculation）。
   def plugins_target_names(marketplace_json_text)
     data = JSON.parse(marketplace_json_text.to_s)
-    names = Array(data.is_a?(Hash) ? data['plugins'] : nil).map { |p| p.is_a?(Hash) ? p['name'] : nil }.compact
+    names = Array(data.is_a?(Hash) ? data['plugins'] : nil).map { |p| p.is_a?(Hash) ? p['name'] : nil }.compact.select { |n| PLUGINS_VALID_NAME.match?(n) }
     names.empty? ? PLUGINS_FALLBACK.dup : names
   rescue JSON::ParserError
     PLUGINS_FALLBACK.dup

@@ -309,6 +309,13 @@ class StandardChainsTest < Minitest::Test
     assert_equal %w[a b], ChainSteps.plugins_target_names(json)
   end
 
+  def test_plugins_targets_drop_names_that_could_be_parsed_as_flags_or_paths
+    json = JSON.generate('plugins' => [{ 'name' => '--force' }, { 'name' => '../x' }, { 'name' => 'ok-1' }, { 'name' => 'A b' }])
+    assert_equal %w[ok-1], ChainSteps.plugins_target_names(json)
+    only_bad = JSON.generate('plugins' => [{ 'name' => '-x' }])
+    assert_equal ChainSteps::PLUGINS_FALLBACK, ChainSteps.plugins_target_names(only_bad)
+  end
+
   def test_plugins_claude_update_commands_pin_user_scope
     cmds = ChainSteps.plugins_claude_update_commands(%w[chronista-style vantage-point])
     assert_equal ['claude', 'plugin', 'marketplace', 'update', 'chronista-plugins'], cmds.first
