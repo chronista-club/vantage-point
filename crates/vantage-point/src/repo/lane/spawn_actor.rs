@@ -244,6 +244,11 @@ async fn handle_cmd(
         started.elapsed().as_millis() as u64
     );
 
+    // lane が載る前に開いた window の demand は「lane なし」で空振りしている。
+    topic_router.refire_demand(
+        &crate::repo::topic_router::TopicRouter::conversation_view_topic(&addr.to_string()),
+    );
+
     if let Err(e) = system_event_tx.send(SystemEvent::Lane(Diff::Add { payload: info })) {
         tracing::warn!(
             "Lane spawn actor: SystemEvent publish 失敗 addr={} err={}",

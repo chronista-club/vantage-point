@@ -110,6 +110,8 @@ impl RepoRuntimes {
                 key
             );
         }
+        // 起動の間に張られた購読の demand は「未起動」で捨てられている。
+        live_router.refire_active_demands();
         Ok(true)
     }
 
@@ -199,6 +201,7 @@ async fn bridge_orphan_placeholder(
         return false;
     };
     let (sub_id, mut rx) = live_router.subscribe("#").await;
+    live_router.link_downstream(&orphan);
     let live = live_router.clone();
     tokio::spawn(async move {
         loop {
@@ -302,6 +305,22 @@ mod tests {
             .expect("relay が 2s 以内に届くこと")
             .expect("channel が生きていること");
         assert_eq!(topic, "repo/board/event/switch-lane");
+
+        // 起動の窓に開いた window の表示も、live の側から見える（見えないと表示中の engine を寝かせる）。
+        let view = TopicRouter::conversation_view_topic("p/lane/lead");
+        assert!(!live.demand_active(&view));
+        let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = fired.clone();
+        let (sub, _rx) = orphan.subscribe(&view).await;
+        orphan.register_demand("repo/conversation/view/+/active", move |topic, _| {
+            seen.lock().unwrap().push(topic);
+        });
+        assert!(live.demand_active(&view));
+        live.refire_active_demands();
+        live.refire_demand(&view);
+        assert_eq!(*fired.lock().unwrap(), [view.clone(), view.clone()]);
+        orphan.unsubscribe(sub).await;
+        assert!(!live.demand_active(&view));
         token.cancel();
     }
 

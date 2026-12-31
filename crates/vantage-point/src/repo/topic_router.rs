@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::{RwLock, mpsc};
 
@@ -23,6 +23,7 @@ pub struct TopicRouter {
     next_id: AtomicU64,
     demands: Mutex<Vec<DemandHook>>,
     demand_counts: Mutex<HashMap<String, usize>>,
+    downstream: Mutex<Vec<Weak<TopicRouter>>>,
 }
 
 struct TopicSubscription {
@@ -46,6 +47,7 @@ impl TopicRouter {
             next_id: AtomicU64::new(0),
             demands: Mutex::new(Vec::new()),
             demand_counts: Mutex::new(HashMap::new()),
+            downstream: Mutex::default(),
         }
     }
 
@@ -175,6 +177,10 @@ impl TopicRouter {
     }
 
     pub fn demand_active(&self, topic: &str) -> bool {
+        self.own_demand(topic) || self.downstream().iter().any(|r| r.demand_active(topic))
+    }
+
+    fn own_demand(&self, topic: &str) -> bool {
         self.demand_counts
             .lock()
             .unwrap()
@@ -210,6 +216,10 @@ impl TopicRouter {
                 counts.remove(topic);
             }
         }
+        self.call_demand_hooks(topic, added);
+    }
+
+    fn call_demand_hooks(&self, topic: &str, added: bool) {
         let to_call: Vec<DemandCallback> = {
             let demands = self.demands.lock().unwrap();
             let path = TopicPath::parse(topic);
@@ -224,29 +234,37 @@ impl TopicRouter {
         }
     }
 
-    /// repo control channel 不在中の demand_start は reverse-route で捨てられるので、再接続時に撃ち直す。
+    /// 起動の窓に作られた router を、こちらの message を中継する先としてつなぐ。向こうの購読者も数に入れる。
+    pub(crate) fn link_downstream(&self, router: &Arc<TopicRouter>) {
+        let mut downstream = self.downstream.lock().unwrap();
+        downstream.retain(|known| known.strong_count() > 0);
+        downstream.push(Arc::downgrade(router));
+    }
+
+    fn downstream(&self) -> Vec<Arc<TopicRouter>> {
+        let downstream = self.downstream.lock().unwrap();
+        downstream.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// repo や lane がまだ無い間に撃った demand は届かず、購読は張られたままなので次の契機も来ない。
+    /// 受け手が揃った時に撃ち直す。
     pub fn refire_active_demands(&self) {
-        let active: Vec<String> = {
-            let counts = self.demand_counts.lock().unwrap();
-            counts
-                .iter()
-                .filter(|(_, c)| **c > 0)
-                .map(|(t, _)| t.clone())
-                .collect()
-        };
+        let active: Vec<String> = self.demand_counts.lock().unwrap().keys().cloned().collect();
         for topic in active {
-            let to_call: Vec<DemandCallback> = {
-                let demands = self.demands.lock().unwrap();
-                let path = TopicPath::parse(&topic);
-                demands
-                    .iter()
-                    .filter(|h| path.matches(&h.pattern))
-                    .map(|h| h.cb.clone())
-                    .collect()
-            };
-            for cb in to_call {
-                cb(topic.clone(), true);
-            }
+            self.call_demand_hooks(&topic, true);
+        }
+        for router in self.downstream() {
+            router.refire_active_demands();
+        }
+    }
+
+    /// [`Self::refire_active_demands`] の 1 topic 分。
+    pub(crate) fn refire_demand(&self, topic: &str) {
+        if self.own_demand(topic) {
+            self.call_demand_hooks(topic, true);
+        }
+        for router in self.downstream() {
+            router.refire_demand(topic);
         }
     }
 

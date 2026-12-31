@@ -268,8 +268,11 @@ where
 }
 
 /// 保存できた値だけを、動いている daemon に効かせる。`SETTINGS_FILE_LOCK` の中で呼ぶ（並ぶ保存と順序を揃える）。
-fn save_user_settings(s: &crate::settings_file::SettingsFile) -> Result<(), String> {
-    s.save().map_err(|e| e.to_string())?;
+fn save_and_apply(
+    s: &crate::settings_file::SettingsFile,
+    save: impl FnOnce(&crate::settings_file::SettingsFile) -> Result<(), String>,
+) -> Result<(), String> {
+    save(s)?;
     crate::repo::lane::set_idle_teardown_after_minutes(s.idle_timeout_minutes_effective());
     Ok(())
 }
@@ -876,7 +879,7 @@ pub(crate) async fn handle_daemon_control(
             let settings = update_settings_with_store(
                 &SETTINGS_FILE_LOCK,
                 crate::settings_file::SettingsFile::load,
-                save_user_settings,
+                |s| save_and_apply(s, |s| s.save().map_err(|e| e.to_string())),
                 &payload,
             )?;
             Ok(user_settings_json(&settings))
@@ -1266,6 +1269,17 @@ async fn canvas_router_for(
     if let Some(router) = routers.get(path_key) {
         return router.clone();
     }
+    // 上の確認の後に repo が起動し終えていると、もう誰もこの placeholder を live の router につながない。
+    // repo は登録の後に `canvas_routers` を読むので、write lock の中で見直せばどちらかが必ず気づく。
+    if control_channels.get(path_key).await.is_some() {
+        drop(routers);
+        return Box::pin(canvas_router_for(
+            canvas_routers,
+            control_channels,
+            path_key,
+        ))
+        .await;
+    }
     let router = Arc::new(crate::repo::topic_router::TopicRouter::new());
     register_terminal_demand(&router, control_channels.clone(), path_key.to_string());
     register_conversation_demand(&router, control_channels.clone(), path_key.to_string());
@@ -1350,35 +1364,61 @@ fn register_lane_demand(
     });
 }
 
-async fn recv_subscribe_handshake(channel: &UnisonChannel) -> Option<String> {
-    recv_subscribe_handshake_with_pattern(channel)
-        .await
-        .map(|(path_key, _pattern)| path_key)
+struct SubscribeRequest {
+    id: u64,
+    path_key: String,
+    pattern: Option<String>,
 }
 
-async fn recv_subscribe_handshake_with_pattern(
-    channel: &UnisonChannel,
-) -> Option<(String, Option<String>)> {
-    loop {
-        let msg = channel.recv().await.ok()?;
-        if msg.msg_type != MessageType::Request || msg.method != "subscribe" {
-            continue;
+impl SubscribeRequest {
+    async fn recv(channel: &UnisonChannel) -> Option<Self> {
+        loop {
+            let msg = channel.recv().await.ok()?;
+            if msg.msg_type != MessageType::Request || msg.method != "subscribe" {
+                continue;
+            }
+            let payload = msg.payload_as_value().unwrap_or_default();
+            let repo_path = payload["repo_path"].as_str().unwrap_or("");
+            return Some(Self {
+                id: msg.id,
+                path_key: crate::capability::normalize_path_key(std::path::Path::new(repo_path)),
+                pattern: payload["pattern"].as_str().map(str::to_string),
+            });
         }
-        let payload = msg.payload_as_value().unwrap_or_default();
-        let repo_path = payload
-            .get("repo_path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let pattern = payload
-            .get("pattern")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let path_key = crate::capability::normalize_path_key(std::path::Path::new(repo_path));
-        let _ = channel
-            .send_response(msg.id, "subscribe", &serde_json::json!({"status": "ok"}))
-            .await;
-        return Some((path_key, pattern));
     }
+
+    async fn accept(&self, channel: &UnisonChannel) {
+        let _ = channel
+            .send_response(self.id, "subscribe", &serde_json::json!({"status": "ok"}))
+            .await;
+    }
+}
+
+struct GuiSubscription {
+    path_key: String,
+    router: Arc<crate::repo::topic_router::TopicRouter>,
+    id: u64,
+    rx: tokio::sync::mpsc::Receiver<(String, crate::protocol::RepoMessage)>,
+}
+
+/// 応答は購読を張り終えてから返す。client は応答を見て別の channel で replay を頼むので、
+/// 先に返すと retained でない会話の event が誰にも届かないまま流れ得る。
+async fn accept_gui_subscription(
+    channel: &UnisonChannel,
+    canvas_routers: &crate::repo::topic_router::CanvasRouters,
+    control_channels: &ControlChannels,
+) -> Option<GuiSubscription> {
+    let request = SubscribeRequest::recv(channel).await?;
+    let router = canvas_router_for(canvas_routers, control_channels, &request.path_key).await;
+    let pattern = request.pattern.as_deref().unwrap_or("repo/board/#");
+    let (id, rx) = router.subscribe(pattern).await;
+    request.accept(channel).await;
+    Some(GuiSubscription {
+        path_key: request.path_key,
+        router,
+        id,
+        rx,
+    })
 }
 
 async fn handle_repo_proxy(channel: &UnisonChannel, control_channels: &ControlChannels) {
@@ -1979,9 +2019,11 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                     async move {
                         let channel = UnisonChannel::new(stream);
 
-                        let Some(path_key) = recv_subscribe_handshake(&channel).await else {
+                        let Some(request) = SubscribeRequest::recv(&channel).await else {
                             return Ok(());
                         };
+                        request.accept(&channel).await;
+                        let path_key = request.path_key;
 
                         // 購読を初期 snapshot の前に張り、間の diff を取りこぼさない（snapshot は全置換なので重複は冪等）。
                         let mut rx = lane_change_tx.subscribe();
@@ -2041,16 +2083,16 @@ pub(crate) async fn register_daemon_channels(server: &ProtocolServer, state: &Ar
                         // recv と send_event を同一 task の select! で混ぜると cancel-safety が怪しいので、
                         // 下り push を別 task に分け、main task は上り request 専従にする。
                         let channel = Arc::new(UnisonChannel::new(stream));
-                        let Some((path_key, pattern)) =
-                            recv_subscribe_handshake_with_pattern(&channel).await
+                        let Some(GuiSubscription {
+                            path_key,
+                            router,
+                            id: sub_id,
+                            mut rx,
+                        }) = accept_gui_subscription(&channel, &canvas_routers, &control_channels)
+                            .await
                         else {
                             return Ok(());
                         };
-                        let router =
-                            canvas_router_for(&canvas_routers, &control_channels, &path_key).await;
-
-                        let pattern = pattern.unwrap_or_else(|| "repo/board/#".to_string());
-                        let (sub_id, mut rx) = router.subscribe(&pattern).await;
 
                         let push_channel = channel.clone();
                         let pusher = tokio::spawn(async move {
@@ -3703,20 +3745,70 @@ mod tests {
     fn a_saved_idle_timeout_takes_effect_without_a_restart() {
         use crate::repo::lane::idle_teardown_after_minutes;
         let lock = std::sync::Mutex::new(());
-        let set = |minutes: serde_json::Value| {
+        let set = |minutes: serde_json::Value, saved: Result<(), String>| {
             update_settings_with_store(
                 &lock,
                 Default::default,
-                save_user_settings,
+                |s| save_and_apply(s, |_| saved),
                 &serde_json::json!({ "idle_timeout_minutes": minutes }),
             )
         };
-        set(serde_json::json!(3)).unwrap();
+        set(serde_json::json!(3), Ok(())).unwrap();
         assert_eq!(idle_teardown_after_minutes(), 3);
-        assert!(set(serde_json::json!(0)).is_err());
+        assert!(set(serde_json::json!(0), Ok(())).is_err());
         assert_eq!(idle_teardown_after_minutes(), 3, "断った値は効かせない");
-        set(serde_json::Value::Null).unwrap();
+        assert!(set(serde_json::json!(9), Err("disk full".into())).is_err());
+        assert_eq!(
+            idle_teardown_after_minutes(),
+            3,
+            "保存できなかった値は効かせない"
+        );
+        set(serde_json::Value::Null, Ok(())).unwrap();
         assert_eq!(idle_teardown_after_minutes(), 15, "未設定に戻すと既定");
+    }
+
+    #[tokio::test]
+    async fn a_subscription_is_acknowledged_only_after_it_is_registered() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let canvas_routers: crate::repo::topic_router::CanvasRouters = Default::default();
+        let runtimes: ControlChannels = Arc::new(crate::repo::repo_registry::RepoRuntimes::new());
+        let server = Arc::new(ProtocolServer::with_identity("t", "1", "test"));
+        let routers = canvas_routers.clone();
+        server
+            .register_channel("gui", move |_ctx, stream| {
+                let (routers, runtimes) = (routers.clone(), runtimes.clone());
+                async move {
+                    let channel = UnisonChannel::new(stream);
+                    let _held = accept_gui_subscription(&channel, &routers, &runtimes).await;
+                    std::future::pending().await
+                }
+            })
+            .await;
+        let handle = server.listener("[::1]:0").spawn().await.unwrap();
+        let transport = unison::network::quic::QuicClient::insecure_localhost().unwrap();
+        let client = unison::ProtocolClient::new(transport);
+        client
+            .connect(&handle.local_addr().to_string())
+            .await
+            .unwrap();
+        let channel = client.open_channel("gui").await.unwrap();
+
+        // 登録を止めている間は、応答も来ない。
+        let stalled = canvas_routers.write().await;
+        let topic = "repo/conversation/data/ack~lane~lead/event";
+        let payload = serde_json::json!({ "repo_path": "/w/ack", "pattern": topic });
+        let subscribed =
+            channel.request::<serde_json::Value, serde_json::Value>("subscribe", &payload);
+        tokio::pin!(subscribed);
+        let quiet = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(quiet, &mut subscribed).await.is_err());
+        drop(stalled);
+        tokio::time::timeout(std::time::Duration::from_secs(5), subscribed)
+            .await
+            .expect("応答が来ない")
+            .unwrap();
+        let routers = canvas_routers.read().await;
+        assert!(routers.values().any(|router| router.demand_active(topic)));
     }
 
     /// sidebar は全 lane の event を購読する。それで engine を起こすと、見ていない lane の数だけ常駐する。
