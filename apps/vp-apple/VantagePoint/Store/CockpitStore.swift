@@ -627,18 +627,6 @@ final class CockpitStore {
         }
     }
 
-    /// 見ている会話と同じ engine の名前。session が見つからない・agent が空なら nil（作る側の既定に任せる）。
-    func agentForNextChat(after target: ConversationTarget) -> String? {
-        let agent = lanes.first { $0.key == target.laneKey }?.sessions.first { $0.key == target.session }?.agent
-        return agent?.isEmpty == false ? agent : nil
-    }
-
-    /// 長くなった会話の続きを、同じ lane・同じ engine の新しい Chat で始める。lane が見当たらなければ何もしない。
-    func createNextChat(after target: ConversationTarget) {
-        guard let lane = lanes.first(where: { $0.key == target.laneKey }) else { return }
-        createChat(in: lane, agent: agentForNextChat(after: target))
-    }
-
     func start(repo: RepoInfo) { run { _, session in try await session.startRepo(name: repo.name) } }
 
     // MARK: - #1–#8

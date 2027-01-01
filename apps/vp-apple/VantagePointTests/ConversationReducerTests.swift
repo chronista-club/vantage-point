@@ -8,17 +8,6 @@ private func state(_ events: [String]) -> ConversationState {
 }
 
 @Suite struct ConversationReducerTests {
-    /// 正本は daemon の `conversation_pump.rs`（`replay_batch`）。vp-app の `is_truncated_history_notice` と同じ規則。
-    @Test func onlyTheExactTruncationNoticeOffersANewChat() {
-        let notice = "会話が長いため、古い部分と長い出力の一部を省いて表示しています"
-        #expect(ChatItem.Kind.notice(notice).isTruncatedHistoryNotice)
-        for other in ["", "会話が長いため", notice + "。", " " + notice] {
-            #expect(!ChatItem.Kind.notice(other).isTruncatedHistoryNotice, "\(other)")
-        }
-        #expect(!ChatItem.Kind.error(notice).isTruncatedHistoryNotice)
-        #expect(!ChatItem.Kind.assistant(AssistantMessage(text: notice)).isTruncatedHistoryNotice)
-    }
-
     @Test func chunksAppendToOneAssistantItemUntilTheTurnCloses() {
         let s = state([
             #"{"kind":"message_chunk","text":"こん"}"#, #"{"kind":"message_chunk","text":"にちは"}"#,
