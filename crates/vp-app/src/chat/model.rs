@@ -53,17 +53,6 @@ pub const MAX_TOOL_DISPLAY_CHARS: usize = 12_000;
 /// Maximum chat items retained per session to bound memory on long sessions.
 pub const MAX_CHAT_ITEMS: usize = 600;
 
-/// 履歴を省いて再生した時の通知文。daemon の `conversation_pump.rs`（`replay_batch`）が送る文言と
-/// 一致させる（ずれるとバナーの「+ 新しいセッション」が出なくなる）。
-pub(crate) const TRUNCATED_HISTORY_NOTICE: &str =
-    "会話が長いため、古い部分と長い出力の一部を省いて表示しています";
-
-/// 履歴省略の通知か（バナーに「+ 新しいセッション」を出す判定）。
-#[must_use]
-pub(crate) fn is_truncated_history_notice(msg: &str) -> bool {
-    msg == TRUNCATED_HISTORY_NOTICE
-}
-
 /// Internal sentinel for "Other" free-text choice in `ask_question` cards (never sent to engine).
 pub const OTHER_LABEL: &str = "__vp_other__";
 
@@ -4632,19 +4621,6 @@ mod tests {
         assert_eq!(choices[1].mode, "gui");
         assert!(choices[1].quick);
         assert!(!choices.iter().any(|c| c.engine == "agy" && c.mode == "tui"));
-    }
-
-    #[test]
-    fn truncated_history_notice_matches_only_the_exact_message() {
-        assert!(is_truncated_history_notice(TRUNCATED_HISTORY_NOTICE));
-        assert!(is_truncated_history_notice(
-            "会話が長いため、古い部分と長い出力の一部を省いて表示しています"
-        ));
-        assert!(!is_truncated_history_notice(""));
-        assert!(!is_truncated_history_notice("会話が長いため"));
-        assert!(!is_truncated_history_notice(&format!(
-            "{TRUNCATED_HISTORY_NOTICE}。"
-        )));
     }
 
     #[test]

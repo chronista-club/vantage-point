@@ -42,9 +42,8 @@ use super::model::{
     build_codex_queue_reorder_payload, build_codex_queue_steer_payload,
     build_codex_queue_update_payload, clamp_display_text, decide_composer_dispatch,
     evaluate_mcp_elicitation, format_bytes, format_one_liner, head_line,
-    is_truncated_history_notice, read_attached_image_from_bytes, resolve_answer,
-    resolve_composer_mode, segment_timeline, summarize_activity_group_with_max,
-    tool_one_liner_with_max,
+    read_attached_image_from_bytes, resolve_answer, resolve_composer_mode, segment_timeline,
+    summarize_activity_group_with_max, tool_one_liner_with_max,
 };
 use super::slash::{
     MAX_VISIBLE_SLASH_ITEMS, SlashCommandCandidate, SlashFallbackCache, SlashPaneState,
@@ -2120,20 +2119,6 @@ pub(super) fn wrapping_choice_button(
         .focus_visible(move |s| s.border_2().border_color(focus_ring))
 }
 
-/// session の engine 名。session が見つからない・agent が空なら `None`（作成側の既定に任せる）。
-fn session_agent_for_new_session(
-    state: &crate::pane::SidebarState,
-    lane: &str,
-    session_key: u32,
-) -> Option<String> {
-    crate::ui::workspace::find_lane_sessions(state, lane)?
-        .sessions
-        .iter()
-        .find(|s| s.key == session_key)
-        .map(|s| s.agent.clone())
-        .filter(|agent| !agent.is_empty())
-}
-
 fn render_notices(
     shell: &VpShell,
     lane: &str,
@@ -2162,51 +2147,26 @@ fn render_notices(
     {
         let lane_owned = lane.to_string();
         let msg_owned = msg.clone();
-        let mut actions = fixed_slot(div())
-            .flex()
-            .items_center()
-            .gap(logical_px(tokens::SPACING_XS));
-        if is_truncated_history_notice(msg) {
-            let new_session_lane = lane.to_string();
-            actions = actions.child(
-                CreoButton::new(
-                    SharedString::from(format!("notice-new-session-{idx}")),
-                    "+ 新しいセッション",
-                )
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    let agent = session_agent_for_new_session(
-                        &shell.ui.sidebar_state,
-                        &new_session_lane,
-                        session_key,
-                    );
-                    shell.create_new_session(
-                        new_session_lane.clone(),
-                        agent,
-                        Some("gui".to_string()),
-                        cx,
-                    );
-                })),
-            );
-        }
-        actions = actions.child(
-            CreoButton::new(SharedString::from(format!("notice-dismiss-{idx}")), "✕")
-                .variant(CreoButtonVariant::Ghost)
-                .size(CreoButtonSize::S)
-                .on_click(cx.listener(move |shell, _ev, _win, cx| {
-                    if let Some(st) = shell
-                        .ui
-                        .chat_models
-                        .get_mut(&lane_owned)
-                        .and_then(|m| m.get_mut(&session_key))
-                    {
-                        st.dismiss_notice(&msg_owned);
-                        cx.notify();
-                    }
-                })),
+        stack = stack.child(
+            wrapping_banner(BannerTone::Info, msg.clone(), &theme).child(
+                fixed_slot(div()).child(
+                    CreoButton::new(SharedString::from(format!("notice-dismiss-{idx}")), "✕")
+                        .variant(CreoButtonVariant::Ghost)
+                        .size(CreoButtonSize::S)
+                        .on_click(cx.listener(move |shell, _ev, _win, cx| {
+                            if let Some(st) = shell
+                                .ui
+                                .chat_models
+                                .get_mut(&lane_owned)
+                                .and_then(|m| m.get_mut(&session_key))
+                            {
+                                st.dismiss_notice(&msg_owned);
+                                cx.notify();
+                            }
+                        })),
+                ),
+            ),
         );
-        stack = stack.child(wrapping_banner(BannerTone::Info, msg.clone(), &theme).child(actions));
     }
     Some(stack.into_any_element())
 }
@@ -6948,29 +6908,6 @@ mod tests {
         assert!(zero_min_width(s));
         assert_eq!(s.overflow.x, Some(gpui::Overflow::Hidden));
         assert_eq!(s.overflow.y, None);
-    }
-
-    #[test]
-    fn session_agent_for_new_session_resolves_only_known_sessions() {
-        let lane: crate::daemon_wire::LaneInfo = serde_json::from_value(serde_json::json!({
-            "address": {"kind": "lead", "repo": "vp", "name": "lead"},
-            "agent": "claude",
-            "sessions": {"root": 1, "focused": 1, "sessions": [
-                {"key": 1, "agent": "claude"},
-                {"key": 2, "agent": "agy"},
-                {"key": 3}
-            ]}
-        }))
-        .expect("lane");
-        let addr = lane.address.key();
-        let mut state = crate::pane::SidebarState::default();
-        state.lanes_by_repo.insert("/repos/vp".into(), vec![lane]);
-
-        let resolve = |lane: &str, key| session_agent_for_new_session(&state, lane, key);
-        assert_eq!(resolve(&addr, 2).as_deref(), Some("agy"));
-        assert_eq!(resolve(&addr, 3), None, "agent が空");
-        assert_eq!(resolve(&addr, 9), None, "session なし");
-        assert_eq!(resolve("vp/lane/none", 2), None, "lane なし");
     }
 
     #[test]
