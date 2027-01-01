@@ -229,7 +229,7 @@ sub の wire 活動
 
 | 概念 | 実体 |
 |---|---|
-| `wld_id` | home-daemon の位置独立な安定 id（`daemon/node_id.rs`、`wld_` + base58(UUIDv7)、opaque な routing key、home-daemon に 1 個、db 永続）。direct の SNI にも使う |
+| `node_id` | home-daemon の位置独立な安定 id（`node/node_id.rs`、`nd_` + base58(UUIDv7)、opaque な routing key、home-daemon に 1 個、db 永続）。direct の SNI にも使う |
 | handle | daemon の表示名。**OS hostname から決まる**（`resolve_handle(None)`、`hub_client.rs:220`。override → hostname → fallback `"vp-daemon"`） |
 | endpoints | direct 到達候補。**IPv6 GUA（`2000::/3`）のみ**を advertise（`daemon/endpoint.rs`、link-local / ULA / loopback は除外）。connect-trick で OS が選んだ source GUA を読む。**tailnet 非依存**。空なら relay floor に委ねる |
 | hub opt-in | `CHRONISTA_HUB_ADDR`（env）> config.kdl `hub-addr`（`hub_client.rs:156`）。**LaunchAgent（launchd）daemon は shell env を持たない**ため、常時 ON にするには config.kdl 側に書く |
@@ -238,7 +238,7 @@ hub と話すのは **daemon のみ**。CLI / repo は daemon の wire channel �
 
 ### 3.2 register（自 daemon の登録）
 
-- 常駐タスク `run_hub_federation`（`hub_client.rs:754`）が hub に `{wld_id, endpoints, handle, name}` を Register し、`Disconnected` 検知で backoff 5s 再接続する。
+- 常駐タスク `run_hub_federation`（`hub_client.rs`）が hub に `{node_id, endpoints, handle, name}` を Register し、`Disconnected` 検知で backoff 5s 再接続する。
 - **credentials は `vp auth login`** が保存する access_token（Creo ID の user-jwt）。federation 接続時に提示する（未ログインなら credential なしで graceful degrade、hub は現状 observe mode）。
 - **⚠ 罠（daemon bounce）**: credential は **接続時に一度だけ**読まれ、**live reload の機構が無い**。接続維持中の daemon に新しい `vp auth login` は反映されない。反映させるには **daemon を再起動**（= fresh connect で credentials 再読込）する必要がある。LaunchAgent 常駐下では特に、login 後に daemon bounce を忘れると古い（or 無い）credential のまま。
 
@@ -253,8 +253,8 @@ vp wire discover --node <handle>     # 例: vp wire discover --node taro-box
 ```
 
 - 宛先を知らないとき、相手 daemon の lane 一覧を relay 上の request-response で列挙する（在庫確認）。
-- 返るのは lane subset の配列 `{address, kind, name, state}` のみ。**allow-list で絞られ、cwd / pid / git 状態は露出しない**（`process/server.rs` の relay 応答）。
-- 一時的な返信受け皿として `wld_disco-*`（§3.6）を使い、10s timeout。
+- 返るのは lane subset の配列 `{address, kind, name, state}` のみ。**allow-list で絞られ、cwd / pid / git 状態は露出しない**（`daemon/hub_relay.rs` の `reply_lanes`）。
+- 一時的な返信受け皿として `nd_disco-*`（§3.6）を使い、10s timeout。
 
 ### 3.4 send（cross-daemon 送信）
 
@@ -276,8 +276,7 @@ CLI の `--from` 省略時は MCP と同じ `SelfLane` 解決を使う。登録 
 送信側は UUIDv7 の ID と宛先をローカル store に保存してから通信する。受信側は同じ ID を保存し、
 送信元を `agent@<source-host>/<repo>[/<lane>]` として保持する（解決不能な CLI は `vp-cli@<host>`）。
 送信控えの遠方宛先をローカル inbox / 再通知へ配送しない。
-同名 World / repo 間でもローカル self-send と混同しない。relay の旧 peer は transport の
-送信元 handle で補完する。新版 direct は envelope の `federation_from` を使う。
+同名 World / repo 間でもローカル self-send と混同しない。relay の送信元 host は §3.5 の規則で決める。direct は envelope の `federation_from` を使う。
 旧 direct で送信元 handle が一切届かない場合は補完できない。
 
 ### 配送結果の読み方
@@ -291,17 +290,44 @@ hub 未設定など保存前の失敗は通常のエラーになる。
 
 ### 3.5 配送 = direct（HEv2）→ relay floor の 2 段
 
-`federate_wire_send`（`hub_client.rs:631`）が handle → entry（wld_id + endpoints）を解決し、2 段で配送する:
+`federate_wire_send`（`hub_client.rs`）が handle → entry（node_id + endpoints）を解決し、2 段で配送する:
 
-1. **Stage 1: direct**（`dialer.rs`）。`connect_race`（Happy Eyeballs v2 staggered race）で endpoints を並行に叩く。パラメータ: `stagger` 250ms / `relay_handicap` 500ms / `overall_deadline` 1500ms（`federation_race_cfg`、全候補が blackhole でも relay への追加遅延を 1.5s で有界化）。SNI は wld_id。成功なら `via=direct`。
-2. **Stage 2: relay floor**（`hub_client.rs:656`）。direct 全滅は**エラーではなく ladder の一段**として扱い、hub relay に降格する。hub は source→target を **opaque に dumb forward**（中身を見ない）する「常に生きている最下段（universal floor）」。target 側は `run_hub_federation` 常駐が relay inbound を受け、ローカル中央 wire store に inject する（遠方 relay を「ローカル送信」に畳む）。`via=relay`。
+1. **Stage 1: direct**（`dialer.rs`）。`connect_race`（Happy Eyeballs v2 staggered race）で endpoints を並行に叩く。パラメータ: `stagger` 250ms / `relay_handicap` 500ms / `overall_deadline` 1500ms（`federation_race_cfg`、全候補が blackhole でも relay への追加遅延を 1.5s で有界化）。SNI は node_id。成功なら `via=direct`。
+2. **Stage 2: relay floor**（`hub_relay.rs`）。direct 全滅は**エラーではなく ladder の一段**として扱い、hub relay に降格する。hub は source→target を **opaque に dumb forward**（中身を見ない）する「常に生きている最下段（universal floor）」。target 側は `run_hub_federation` 常駐が relay inbound を受け、ローカル中央 wire store に inject する（遠方 relay を「ローカル送信」に畳む）。`via=relay`。
 
 - **現状の実挙動**: remote の daemon は dev cert のため、非 loopback 宛は System trust で **fast-fail → relay floor に落ちる**（= 正しい degradation）。mesh cert（内部 keypair）が入ると direct が勝ち始める、と実装コメントに明記（`dialer.rs` module doc）。
 - kill-switch `VP_FEDERATION_DIRECT=0|false|off` で direct を無効化できる（relay floor は常に生きているので degrade するだけ）。
 
-### 3.6 返信の ephemeral 番地 `wld_disco-*`
+#### 2 層の identity — transport の `node_id` と論理アドレスの `handle`
 
-discovery は片方向 relay の上に request-response を作る。source を返信可能にするため、`federate_discover_lanes`（`hub_client.rs:673`）が **一時 wld_id `wld_disco-<uuid>`** を生成し、永続 registration を clobber しないよう**別接続で一時 register**する。`lanes-query` の `reply_to` に載せて target が `lanes-reply` をこの番地へ返し、**関数 scope 終了で connection が drop → hub から一時 register が除去**される。`vp wire discover` 実行のたびに 1 個新規生成。
+| 層 | 値 | 使う場所 |
+|---|---|---|
+| transport | `node_id`（`nd_...`） | Hub の `relay` channel の `open.from` / `open.to`、受信側の `RelayInbound.from` |
+| 論理アドレス | `handle`（例 `mito-mac.local`） | envelope の `from` / `to` / `federation_from`、`agent@<handle>/<repo>`、`vp-cli@<handle>` |
+
+**送信**: Hub は `open.from` が**同じ QUIC 接続で Register 済みの `node_id`** でなければ
+`field 'from' must be a node_id registered on this connection` で拒否する。`handle` を `open.from` に流さない。
+
+- 通常は `run_hub_federation` が Register した常駐接続を `HubRelaySession` で共有し、自分の `node_id` で送る。
+  共有は切断・停止と同時に終わり、接続先の Hub が違う時は使わない。
+- 常駐接続を使えない時（未確立 / 切断 / relay の確立に失敗）だけ、別の接続で一時 `node_id`
+  `nd_relay-<uuid>`（handle は `vp-disco`）を Register して送る。相手が offline の時は張り直さない。
+- **`established` の後の失敗は再送しない**。相手に届いた可能性があり、二重配送になるため。
+- relay の stream は送信ごとに閉じる（送信が途中で破棄されても閉じる）。
+- 一時 `node_id` は送信の 2 秒後に `Unregister` してから接続を切る。Hub は切断だけでは登録の行を消さない。
+- Hub が検証済みにするのは所有者のある Register だけ。匿名接続（未ログイン / credential 失効）では relay で送れず、`vp auth login` が要る。
+
+**受信**: `dispatch_relay` が `RelayInbound.from` から `federation_from` を次の順で決める。
+
+1. `nd_` で始まる時は、discover の cache（無ければ常駐接続でその場の discover を 1 回、上限 3 秒）から `handle` を引く。
+   引けた `handle` は envelope の申告より優先する。
+2. 一時ノード（`vp-disco`）か、`handle` を引けない時は、envelope の `federation_from` をそのまま使う。
+   それも空の時だけ `node_id` を入れる。
+3. `nd_` 以外の空でない値は、旧 Hub が渡す `handle` とみなしてそのまま使う。
+
+### 3.6 返信の ephemeral 番地 `nd_disco-*`
+
+discovery は片方向 relay の上に request-response を作る。source を返信可能にするため、`federate_discover_lanes`（`hub_client.rs`）が **一時 node_id `nd_disco-<uuid>`** を生成し、永続 registration を clobber しないよう**別接続で一時 register**する。`lanes-query` の `reply_to` に載せて target が `lanes-reply` をこの番地へ返し、**関数の終了から 2 秒後に `Unregister` して接続を切り、hub から一時 register を除去**する。`vp wire discover` 実行のたびに 1 個新規生成。
 
 ### 3.7 返信と復旧
 

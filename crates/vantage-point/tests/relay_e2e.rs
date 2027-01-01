@@ -88,6 +88,7 @@ async fn run_hub_federation_resident_relay_target() {
         status.clone(),
         daemons_cache.clone(),
         auth,
+        vantage_point::daemon::hub_relay::HubRelaySession::new(),
         shutdown.clone(),
         |_inbound| async {},
         None,

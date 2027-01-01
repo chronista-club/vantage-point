@@ -46,6 +46,7 @@ pub struct DaemonState {
     pub hub_status: crate::daemon::hub_client::HubFederationStatus,
     pub hub_nodes: crate::daemon::hub_client::HubNodesCache,
     pub hub_auth: crate::daemon::hub_client::HubAuthStatus,
+    pub hub_relay: crate::daemon::hub_relay::HubRelaySession,
     /// `run_daemon` が作ったその 1 本を受け取る。handler 内で新設した token を cancel しても誰も止まらない。
     pub shutdown_token: tokio_util::sync::CancellationToken,
     pub actor_registry: Arc<RwLock<crate::capability::ActorRegistry>>,
@@ -85,6 +86,7 @@ impl Default for DaemonState {
             hub_status: crate::daemon::hub_client::HubFederationStatus::new(),
             hub_nodes: crate::daemon::hub_client::HubNodesCache::new(),
             hub_auth: crate::daemon::hub_client::HubAuthStatus::new(),
+            hub_relay: crate::daemon::hub_relay::HubRelaySession::new(),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             actor_registry: Arc::new(RwLock::new(crate::capability::ActorRegistry::new())),
             link: Arc::new(crate::daemon::link::LinkHub::new()),
@@ -101,6 +103,7 @@ pub(crate) struct DaemonAssembly {
     pub hub_status: crate::daemon::hub_client::HubFederationStatus,
     pub hub_nodes: crate::daemon::hub_client::HubNodesCache,
     pub hub_auth: crate::daemon::hub_client::HubAuthStatus,
+    pub hub_relay: crate::daemon::hub_relay::HubRelaySession,
     pub creo_actions: crate::creo::client::CreoActionsCache,
     pub shutdown_token: tokio_util::sync::CancellationToken,
     pub actor_registry: Arc<RwLock<crate::capability::ActorRegistry>>,
@@ -171,6 +174,7 @@ impl DaemonState {
             hub_status: a.hub_status,
             hub_nodes: a.hub_nodes,
             hub_auth: a.hub_auth,
+            hub_relay: a.hub_relay,
             shutdown_token: a.shutdown_token,
             actor_registry: a.actor_registry,
             link: Arc::new(crate::daemon::link::LinkHub::new()),
@@ -213,6 +217,7 @@ pub(crate) async fn build_test_daemon_state_with_wire_store(
             hub_status: crate::daemon::hub_client::HubFederationStatus::new(),
             hub_nodes: crate::daemon::hub_client::HubNodesCache::new(),
             hub_auth: crate::daemon::hub_client::HubAuthStatus::new(),
+            hub_relay: crate::daemon::hub_relay::HubRelaySession::new(),
             creo_actions: crate::creo::client::CreoActionsCache::new(),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             actor_registry: Arc::new(RwLock::new(ActorRegistry::new())),
@@ -1590,6 +1595,7 @@ async fn handle_wire_channel(
             Vec::new()
         };
         let result = if matches!(sub, "send" | "federate") {
+            let hub_addr = crate::daemon::hub_client::hub_addr();
             crate::daemon::federation_wire::send(
                 store,
                 notifier,
@@ -1597,7 +1603,9 @@ async fn handle_wire_channel(
                 lanes_snapshot.as_deref(),
                 payload,
                 &crate::daemon::hub_client::resolve_handle(None),
-                crate::daemon::hub_client::hub_addr().as_deref(),
+                hub_addr
+                    .as_deref()
+                    .map(|addr| crate::daemon::hub_relay::HubRoute::shared(addr, &state.hub_relay)),
             )
             .await
         } else {
@@ -3017,6 +3025,7 @@ mod tests {
         let hub_status = HubFederationStatus::new();
         let hub_nodes = HubNodesCache::new();
         let hub_auth = HubAuthStatus::new();
+        let hub_relay = crate::daemon::hub_relay::HubRelaySession::new();
         let creo_actions = crate::creo::client::CreoActionsCache::new();
         let shutdown_token = tokio_util::sync::CancellationToken::new();
         let actor_registry = Arc::new(RwLock::new(ActorRegistry::new()));
@@ -3042,6 +3051,7 @@ mod tests {
             hub_status: hub_status.clone(),
             hub_nodes: hub_nodes.clone(),
             hub_auth: hub_auth.clone(),
+            hub_relay: hub_relay.clone(),
             creo_actions: creo_actions.clone(),
             shutdown_token: shutdown_token.clone(),
             actor_registry: actor_registry.clone(),
@@ -3065,6 +3075,7 @@ mod tests {
         assert_eq!(state.hub_status.get().as_str(), "connected", "hub_status");
         hub_auth.set(HubAuthState::Credentialed);
         assert_eq!(state.hub_auth.get().as_str(), "credentialed", "hub_auth");
+        assert!(state.hub_relay.shares_with(&hub_relay), "hub_relay");
         hub_nodes.set(vec![NodeEntry {
             node_id: "node-1".to_string(),
             endpoints: vec!["[::1]:12879".to_string()],
@@ -3196,6 +3207,7 @@ mod tests {
             hub_status: Default::default(),
             hub_nodes: Default::default(),
             hub_auth: Default::default(),
+            hub_relay: Default::default(),
             creo_actions: Default::default(),
             shutdown_token: tokio_util::sync::CancellationToken::new(),
             actor_registry: Arc::new(RwLock::new(ActorRegistry::new())),

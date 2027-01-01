@@ -928,19 +928,35 @@ pub(crate) async fn dispatch_wire(
     dispatch_wire_with_lanes(store, notifier, delivery_notify, None, method, payload).await
 }
 
-/// relay の送信元 label で旧 peer の未修飾 identity を補う。判明しない場合は envelope の情報を残す。
+/// relay の transport 送信元を論理 `handle` に直して `federation_from` を補う。
 pub(crate) async fn dispatch_relay(
     store: &WiremsgStore,
     notifier: &WireNotifier,
     delivery_notify: &tokio::sync::Notify,
     inbound: &super::hub_client::RelayInbound,
+    nodes: &super::hub_client::HubNodesCache,
+    session: &super::hub_relay::HubRelaySession,
 ) -> Result<serde_json::Value, String> {
     let mut payload = inbound.payload.clone();
     let object = payload
         .as_object_mut()
         .ok_or("wire relay: envelope must be an object")?;
-    if !inbound.from.trim().is_empty() {
-        object.insert("federation_from".into(), inbound.from.clone().into());
+    let transport = inbound.from.trim();
+    let handle = if transport.starts_with(crate::node::node_id::NODE_ID_PREFIX) {
+        match super::hub_relay::resolve_peer_handle(transport, nodes, session).await {
+            Some(handle) => Some(handle),
+            // 実 handle を引けない時は、送信元が envelope に書いた handle を node_id で潰さない。
+            None => object
+                .get("federation_from")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty())
+                .then(|| transport.to_string()),
+        }
+    } else {
+        (!transport.is_empty()).then(|| transport.to_string())
+    };
+    if let Some(handle) = handle {
+        object.insert("federation_from".into(), handle.into());
     }
     dispatch_wire(store, notifier, delivery_notify, "send", payload).await
 }
