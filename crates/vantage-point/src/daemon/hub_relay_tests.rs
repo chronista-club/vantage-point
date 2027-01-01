@@ -17,10 +17,16 @@ use unison::network::{MessageType, ProtocolMessage, UnisonStream};
 
 const REJECTION: &str = "field 'from' must be a node_id registered on this connection";
 
+/// この宛先への relay は `release_stalled` まで status を返さない。
+const STALLED: &str = "nd_stalled";
+
 #[derive(Default)]
 struct HubState {
-    nodes: HashMap<String, (Value, Arc<ConnectionContext>)>,
-    /// (接続, その接続で Register 済みの node_id)
+    /// 実物の `hub_resource`。切断では消えず、`Unregister` でだけ消える。
+    rows: HashMap<String, Value>,
+    /// 実物の `RelayRegistry`。切断で消える。
+    live: HashMap<String, Arc<ConnectionContext>>,
+    /// (接続, その接続で検証済みの node_id)
     verified: BTreeSet<(uuid::Uuid, String)>,
     registers: Vec<String>,
     /// 受け付けた relay の `open.from`。
@@ -28,6 +34,7 @@ struct HubState {
 }
 
 struct StrictHub {
+    release_stalled: Arc<tokio::sync::Notify>,
     state: Arc<Mutex<HubState>>,
     open_relays: Arc<AtomicUsize>,
     handle: unison::ServerHandle,
@@ -38,8 +45,14 @@ fn event(method: &str, payload: Value) -> ProtocolMessage {
     ProtocolMessage::new_with_json(0, method.into(), MessageType::Event, payload).unwrap()
 }
 
-/// `handle_relay`（chronista-hub の unison_server.rs）と同じ順で検証し、同じ文言で拒否する。
-async fn relay(state: &Mutex<HubState>, ctx: &ConnectionContext, stream: &UnisonStream) {
+/// `handle_relay`（chronista-hub の unison_server.rs）の送信元検証と在席判定を再現する。
+/// scope の認可と宛先の可視性は、全 node が同じ所有者のものという前提で省く。
+async fn relay(
+    state: &Mutex<HubState>,
+    release_stalled: &tokio::sync::Notify,
+    ctx: &ConnectionContext,
+    stream: &UnisonStream,
+) {
     let status =
         |status: &str, detail: &str| event("status", json!({ "status": status, "detail": detail }));
     let Ok(open) = stream.recv_frame().await else {
@@ -52,7 +65,7 @@ async fn relay(state: &Mutex<HubState>, ctx: &ConnectionContext, stream: &Unison
         let mut state = state.lock().unwrap();
         if state.verified.contains(&(ctx.connection_id, from.clone())) {
             state.relayed_from.push(from.clone());
-            Ok(state.nodes.get(&to).map(|(_, ctx)| ctx.clone()))
+            Ok(state.live.get(&to).cloned())
         } else {
             Err(())
         }
@@ -68,6 +81,9 @@ async fn relay(state: &Mutex<HubState>, ctx: &ConnectionContext, stream: &Unison
             return;
         }
     };
+    if to == STALLED {
+        release_stalled.notified().await;
+    }
     let out = target.open_server_stream("relay").await.unwrap();
     out.send_frame(&event("open", json!({ "from": from })))
         .await
@@ -82,9 +98,15 @@ async fn relay(state: &Mutex<HubState>, ctx: &ConnectionContext, stream: &Unison
 
 impl StrictHub {
     async fn start() -> Self {
+        Self::start_as(Some("usr_test")).await
+    }
+
+    /// `owner` は接続の認証主体。匿名（`None`）の Register は受理されるが、検証済みにはならない。
+    async fn start_as(owner: Option<&'static str>) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let state = Arc::new(Mutex::new(HubState::default()));
         let open_relays = Arc::new(AtomicUsize::new(0));
+        let release_stalled = Arc::new(tokio::sync::Notify::new());
         let server = unison::ProtocolServer::with_identity("strict-hub", "1", "test");
         let nodes_state = state.clone();
         server
@@ -94,42 +116,31 @@ impl StrictHub {
                     let channel: UnisonChannel = UnisonChannel::new(stream);
                     while let Ok(msg) = channel.recv().await {
                         let payload = msg.payload_as_value().unwrap();
-                        let reply = {
-                            let mut state = state.lock().unwrap();
-                            if msg.method == "Register" {
-                                let node_id = payload["node_id"].as_str().unwrap().to_string();
-                                let mut entry = payload.clone();
-                                entry["registered_at"] =
-                                    format!("{:04}", state.registers.len()).into();
-                                entry["owner"] = "usr_test".into();
-                                state.registers.push(node_id.clone());
-                                state.verified.insert((ctx.connection_id, node_id.clone()));
-                                state.nodes.insert(node_id, (entry.clone(), ctx.clone()));
-                                entry
-                            } else {
-                                let nodes: Vec<_> =
-                                    state.nodes.values().map(|(e, _)| e.clone()).collect();
-                                json!({ "nodes": nodes })
-                            }
-                        };
+                        let reply =
+                            state
+                                .lock()
+                                .unwrap()
+                                .nodes_request(&msg.method, payload, &ctx, owner);
                         channel.send_response(msg.id, &msg.method, &reply).await?;
                     }
                     let mut state = state.lock().unwrap();
                     state.verified.retain(|(id, _)| *id != ctx.connection_id);
                     state
-                        .nodes
-                        .retain(|_, (_, owner)| owner.connection_id != ctx.connection_id);
+                        .live
+                        .retain(|_, live| live.connection_id != ctx.connection_id);
                     Ok(())
                 }
             })
             .await;
         let (relay_state, relays) = (state.clone(), open_relays.clone());
+        let stalled = release_stalled.clone();
         server
             .register_channel("relay", move |ctx, stream| {
                 let (state, relays) = (relay_state.clone(), relays.clone());
+                let stalled = stalled.clone();
                 async move {
                     relays.fetch_add(1, Ordering::SeqCst);
-                    relay(&state, &ctx, &stream).await;
+                    relay(&state, &stalled, &ctx, &stream).await;
                     relays.fetch_sub(1, Ordering::SeqCst);
                     Ok(())
                 }
@@ -138,6 +149,7 @@ impl StrictHub {
         let handle = Arc::new(server).listener("[::1]:0").spawn().await.unwrap();
         let addr = handle.local_addr().to_string();
         Self {
+            release_stalled,
             state,
             open_relays,
             handle,
@@ -153,9 +165,69 @@ impl StrictHub {
         self.state.lock().unwrap().relayed_from.clone()
     }
 
-    fn online(&self, prefix: &str) -> usize {
-        let state = self.state.lock().unwrap();
-        state.nodes.keys().filter(|n| n.starts_with(prefix)).count()
+    /// 一時 node の登録の行と接続がどちらも残っていない。
+    async fn wait_reclaimed(&self, prefix: &str) {
+        wait_until("一時 node の登録の行が消える", || {
+            let state = self.state.lock().unwrap();
+            !state.rows.keys().any(|n| n.starts_with(prefix))
+        })
+        .await;
+        wait_until("一時接続が閉じる", || {
+            let state = self.state.lock().unwrap();
+            !state.verified.iter().any(|(_, n)| n.starts_with(prefix))
+        })
+        .await;
+    }
+
+    async fn wait_relays_closed(&self) {
+        wait_until("relay stream が閉じる", || {
+            self.open_relays.load(Ordering::SeqCst) == 0
+        })
+        .await;
+    }
+}
+
+impl HubState {
+    fn nodes_request(
+        &mut self,
+        method: &str,
+        payload: Value,
+        ctx: &Arc<ConnectionContext>,
+        owner: Option<&str>,
+    ) -> Value {
+        let node_id = payload["node_id"].as_str().unwrap_or_default().to_string();
+        match method {
+            "Register" => {
+                let mut row = payload;
+                row["registered_at"] = format!("{:04}", self.registers.len()).into();
+                row["owner"] = owner.into();
+                self.registers.push(node_id.clone());
+                if owner.is_some() {
+                    self.verified.insert((ctx.connection_id, node_id.clone()));
+                }
+                self.live.insert(node_id.clone(), ctx.clone());
+                self.rows.insert(node_id, row.clone());
+                row
+            }
+            "Unregister" => {
+                // 接続の回収を別に観測するため、`verified` は切断まで残す（実物はここで外す）。
+                let removed = self.rows.remove(&node_id).is_some();
+                self.live.remove(&node_id);
+                json!({ "node_id": node_id, "removed": usize::from(removed) })
+            }
+            _ => {
+                let nodes: Vec<_> = self
+                    .rows
+                    .iter()
+                    .map(|(id, row)| {
+                        let mut row = row.clone();
+                        row["connected"] = self.live.contains_key(id).into();
+                        row
+                    })
+                    .collect();
+                json!({ "nodes": nodes })
+            }
+        }
     }
 }
 
@@ -312,13 +384,46 @@ async fn resident_relay_streams_do_not_accumulate() {
             .await
             .unwrap();
     }
-    wait_until("送信ごとの relay stream が閉じる", || {
-        hub.open_relays.load(Ordering::SeqCst) == 0
-    })
-    .await;
+    hub.wait_relays_closed().await;
     assert_eq!(hub.relayed_from().len(), 5);
     source.stop().await;
     target.stop().await;
+    hub.handle.shutdown().await.unwrap();
+}
+
+/// 確立待ちの途中で送信側の future が破棄されても、共有中の常駐接続に stream を残さない。
+#[tokio::test]
+async fn cancelled_relay_does_not_leak_its_stream() {
+    let hub = StrictHub::start().await;
+    let target = Resident::start(&hub, STALLED, "target.local").await;
+    let source = Resident::start(&hub, "nd_source", "source.local").await;
+    let (addr, session) = (hub.addr.clone(), source.session.clone());
+    let send = tokio::spawn(async move {
+        relay_send_to_node(HubRoute::shared(&addr, &session), STALLED, &json!({})).await
+    });
+    wait_until("Hub が relay open を受け取る", || {
+        !hub.relayed_from().is_empty()
+    })
+    .await;
+    send.abort();
+    assert!(send.await.unwrap_err().is_cancelled());
+    hub.release_stalled.notify_one();
+    hub.wait_relays_closed().await;
+    source.stop().await;
+    target.stop().await;
+    hub.handle.shutdown().await.unwrap();
+}
+
+/// Hub は匿名の Register を検証済みにしないので、未ログインでは一時 Register をしても relay で送れない。
+#[tokio::test]
+async fn anonymous_connection_cannot_relay() {
+    let hub = StrictHub::start_as(None).await;
+    let error = relay_send_to_node(HubRoute::detached(&hub.addr), "nd_target", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains(REJECTION), "{error:#}");
+    assert!(format!("{error:#}").contains("vp auth login"), "{error:#}");
+    hub.wait_reclaimed("nd_relay-").await;
     hub.handle.shutdown().await.unwrap();
 }
 
@@ -359,10 +464,7 @@ async fn transient_registration_covers_missing_resident_session() {
     let from = hub.relayed_from();
     assert_eq!(from.len(), 4);
     assert!(from.iter().all(|f| f.starts_with("nd_relay-")), "{from:?}");
-    wait_until("一時 Register が Hub から消える", || {
-        hub.online("nd_relay-") == 0
-    })
-    .await;
+    hub.wait_reclaimed("nd_relay-").await;
     target.stop().await;
     hub.handle.shutdown().await.unwrap();
 }
@@ -381,10 +483,7 @@ async fn discover_lanes_round_trips_through_resident_session() {
     assert_eq!(from.len(), 2);
     assert!(from[0].starts_with("nd_disco-"), "{from:?}");
     assert_eq!(from[1], "nd_target", "返信は常駐接続から");
-    wait_until("一時 Register が Hub から消える", || {
-        hub.online("nd_disco-") == 0
-    })
-    .await;
+    hub.wait_reclaimed("nd_disco-").await;
     target.stop().await;
     hub.handle.shutdown().await.unwrap();
 }

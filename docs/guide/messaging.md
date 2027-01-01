@@ -253,7 +253,7 @@ vp wire discover --node <handle>     # 例: vp wire discover --node taro-box
 ```
 
 - 宛先を知らないとき、相手 daemon の lane 一覧を relay 上の request-response で列挙する（在庫確認）。
-- 返るのは lane subset の配列 `{address, kind, name, state}` のみ。**allow-list で絞られ、cwd / pid / git 状態は露出しない**（`process/server.rs` の relay 応答）。
+- 返るのは lane subset の配列 `{address, kind, name, state}` のみ。**allow-list で絞られ、cwd / pid / git 状態は露出しない**（`daemon/hub_relay.rs` の `reply_lanes`）。
 - 一時的な返信受け皿として `nd_disco-*`（§3.6）を使い、10s timeout。
 
 ### 3.4 send（cross-daemon 送信）
@@ -313,8 +313,9 @@ hub 未設定など保存前の失敗は通常のエラーになる。
 - 常駐接続を使えない時（未確立 / 切断 / relay の確立に失敗）だけ、別の接続で一時 `node_id`
   `nd_relay-<uuid>`（handle は `vp-disco`）を Register して送る。相手が offline の時は張り直さない。
 - **`established` の後の失敗は再送しない**。相手に届いた可能性があり、二重配送になるため。
-- relay の stream は送信ごとに閉じ、一時接続は送信後に明示的に切断する。どちらも Rust の drop では閉じない。
-- Hub が検証済みにするのは所有者のある Register だけ。匿名接続（未ログイン / credential 失効）では relay で送れない。
+- relay の stream は送信ごとに閉じる（送信が途中で破棄されても閉じる）。
+- 一時 `node_id` は送信の 2 秒後に `Unregister` してから接続を切る。Hub は切断だけでは登録の行を消さない。
+- Hub が検証済みにするのは所有者のある Register だけ。匿名接続（未ログイン / credential 失効）では relay で送れず、`vp auth login` が要る。
 
 **受信**: `dispatch_relay` が `RelayInbound.from` から `federation_from` を次の順で決める。
 
@@ -326,7 +327,7 @@ hub 未設定など保存前の失敗は通常のエラーになる。
 
 ### 3.6 返信の ephemeral 番地 `nd_disco-*`
 
-discovery は片方向 relay の上に request-response を作る。source を返信可能にするため、`federate_discover_lanes`（`hub_client.rs`）が **一時 node_id `nd_disco-<uuid>`** を生成し、永続 registration を clobber しないよう**別接続で一時 register**する。`lanes-query` の `reply_to` に載せて target が `lanes-reply` をこの番地へ返し、**関数の終了時に接続を明示的に切断し、hub から一時 register が除去**される。`vp wire discover` 実行のたびに 1 個新規生成。
+discovery は片方向 relay の上に request-response を作る。source を返信可能にするため、`federate_discover_lanes`（`hub_client.rs`）が **一時 node_id `nd_disco-<uuid>`** を生成し、永続 registration を clobber しないよう**別接続で一時 register**する。`lanes-query` の `reply_to` に載せて target が `lanes-reply` をこの番地へ返し、**関数の終了から 2 秒後に `Unregister` して接続を切り、hub から一時 register を除去**する。`vp wire discover` 実行のたびに 1 個新規生成。
 
 ### 3.7 返信と復旧
 

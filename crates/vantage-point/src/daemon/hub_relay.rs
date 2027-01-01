@@ -9,7 +9,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::hub_client::{
-    HubClient, HubNodesCache, NodeEntry, RelayDialError, RelayInbound, TRANSIENT_DISCO_HANDLE,
+    HubAuthState, HubClient, HubNodesCache, NodeEntry, RelayDialError, RelayInbound,
+    TRANSIENT_DISCO_HANDLE,
 };
 
 /// 常駐接続が wedge した時に一時接続へ切り替えるまでの上限（どちらも payload 送信前の処理だけに使う）。
@@ -111,26 +112,54 @@ impl<'a> HubRoute<'a> {
     }
 }
 
-/// 一時接続。club-unison の background task が接続を握り続け、`HubClient` の drop だけでは QUIC 接続も
-/// Hub 側の登録も残るので、drop 時に明示的に切断する。
-pub(crate) struct TransientHub(Arc<HubClient>);
+/// 一時 node を 1 つだけ登録できる短命の接続。drop で登録と接続を回収する（どちらも自然には消えない:
+/// Hub は切断後も登録の行を残し、club-unison の background task は `HubClient` の drop 後も接続を握る）。
+pub(crate) struct TransientHub {
+    client: Arc<HubClient>,
+    node_id: std::sync::OnceLock<String>,
+}
 
 impl TransientHub {
     pub(crate) fn new(client: HubClient) -> Self {
-        Self(Arc::new(client))
+        Self {
+            client: Arc::new(client),
+            node_id: std::sync::OnceLock::new(),
+        }
     }
 
     pub(crate) fn client(&self) -> &HubClient {
-        &self.0
+        &self.client
+    }
+
+    /// 一覧ノイズにならないよう、旧 peer の `available_nodes` も除外する handle で登録する。
+    pub(crate) async fn register(&self, prefix: &str, name: &str) -> Result<String> {
+        // 応答前に破棄されても回収できるよう、要求より先に控える。
+        let node_id = self
+            .node_id
+            .get_or_init(|| format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+        self.client
+            .register(node_id, &[], TRANSIENT_DISCO_HANDLE, name)
+            .await
+            .context("一時 register に失敗")?;
+        Ok(node_id.clone())
     }
 }
 
 impl Drop for TransientHub {
     fn drop(&mut self) {
-        let client = self.0.clone();
+        let client = self.client.clone();
+        let node_id = self.node_id.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 tokio::time::sleep(TRANSIENT_LINGER).await;
+                if let Some(node_id) = node_id {
+                    let removed = client.unregister(&node_id);
+                    match tokio::time::timeout(RELAY_SETUP_TIMEOUT, removed).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!("一時 node {node_id} の登録が残る: {e:#}"),
+                        Err(_) => tracing::warn!("一時 node {node_id} の登録が残る: timeout"),
+                    }
+                }
                 client.disconnect().await;
             });
         }
@@ -170,20 +199,22 @@ pub(crate) async fn relay_send_on(
             let offline = e
                 .downcast_ref::<RelayDialError>()
                 .is_some_and(|e| matches!(e, RelayDialError::Offline(_)));
-            let e = e.context(format!("relay 確立に失敗（to={target_node}）"));
+            // Hub は所有者の無い Register を検証済みにしないので、匿名では必ず拒否される。
+            let hint = match client.auth_state() {
+                HubAuthState::Anonymous => "、Hub に匿名で接続中 — `vp auth login` が必要",
+                _ => "",
+            };
+            let e = e.context(format!("relay 確立に失敗（to={target_node}{hint}）"));
             if offline {
                 RelaySendError::Offline(e)
             } else {
                 RelaySendError::BeforeSend(e)
             }
         })?;
-    let sent = dial
-        .send(envelope)
+    dial.send(envelope)
         .await
         .context("relay envelope 送信に失敗")
-        .map_err(RelaySendError::AfterSend);
-    dial.close().await;
-    sent
+        .map_err(RelaySendError::AfterSend)
 }
 
 pub(crate) enum RelayLink {
@@ -234,20 +265,13 @@ impl RelayLink {
                 return relay_send_on(&session.client, target_node, &session.node_id, envelope)
                     .await;
             }
-            Self::Transient(hub) => hub.client(),
+            Self::Transient(hub) => hub,
         };
-        // 一覧ノイズにならないよう、旧 peer の `available_nodes` も除外する handle で登録する。
-        let node_id = format!("nd_relay-{}", uuid::Uuid::new_v4().simple());
-        hub.register(
-            &node_id,
-            &[],
-            TRANSIENT_DISCO_HANDLE,
-            "VP relay (transient)",
-        )
-        .await
-        .context("一時 register に失敗")
-        .map_err(RelaySendError::BeforeSend)?;
-        relay_send_on(hub, target_node, &node_id, envelope).await
+        let node_id = hub
+            .register("nd_relay", "VP relay (transient)")
+            .await
+            .map_err(RelaySendError::BeforeSend)?;
+        relay_send_on(hub.client(), target_node, &node_id, envelope).await
     }
 
     pub(crate) async fn send(self, addr: &str, target_node: &str, envelope: &Value) -> Result<()> {

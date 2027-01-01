@@ -423,16 +423,11 @@ impl HubClient {
             .context("relay チャネル open が timeout")?
             .map_err(|e| anyhow::anyhow!("relay チャネル open 失敗: {}", e))?;
         let dial = RelayDial {
-            ch,
+            ch: Arc::new(ch),
             to: to_node_id.to_string(),
         };
-        match dial.establish(from_node_id).await {
-            Ok(()) => Ok(dial),
-            Err(e) => {
-                dial.close().await;
-                Err(e)
-            }
-        }
+        dial.establish(from_node_id).await?;
+        Ok(dial)
     }
 
     pub async fn register(
@@ -458,6 +453,18 @@ impl HubClient {
         }
         serde_json::from_value::<NodeEntry>(resp.clone())
             .with_context(|| format!("Register レスポンスのパースに失敗（応答: {resp}）"))
+    }
+
+    pub(crate) async fn unregister(&self, node_id: &str) -> Result<()> {
+        let resp: serde_json::Value = self
+            .ch
+            .request("Unregister", &json!({ "node_id": node_id }))
+            .await
+            .map_err(|e| anyhow::anyhow!("nodes.Unregister 失敗: {}", e))?;
+        if let Some(err) = hub_reply_error(&resp) {
+            anyhow::bail!("hub が Unregister を拒否しました: {err}");
+        }
+        Ok(())
     }
 
     pub async fn discover(&self) -> Result<Vec<NodeEntry>> {
@@ -571,8 +578,24 @@ pub(crate) enum RelayDialError {
 }
 
 pub struct RelayDial {
-    ch: UnisonChannel,
+    ch: Arc<UnisonChannel>,
     to: String,
+}
+
+/// `UnisonChannel` は drop しても受信 task が stream を握り続ける。閉じないと、共有中の常駐接続に送信の
+/// たび stream が残り、QUIC の同時 stream 上限で送信できなくなる。送信 future が途中で破棄されても
+/// 回収できるよう、明示 close でなく drop で閉じる。
+impl Drop for RelayDial {
+    fn drop(&mut self) {
+        let ch = self.ch.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(e) = ch.close().await {
+                    tracing::debug!("relay stream の close に失敗: {e}");
+                }
+            });
+        }
+    }
 }
 
 impl RelayDial {
@@ -598,14 +621,6 @@ impl RelayDial {
                 detail,
                 self.to
             ),
-        }
-    }
-
-    /// drop では stream が閉じない（`UnisonChannel` の受信 task が stream を握る）。閉じないと、共有中の
-    /// 常駐接続に送信のたび stream が残り、QUIC の同時 stream 上限で送信できなくなる。
-    pub async fn close(&self) {
-        if let Err(e) = self.ch.close().await {
-            tracing::debug!("relay stream の close に失敗 (to={}): {e}", self.to);
         }
     }
 
@@ -727,7 +742,6 @@ pub async fn federate_discover_lanes(
     target_node_handle: &str,
 ) -> Result<Vec<Value>> {
     let request_id = uuid::Uuid::new_v4().to_string();
-    let temp_node = format!("nd_disco-{}", uuid::Uuid::new_v4().simple());
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Value>();
     let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
@@ -754,15 +768,10 @@ pub async fn federate_discover_lanes(
             .context("discover-lanes: hub 接続に失敗")?,
     );
     let client = hub.client();
-    client
-        .register(
-            &temp_node,
-            &[],
-            TRANSIENT_DISCO_HANDLE,
-            "VP discovery (transient)",
-        )
+    let temp_node = hub
+        .register("nd_disco", "VP discovery (transient)")
         .await
-        .context("discover-lanes: 一時 register に失敗")?;
+        .context("discover-lanes")?;
 
     let nodes = client.discover().await.context("discover-lanes")?;
     let target_node = entry_by_handle(&nodes, target_node_handle)
@@ -777,7 +786,7 @@ pub async fn federate_discover_lanes(
         .await
         .map_err(|e| e.into_inner().context("discover-lanes: query 送信に失敗"))?;
 
-    // 一時 register は `hub` の drop が接続ごと切って回収する。
+    // 一時 register と接続は `hub` の drop が回収する。
     let lanes = tokio::time::timeout(Duration::from_secs(10), rx)
         .await
         .map_err(|_| {
