@@ -11,6 +11,10 @@ use unison::ProtocolClient;
 use unison::network::channel::UnisonChannel;
 use unison::network::{ClientConnectionEvent, ClientConnectionEventReceiver, NetworkError};
 
+use super::hub_relay::{
+    HubRelaySession, HubRoute, RELAY_SETUP_TIMEOUT, RelayLink, TransientHub, relay_send_on,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubFederationState {
     Disabled,
@@ -412,40 +416,22 @@ impl HubClient {
         }
     }
 
+    /// `from_node_id` は、この接続で [`Self::register`] 済みの `node_id`（Hub が接続ごとに検証する）。
     pub async fn dial_relay(&self, to_node_id: &str, from_node_id: &str) -> Result<RelayDial> {
-        let ch = self
-            .client
-            .open_channel("relay")
+        let ch = tokio::time::timeout(RELAY_SETUP_TIMEOUT, self.client.open_channel("relay"))
             .await
+            .context("relay チャネル open が timeout")?
             .map_err(|e| anyhow::anyhow!("relay チャネル open 失敗: {}", e))?;
-        ch.send_event("open", &json!({ "to": to_node_id, "from": from_node_id }))
-            .await
-            .map_err(|e| anyhow::anyhow!("relay open 宣言の送信に失敗: {}", e))?;
-        let status = ch
-            .recv()
-            .await
-            .map_err(|e| anyhow::anyhow!("relay status 受信に失敗: {}", e))?;
-        let v = status
-            .payload_as_value()
-            .map_err(|e| anyhow::anyhow!("relay status の parse に失敗: {}", e))?;
-        let detail = v.get("detail").and_then(Value::as_str).unwrap_or_default();
-        match v.get("status").and_then(Value::as_str) {
-            Some("established") => Ok(RelayDial {
-                ch,
-                to: to_node_id.to_string(),
-            }),
-            Some("offline") => {
-                anyhow::bail!(
-                    "relay target offline（reconcile 対象 D3-c）: {}",
-                    to_node_id
-                )
+        let dial = RelayDial {
+            ch,
+            to: to_node_id.to_string(),
+        };
+        match dial.establish(from_node_id).await {
+            Ok(()) => Ok(dial),
+            Err(e) => {
+                dial.close().await;
+                Err(e)
             }
-            other => anyhow::bail!(
-                "relay 確立失敗: status={:?} detail={} to={}",
-                other,
-                detail,
-                to_node_id
-            ),
         }
     }
 
@@ -506,6 +492,13 @@ impl HubClient {
 
     pub async fn is_connected(&self) -> bool {
         self.client.is_connected().await
+    }
+
+    /// drop では接続が閉じない（club-unison の background task が接続を握る）ので、回収したい接続はこれで切る。
+    pub(crate) async fn disconnect(&self) {
+        if let Err(e) = self.client.disconnect().await {
+            tracing::debug!("hub 切断に失敗: {e}");
+        }
     }
 }
 
@@ -571,12 +564,51 @@ pub struct RelayInbound {
     pub payload: Value,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RelayDialError {
+    #[error("relay target offline（reconcile 対象 D3-c）: {0}")]
+    Offline(String),
+}
+
 pub struct RelayDial {
     ch: UnisonChannel,
     to: String,
 }
 
 impl RelayDial {
+    async fn establish(&self, from_node_id: &str) -> Result<()> {
+        self.ch
+            .send_event("open", &json!({ "to": self.to, "from": from_node_id }))
+            .await
+            .map_err(|e| anyhow::anyhow!("relay open 宣言の送信に失敗: {}", e))?;
+        let status = tokio::time::timeout(RELAY_SETUP_TIMEOUT, self.ch.recv())
+            .await
+            .context("relay status 待ちが timeout")?
+            .map_err(|e| anyhow::anyhow!("relay status 受信に失敗: {}", e))?;
+        let v = status
+            .payload_as_value()
+            .map_err(|e| anyhow::anyhow!("relay status の parse に失敗: {}", e))?;
+        let detail = v.get("detail").and_then(Value::as_str).unwrap_or_default();
+        match v.get("status").and_then(Value::as_str) {
+            Some("established") => Ok(()),
+            Some("offline") => Err(RelayDialError::Offline(self.to.clone()).into()),
+            other => anyhow::bail!(
+                "relay 確立失敗: status={:?} detail={} to={}",
+                other,
+                detail,
+                self.to
+            ),
+        }
+    }
+
+    /// drop では stream が閉じない（`UnisonChannel` の受信 task が stream を握る）。閉じないと、共有中の
+    /// 常駐接続に送信のたび stream が残り、QUIC の同時 stream 上限で送信できなくなる。
+    pub async fn close(&self) {
+        if let Err(e) = self.ch.close().await {
+            tracing::debug!("relay stream の close に失敗 (to={}): {e}", self.to);
+        }
+    }
+
     pub async fn send(&self, payload: &Value) -> Result<()> {
         self.ch
             .send_event("data", payload)
@@ -589,25 +621,8 @@ impl RelayDial {
     }
 }
 
-async fn relay_send_on(
-    client: &HubClient,
-    target_node: &str,
-    from_label: &str,
-    envelope: &Value,
-) -> Result<()> {
-    let dial = client
-        .dial_relay(target_node, from_label)
-        .await
-        .with_context(|| format!("relay 確立に失敗（to={target_node}）"))?;
-    dial.send(envelope)
-        .await
-        .context("relay envelope 送信に失敗")?;
-    Ok(())
-}
-
-async fn discover_entry_by_handle(client: &HubClient, handle: &str) -> Result<NodeEntry> {
-    let nodes = client.discover().await.context("discover に失敗")?;
-    let target = pick_latest_by_handle(&nodes, handle).ok_or_else(|| {
+fn entry_by_handle(nodes: &[NodeEntry], handle: &str) -> Result<NodeEntry> {
+    let target = pick_latest_by_handle(nodes, handle).ok_or_else(|| {
         anyhow::anyhow!(
             "daemon '{}' が hub registry に居ない（discover {} 件）",
             handle,
@@ -652,30 +667,26 @@ pub fn available_nodes(nodes: Vec<NodeEntry>, own_handle: &str) -> Vec<NodeEntry
 }
 
 pub async fn relay_send_to_node(
-    hub_addr: &str,
+    route: HubRoute<'_>,
     target_node: &str,
-    from_label: &str,
     envelope: &Value,
 ) -> Result<()> {
-    let client = HubClient::connect(hub_addr, 3)
+    let link = RelayLink::open(route).await.context("relay-send")?;
+    link.send(route.addr, target_node, envelope)
         .await
-        .context("relay-send: hub 接続に失敗")?;
-    relay_send_on(&client, target_node, from_label, envelope).await
+        .context("relay-send")
 }
 
 pub async fn federate_wire_send(
-    hub_addr: &str,
+    route: HubRoute<'_>,
     target_node_handle: &str,
-    from_label: &str,
     envelope: &Value,
 ) -> Result<()> {
-    let client = HubClient::connect(hub_addr, 3)
-        .await
-        .context("federate-send: hub 接続に失敗")?;
+    let link = RelayLink::open(route).await.context("federate-send")?;
     federate_wire_send_on(
-        &client,
+        link,
+        route.addr,
         target_node_handle,
-        from_label,
         envelope,
         super::dialer::direct_enabled(),
     )
@@ -683,15 +694,14 @@ pub async fn federate_wire_send(
 }
 
 async fn federate_wire_send_on(
-    client: &HubClient,
+    mut link: RelayLink,
+    hub_addr: &str,
     target_node_handle: &str,
-    from_label: &str,
     envelope: &Value,
     direct_enabled: bool,
 ) -> Result<()> {
-    let entry = discover_entry_by_handle(client, target_node_handle)
-        .await
-        .context("federate-send")?;
+    let nodes = link.discover(hub_addr).await.context("federate-send")?;
+    let entry = entry_by_handle(&nodes, target_node_handle).context("federate-send")?;
     if direct_enabled && !entry.endpoints.is_empty() {
         match super::dialer::wire_send_direct(&entry, envelope).await {
             Ok(()) => {
@@ -704,7 +714,7 @@ async fn federate_wire_send_on(
             Err(super::dialer::DirectSendError::AfterSend(e)) => return Err(e),
         }
     }
-    relay_send_on(client, &entry.node_id, from_label, envelope)
+    link.send(hub_addr, &entry.node_id, envelope)
         .await
         .context("federate-send")?;
     tracing::info!(node_id = %entry.node_id, "federation send via=relay");
@@ -738,9 +748,12 @@ pub async fn federate_discover_lanes(
         }
     };
 
-    let client = HubClient::connect_with_inbound(hub_addr, 3, on_reply)
-        .await
-        .context("discover-lanes: hub 接続に失敗")?;
+    let hub = TransientHub::new(
+        HubClient::connect_with_inbound(hub_addr, 3, on_reply)
+            .await
+            .context("discover-lanes: hub 接続に失敗")?,
+    );
+    let client = hub.client();
     client
         .register(
             &temp_node,
@@ -751,8 +764,8 @@ pub async fn federate_discover_lanes(
         .await
         .context("discover-lanes: 一時 register に失敗")?;
 
-    let target_node = discover_entry_by_handle(&client, target_node_handle)
-        .await
+    let nodes = client.discover().await.context("discover-lanes")?;
+    let target_node = entry_by_handle(&nodes, target_node_handle)
         .context("discover-lanes")?
         .node_id;
     let query = json!({
@@ -760,11 +773,11 @@ pub async fn federate_discover_lanes(
         "request_id": request_id,
         "reply_to": temp_node,
     });
-    relay_send_on(&client, &target_node, &temp_node, &query)
+    relay_send_on(client, &target_node, &temp_node, &query)
         .await
-        .context("discover-lanes: query 送信に失敗")?;
+        .map_err(|e| e.into_inner().context("discover-lanes: query 送信に失敗"))?;
 
-    // connection は関数 scope 終了で drop され、一時 register は hub から除去される。
+    // 一時 register は `hub` の drop が接続ごと切って回収する。
     let lanes = tokio::time::timeout(Duration::from_secs(10), rx)
         .await
         .map_err(|_| {
@@ -820,6 +833,7 @@ pub async fn run_hub_federation<F, Fut>(
     status: HubFederationStatus,
     nodes: HubNodesCache,
     auth: HubAuthStatus,
+    relay_session: HubRelaySession,
     shutdown: CancellationToken,
     on_relay: F,
     rooms: Option<Arc<super::hub_rooms::RoomBridgeDeps>>,
@@ -855,8 +869,14 @@ pub async fn run_hub_federation<F, Fut>(
                 // Room 購読はこの接続の寿命に従う（切断・再接続・shutdown で止まり、次の接続で張り直す）。
                 let rooms_cancel = shutdown.child_token();
                 let mut room_bridge = None;
+                // 切断・早期 return・task の drop のどれでも共有を止める。
+                let mut relay_guard = None;
                 match registered {
                     Ok(entry) => {
+                        if !node_id.is_empty() {
+                            relay_guard =
+                                Some(relay_session.publish(&addr, &node_id, client.clone()));
+                        }
                         status.set(HubFederationState::Connected);
                         room_bridge = start_room_bridge(
                             &client,
@@ -967,6 +987,7 @@ pub async fn run_hub_federation<F, Fut>(
                         }
                     }
                 }
+                drop(relay_guard);
                 rooms_cancel.cancel();
                 if let Some(bridge) = room_bridge {
                     let _ = tokio::time::timeout(Duration::from_secs(2), bridge).await;
@@ -1291,7 +1312,7 @@ mod tests {
             "to": ["agent@nostos/lead"],
             "body": { "kind": "event", "text": "遠方 node からの wire" }
         });
-        federate_wire_send(&addr, "vp-wire-target", "vp-wire-source", &envelope)
+        federate_wire_send(HubRoute::detached(&addr), "vp-wire-target", &envelope)
             .await
             .expect("federate_wire_send");
 
@@ -1350,8 +1371,7 @@ mod tests {
                         { "address": "agent@nostos/wing-a", "kind": "sub", "state": "running" },
                     ],
                 });
-                let from = resolve_handle(None);
-                let _ = relay_send_to_node(&hub_addr, reply_to, &from, &reply).await;
+                let _ = relay_send_to_node(HubRoute::detached(&hub_addr), reply_to, &reply).await;
             }
         };
         let target = HubClient::connect_with_inbound(&addr, 5, on_query)

@@ -147,7 +147,7 @@ pub(crate) async fn send(
     lanes: Option<&[(String, crate::repo::lane::LaneInfo)]>,
     mut payload: Value,
     own: &str,
-    hub_addr: Option<&str>,
+    hub: Option<super::hub_relay::HubRoute<'_>>,
 ) -> Result<Value, String> {
     let explicit = payload
         .get("node")
@@ -191,7 +191,7 @@ pub(crate) async fn send(
     {
         hosts.insert(node);
     }
-    if !hosts.is_empty() && hub_addr.is_none() {
+    if !hosts.is_empty() && hub.is_none() {
         return Err("wire: hub addr 未設定（env CHRONISTA_HUB_ADDR / config.kdl hub-addr）— federation 無効".into());
     }
     let envelopes: Vec<_> = hosts
@@ -214,8 +214,7 @@ pub(crate) async fn send(
     }
     let mut routes = Vec::new();
     for (host, wire) in envelopes {
-        let result =
-            super::hub_client::federate_wire_send(hub_addr.unwrap(), &host, own, &wire).await;
+        let result = super::hub_client::federate_wire_send(hub.unwrap(), &host, &wire).await;
         routes.push(match result {
             Ok(()) => json!({"node": host, "status": "sent"}),
             Err(error) => {

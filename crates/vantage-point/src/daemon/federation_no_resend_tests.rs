@@ -84,13 +84,17 @@ async fn delivery_case(mode: &'static str) {
     let client = build_hub_client(&addr).unwrap();
     client.connect(&addr).await.unwrap();
     let ch = client.open_channel("nodes").await.unwrap();
-    let client = HubClient {
+    let client = Arc::new(HubClient {
         client,
         ch,
         credentialed: false,
-    };
-    let result =
-        federate_wire_send_on(&client, "target", "source", &json!({"id":"once"}), true).await;
+    });
+    let session = HubRelaySession::new();
+    let _guard = session.publish(&addr, "source", client.clone());
+    let link = RelayLink::open(HubRoute::shared(&addr, &session))
+        .await
+        .unwrap();
+    let result = federate_wire_send_on(link, &addr, "target", &json!({"id":"once"}), true).await;
     let relay_calls = relay.load(Ordering::SeqCst);
     let direct_calls = direct.load(Ordering::SeqCst);
     client.client.disconnect().await.unwrap();

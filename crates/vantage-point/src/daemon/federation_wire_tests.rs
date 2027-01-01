@@ -1,6 +1,7 @@
 // Action Memory: mem_1ChqooXgc1iFTuXYMvxdWR
 use super::*;
 use crate::capability::{WireNotifier, WiremsgStore};
+use crate::daemon::hub_relay::HubRoute;
 use crate::daemon::wire_ops::{deliver_prepared, prepare_wire_message};
 use std::sync::Arc;
 
@@ -259,7 +260,7 @@ async fn federation_delivery_routes_over_quic_and_records_partial_failure() {
     let addr = hub.local_addr().to_string();
     let result = send(&source, &WireNotifier::new(), &tokio::sync::Notify::new(), None,
         json!({"from":"agent@world", "to":["agent@b.local/world", "agent@b.local/main", "agent@local", "agent@missing.local/world"],
-            "body":{"message":"mixed"}}), "a.local", Some(&addr)).await.unwrap();
+            "body":{"message":"mixed"}}), "a.local", Some(HubRoute::detached(&addr))).await.unwrap();
     assert_eq!(result["status"], "partial");
     assert_eq!(result["notified"], 1);
     assert_eq!(result["federated"][0]["status"], "sent");
@@ -307,7 +308,7 @@ async fn federation_delivery_explicit_short_handle_retains_destination() {
         json!({"node":"short-peer", "from":"agent@world", "to":["agent@world", "agent@main"],
             "body":{"message":"explicit", "category":"command"}}),
         "short-source",
-        Some(&addr),
+        Some(HubRoute::detached(&addr)),
     )
     .await
     .unwrap();
@@ -398,7 +399,7 @@ async fn federation_delivery_duplicate_outgoing_does_not_claim_remote_success() 
         None,
         payload.clone(),
         "own.local",
-        Some(&addr),
+        Some(HubRoute::detached(&addr)),
     )
     .await
     .unwrap();
@@ -410,7 +411,7 @@ async fn federation_delivery_duplicate_outgoing_does_not_claim_remote_success() 
         None,
         payload,
         "own.local",
-        Some(&addr),
+        Some(HubRoute::detached(&addr)),
     )
     .await
     .unwrap();
@@ -430,9 +431,16 @@ async fn federation_delivery_relay_legacy_sender_uses_transport_handle() {
         payload: json!({"from":"agent@daemon", "to":[format!("agent@{own}/world")],
             "reply_to":"old-db-parent", "body":{"message":"legacy"}}),
     };
-    let result = super::super::wire_ops::dispatch_relay(&store, &notifier, &notify, &inbound)
-        .await
-        .unwrap();
+    let result = super::super::wire_ops::dispatch_relay(
+        &store,
+        &notifier,
+        &notify,
+        &inbound,
+        &Default::default(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(result["notified"], 1);
     let messages = store.recv("agent@world").await.unwrap();
     assert_eq!(messages[0].from, "agent@peer.local/world");
@@ -442,9 +450,16 @@ async fn federation_delivery_relay_legacy_sender_uses_transport_handle() {
         payload: json!("invalid"),
     };
     assert!(
-        super::super::wire_ops::dispatch_relay(&store, &notifier, &notify, &invalid)
-            .await
-            .is_err()
+        super::super::wire_ops::dispatch_relay(
+            &store,
+            &notifier,
+            &notify,
+            &invalid,
+            &Default::default(),
+            &Default::default()
+        )
+        .await
+        .is_err()
     );
 }
 

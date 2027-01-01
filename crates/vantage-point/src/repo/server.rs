@@ -441,6 +441,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
     let hub_status = crate::daemon::hub_client::HubFederationStatus::new();
     let hub_nodes = crate::daemon::hub_client::HubNodesCache::new();
     let hub_auth = crate::daemon::hub_client::HubAuthStatus::new();
+    let hub_relay = crate::daemon::hub_relay::HubRelaySession::new();
     let creo_actions = crate::creo::client::CreoActionsCache::new();
     // 部品はここで 1 度だけ作り共有する（別々に new() すると wire の起床が届かない）。
     let actor_registry = Arc::new(RwLock::new(crate::capability::ActorRegistry::new()));
@@ -621,6 +622,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
             hub_status: hub_status.clone(),
             hub_nodes: hub_nodes.clone(),
             hub_auth: hub_auth.clone(),
+            hub_relay: hub_relay.clone(),
             creo_actions: creo_actions.clone(),
             shutdown_token: shutdown_token.clone(),
             actor_registry: actor_registry.clone(),
@@ -688,91 +690,16 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                     crate::daemon::hub_rooms::default_cursor_path(),
                 ))
             });
-        let wire_store = wiremsg_store.clone();
-        let wire_notifier = wire_notifier.clone();
-        let wire_notify = delivery_notify.clone();
-        let fed_lane_registry = daemon_cap.read().await.lane_registry_ref();
-        let fed_hub_addr = hub_addr.clone();
-        let on_relay = move |inbound: crate::daemon::hub_client::RelayInbound| {
-            let store = wire_store.clone();
-            let notifier = wire_notifier.clone();
-            let notify = wire_notify.clone();
-            let lane_registry = fed_lane_registry.clone();
-            let hub_addr = fed_hub_addr.clone();
-            async move {
-                let kind = inbound
-                    .payload
-                    .get("kind")
-                    .and_then(|k| k.as_str())
-                    .unwrap_or("wire");
-                if kind == "lanes-query" {
-                    let Some(reply_to) = inbound.payload.get("reply_to").and_then(|v| v.as_str())
-                    else {
-                        tracing::warn!("lanes-query に reply_to が無い — drop");
-                        return;
-                    };
-                    let request_id = inbound
-                        .payload
-                        .get("request_id")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                    // 未認証の相手にも返り得るので {address, kind, name, state} の allow-list に絞る。
-                    let lanes: Vec<serde_json::Value> = {
-                        let reg = lane_registry.read().await;
-                        reg.values()
-                            .flatten()
-                            .filter_map(|l| serde_json::to_value(l).ok())
-                            .map(|v| {
-                                serde_json::json!({
-                                    "address": v.get("address"),
-                                    "kind": v.get("kind"),
-                                    "name": v.get("name"),
-                                    "state": v.get("state"),
-                                })
-                            })
-                            .collect()
-                    };
-                    let n = lanes.len();
-                    let reply = serde_json::json!({
-                        "kind": "lanes-reply",
-                        "request_id": request_id,
-                        "lanes": lanes,
-                    });
-                    let from_label = crate::daemon::hub_client::resolve_handle(None);
-                    match crate::daemon::hub_client::relay_send_to_node(
-                        &hub_addr,
-                        reply_to,
-                        &from_label,
-                        &reply,
-                    )
-                    .await
-                    {
-                        Ok(_) => tracing::info!("lanes-query に応答: {n} lanes → {reply_to}"),
-                        Err(e) => tracing::warn!("lanes-reply 返信に失敗（to={reply_to}）: {e}"),
-                    }
-                    return;
-                }
-                let Some(store) = store else {
-                    tracing::warn!(
-                        from = %inbound.from,
-                        "federation relay 受信したが wire store 不在（db なし）— drop"
-                    );
-                    return;
-                };
-                match crate::daemon::wire_ops::dispatch_relay(&store, &notifier, &notify, &inbound)
-                    .await
-                {
-                    Ok(_) => tracing::info!(
-                        from = %inbound.from,
-                        "federation relay → VP wire 配送成功"
-                    ),
-                    Err(e) => tracing::warn!(
-                        from = %inbound.from,
-                        "federation relay → VP wire 配送失敗: {}", e
-                    ),
-                }
-            }
+        let relay_receiver = crate::daemon::hub_relay::RelayReceiver {
+            store: wiremsg_store.clone(),
+            notifier: wire_notifier.clone(),
+            delivery_notify: delivery_notify.clone(),
+            lane_registry: daemon_cap.read().await.lane_registry_ref(),
+            hub_addr: hub_addr.clone(),
+            session: hub_relay.clone(),
+            nodes: hub_nodes.clone(),
         };
+        let on_relay = move |inbound| relay_receiver.clone().handle(inbound);
 
         actor_registry
             .write()
@@ -789,6 +716,7 @@ pub async fn run_daemon(port: u16) -> Result<()> {
                     hub_status,
                     hub_nodes,
                     hub_auth,
+                    hub_relay,
                     shutdown_token.clone(),
                     on_relay,
                     room_bridge,

@@ -5,6 +5,7 @@ pub mod dialer;
 pub mod event_log;
 pub(crate) mod federation_wire;
 pub mod hub_client;
+pub mod hub_relay;
 pub(crate) mod hub_rooms;
 pub(crate) mod link;
 pub(crate) mod link_controller;
