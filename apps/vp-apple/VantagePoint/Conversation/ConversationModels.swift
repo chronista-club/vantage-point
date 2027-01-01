@@ -155,6 +155,12 @@ struct ChatItem: Sendable, Equatable, Identifiable {
         case prompt(PromptCard)
         case notice(String)
         case error(String)
+
+        /// daemon の `conversation_pump.rs`（`replay_batch`）が送る文言と一致させる。ずれると「+ 新しいセッション」が出なくなる。
+        private static let truncatedHistoryNotice = "会話が長いため、古い部分と長い出力の一部を省いて表示しています"
+
+        /// 履歴を省いて再生した、というお知らせか（vp-app の `is_truncated_history_notice` と同じ完全一致）。
+        var isTruncatedHistoryNotice: Bool { self == .notice(Self.truncatedHistoryNotice) }
     }
     let id: Int
     var kind: Kind

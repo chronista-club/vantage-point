@@ -52,7 +52,13 @@ actor ScriptedSession: WorldSession {
     private var interruptError: (any Error)?
     func failInterrupts(_ error: any Error) { interruptError = error }
     func interrupt(_ target: ConversationTarget) throws { if let interruptError { throw interruptError } }
-    func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int { try await wait(); return 9 }
+    struct CreatedChat: Equatable { var laneKey: String, agent: String? }
+    private(set) var createdChats: [CreatedChat] = []
+    func createChat(repoPath: String, laneKey: String, agent: String?) async throws -> Int {
+        createdChats.append(CreatedChat(laneKey: laneKey, agent: agent))
+        try await wait()
+        return 9
+    }
     func startRepo(name: String) {}
     private var boards: [CheckedContinuation<[BoardItem], Never>] = []
     private var holdsBoards = false
@@ -544,6 +550,46 @@ actor ScriptedSession: WorldSession {
         session.sink.yield(.lanes(repoPath: "/r", [ScriptedSession.lane("a")]))
         try await Task.sleep(for: .milliseconds(50))
         #expect(store.target?.session == 9)
+    }
+
+    /// lane a に、engine の分かる session 2 と、分からない session 3 を足す。
+    private func openedWithEngines() async throws -> (CockpitStore, ScriptedSession) {
+        let (store, session) = try await opened()
+        let lane = try #require(LaneInfo(json: json(#"{"address":{"key":"r/lane/a","name":"a","repo":"r"},"agent":"claude","sessions":{"focused":1,"root":1,"sessions":[{"key":1,"agent":"claude","mode":"gui","chat_capable":true},{"key":2,"agent":"agy","mode":"gui","chat_capable":true},{"key":3,"mode":"gui","chat_capable":true}]}}"#), repoPath: "/r"))
+        session.sink.yield(.lanes(repoPath: "/r", [lane]))
+        try await until { store.lanes.first?.sessions.count == 3 }
+        return (store, session)
+    }
+
+    private func target(_ session: Int, lane: String = "r/lane/a") -> ConversationTarget {
+        ConversationTarget(repoPath: "/r", laneKey: lane, session: session)
+    }
+
+    @Test func theNextChatUsesTheEngineOfTheShownSession() async throws {
+        let (store, _) = try await openedWithEngines()
+        #expect(store.agentForNextChat(after: target(2)) == "agy")
+        #expect(store.agentForNextChat(after: target(3)) == nil, "agent が空")
+        #expect(store.agentForNextChat(after: target(9)) == nil, "session なし")
+        #expect(store.agentForNextChat(after: target(2, lane: "r/lane/none")) == nil, "lane なし")
+    }
+
+    @Test(arguments: [(2, "agy"), (3, nil)] as [(Int, String?)])
+    func startingTheNextChatCreatesItInTheSameLane(shown: Int, agent: String?) async throws {
+        let (store, session) = try await openedWithEngines()
+        store.createNextChat(after: target(shown))
+        try await until { await session.isWaiting }
+        #expect(await session.createdChats == [.init(laneKey: "r/lane/a", agent: agent)])
+        await session.release()
+        try await until { store.target == target(9) }
+    }
+
+    @Test func startingTheNextChatWithoutTheLaneDoesNothing() async throws {
+        let (store, session) = try await openedWithEngines()
+        let before = store.target
+        store.createNextChat(after: target(2, lane: "r/lane/none"))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await session.createdChats.isEmpty)
+        #expect(store.target == before && store.banner == nil)
     }
 
     @Test func cardAnsweredElsewhereWhileOfflineIsClosed() async throws {
