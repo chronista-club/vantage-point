@@ -319,7 +319,7 @@ actor LiveWorldSession: WorldSession {
         Task { await leave(open.channel, timeout: .seconds(35)) }
     }
 
-    /// 購読を明示的に降りてから閉じる。閉じるだけでは、daemon は購読をすぐには外さない。
+    /// 購読を明示的に降り、返事を受け取ってから閉じる。
     private func leave(_ channel: StreamChannel<GuiChannel>, timeout: Duration) async {
         // 呼び手が cancel されていても送る。
         await Task {
@@ -331,7 +331,7 @@ actor LiveWorldSession: WorldSession {
     /// cancel されるまで「表示中」の購読を持ち続ける。切れたら張り直す（vp-app の `hold_view` と同じ）。
     private func holdView(_ conn: Connection, _ target: ConversationTarget) async {
         while !Task.isCancelled {
-            // 応答の前に cancel で抜けると、daemon にだけ購読が残る。最後まで待ち、要らなくなっていれば降りる。
+            // cancel されても応答までは待ち、要らなくなっていれば明示的に降りる。
             let opened = await Task { try? await subscribe(conn, GuiChannel(), ConversationWire.subscribeView(target)) }.value
             if let opened {
                 // cancel でも抜ける。
