@@ -30,8 +30,12 @@ enum ConversationWire {
     }
 
     static func subscribe(_ t: ConversationTarget) -> JSONValue {
-        let topicKey = t.laneKey.replacingOccurrences(of: "/", with: "~")
-        return ["repo_path": .string(t.repoPath), "pattern": .string("repo/conversation/data/\(topicKey)/event")]
+        ["repo_path": .string(t.repoPath), "pattern": .string("repo/conversation/data/\(topicKey(t))/event")]
+    }
+
+    /// 会話を見ている印。daemon はこの購読がある lane の engine を寝かせない。event は流れてこない。
+    static func subscribeView(_ t: ConversationTarget) -> JSONValue {
+        ["repo_path": .string(t.repoPath), "pattern": .string("repo/conversation/view/\(topicKey(t))/active")]
     }
 
     static func demandStart(_ t: ConversationTarget) -> JSONValue { address(t) }
@@ -79,6 +83,10 @@ enum ConversationWire {
         var fields: [String: JSONValue] = ["lane": .string(laneKey), "focus": false]
         if let agent { fields["agent"] = .string(agent) }
         return .object(fields)
+    }
+
+    private static func topicKey(_ t: ConversationTarget) -> String {
+        t.laneKey.replacingOccurrences(of: "/", with: "~")
     }
 
     private static func address(_ t: ConversationTarget) -> JSONValue {

@@ -12,6 +12,8 @@ actor LiveWorldSession: WorldSession {
     private let world: World
     private let savedPin: CertFingerprint?
     private let credential: @Sendable () async throws -> String
+    /// テストで、通信路を持たない接続に差し替える。
+    private let dial: (@Sendable () async throws -> Connection)?
 
     private var supervisor: Task<Void, Never>?
     private var backoffSleep: Task<Void, Never>?
@@ -20,14 +22,20 @@ actor LiveWorldSession: WorldSession {
     private var pinSync = PinSync()
     private var target: ConversationTarget?
     private var conversation: Task<Void, Never>?
-    /// 今の gui channel で event を受け取ったか。
+    /// 「表示中」の購読を持ち続ける task。止めると購読を降りてから終わる。
+    private var viewing: Task<Void, Never>?
+    /// 今の gui channel で、開いている session の event を受け取ったか。
     private var heard = false
     /// 購読が済んだ gui channel。submit などもここへ送る（vp-app と同じ）。
     private var gui: (target: ConversationTarget, channel: StreamChannel<GuiChannel>)?
 
-    init(world: World, savedPin: CertFingerprint?, credential: @escaping @Sendable () async throws -> String) {
+    init(
+        world: World, savedPin: CertFingerprint?, dial: (@Sendable () async throws -> Connection)? = nil,
+        credential: @escaping @Sendable () async throws -> String
+    ) {
         self.world = world
         self.savedPin = savedPin
+        self.dial = dial
         self.credential = credential
         (updates, sink) = AsyncStream.makeStream()
     }
@@ -42,9 +50,19 @@ actor LiveWorldSession: WorldSession {
     func stop() async {
         supervisor?.cancel()
         backoffSleep?.cancel()
-        await closeConversation()
-        await connection?.disconnect()
+        let open = connection, leaving = viewing
         connection = nil
+        closeConversation()
+        if let open {
+            // 「表示中」を降りるまで待ってから切る。返事が無ければ 2 秒で諦める。
+            let deadline = Task {
+                _ = try? await Task.sleep(for: .seconds(2))
+                await open.disconnect()
+            }
+            await leaving?.value
+            deadline.cancel()
+            await deadline.value
+        }
         sink.finish()
     }
 
@@ -71,8 +89,10 @@ actor LiveWorldSession: WorldSession {
                 sink.yield(.link(.online))
                 startConversation()
                 await serve(conn)
+                // stop が引き取った接続は、stop が切る。
+                guard !Task.isCancelled else { return }
                 connection = nil
-                await closeConversation()
+                closeConversation()
                 await conn.disconnect()
             } catch Halt.stop(let why) {
                 sink.yield(.link(.stopped(why)))
@@ -96,6 +116,7 @@ actor LiveWorldSession: WorldSession {
 
     /// 候補を順に試す。最後の失敗を理由として返す。
     private func connect() async throws -> Connection {
+        if let dial { return try await dial() }
         var last: any Error = UnisonError.notConnected
         for endpoint in world.endpoints {
             do { return try await connect(to: endpoint) } catch let error as Halt { throw error } catch {
@@ -272,7 +293,7 @@ actor LiveWorldSession: WorldSession {
     func open(_ target: ConversationTarget?) async {
         guard target != self.target else { return }
         self.target = target
-        await closeConversation()
+        closeConversation()
         startConversation()
     }
 
@@ -287,16 +308,37 @@ actor LiveWorldSession: WorldSession {
         }
     }
 
-    private func closeConversation() async {
+    private func closeConversation() {
         conversation?.cancel()
         conversation = nil
+        viewing?.cancel()
+        viewing = nil
         guard let open = gui else { return }
         gui = nil
-        // 明示的に降りないと、daemon は見られていると思い続けて engine を休ませない。
         // 要求は channel ごとに順に処理されるので、送信中の submit が終わるまで待ってから閉じることにもなる。
-        Task {
-            _ = try? await open.channel.call("unsubscribe", [:], timeout: .seconds(35))
-            await open.channel.close()
+        Task { await leave(open.channel, timeout: .seconds(35)) }
+    }
+
+    /// 購読を明示的に降りてから閉じる。閉じるだけでは、daemon は購読をすぐには外さない。
+    private func leave(_ channel: StreamChannel<GuiChannel>, timeout: Duration) async {
+        // 呼び手が cancel されていても送る。
+        await Task {
+            _ = try? await channel.call("unsubscribe", [:], timeout: timeout)
+            await channel.close()
+        }.value
+    }
+
+    /// cancel されるまで「表示中」の購読を持ち続ける。切れたら張り直す（vp-app の `hold_view` と同じ）。
+    private func holdView(_ conn: Connection, _ target: ConversationTarget) async {
+        while !Task.isCancelled {
+            // 応答の前に cancel で抜けると、daemon にだけ購読が残る。最後まで待ち、要らなくなっていれば降りる。
+            let opened = await Task { try? await subscribe(conn, GuiChannel(), ConversationWire.subscribeView(target)) }.value
+            if let opened {
+                // cancel でも抜ける。
+                for await _ in opened.events {}
+                await leave(opened, timeout: .seconds(2))
+            }
+            _ = try? await Task.sleep(for: .milliseconds(500))
         }
     }
 
@@ -305,6 +347,10 @@ actor LiveWorldSession: WorldSession {
         guard !Task.isCancelled else { return await ch.close() }
         gui = (target, ch)
         heard = false
+        // event は溜め置かれないので、上の購読より先に「表示中」にすると、daemon が始める再生を取りこぼす。
+        let viewing = Task { await holdView(conn, target) }
+        self.viewing = viewing
+        // daemon が「表示中」で起こすのは Mac 側で見ている session だけなので、開いた session は別に頼む。
         // SDK の受信箱は 256 件で溢れるので、履歴を頼む前に読み始める。
         let demand = Task {
             do {
@@ -312,21 +358,25 @@ actor LiveWorldSession: WorldSession {
                 if reply["status"]?.string == "not_chat" { sink.yield(.notChat(target)) }
             } catch where !heard {
                 // repo の起動中などで断られた。何も届いていないので、channel ごと張り直して頼み直す。
-                _ = try? await Task.sleep(for: .seconds(2))
+                // 離れた時は closeConversation が閉じる。
+                guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
                 await ch.close()
             } catch {}
         }
         for await event in ch.events {
             guard let inner = event["event"] else { continue }
-            heard = true
             var from = target
             from.session = event["session"]?.int ?? 1
+            // lane の購読には、Mac 側で見ている別の session の再生も届く。
+            if !Task.isCancelled, from.session == target.session { heard = true }
             sink.yield(.conversation(from, inner))
         }
         demand.cancel()
+        viewing.cancel()
         // cancel された時は closeConversation が channel を片付ける。
         if !Task.isCancelled {
             gui = nil
+            self.viewing = nil
             await ch.close()
         }
     }
