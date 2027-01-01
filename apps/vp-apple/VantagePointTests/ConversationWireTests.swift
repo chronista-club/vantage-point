@@ -10,6 +10,11 @@ import Testing
             json(#"{"repo_path":"/r/vp","pattern":"repo/conversation/data/vp~lane~lead/event"}"#))
     }
 
+    @Test func viewTopicEncodesSlashAsTilde() {
+        #expect(ConversationWire.subscribeView(target) ==
+            json(#"{"repo_path":"/r/vp","pattern":"repo/conversation/view/vp~lane~lead/active"}"#))
+    }
+
     @Test func demandStart() {
         #expect(ConversationWire.demandStart(target) == json(#"{"lane":"vp/lane/lead","session":3}"#))
     }
