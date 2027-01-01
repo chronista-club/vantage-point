@@ -33,6 +33,33 @@ private final class Tripwire: Sendable {
     }
 }
 
+/// 読み終わりを待てるようにする。遷移の判断は、本物の `BlueprintNavigation` にそのまま任せる。
+@MainActor
+private final class LoadWatcher: NSObject, WKNavigationDelegate {
+    private let policy: BlueprintNavigation
+    private let (results, sink) = AsyncStream<Bool>.makeStream()
+    init(policy: BlueprintNavigation) { self.policy = policy }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        await policy.webView(webView, decidePolicyFor: action)
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { sink.yield(true) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { sink.yield(false) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { sink.yield(false) }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { sink.yield(false) }
+
+    /// 最初の読み込みが、時間内に成功したか。
+    func finishes(within limit: Duration) async -> Bool {
+        let results = results
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask { for await result in results { return result }; return false }
+            group.addTask { try? await Task.sleep(for: limit); return false }
+            defer { group.cancelAll() }
+            return await group.next()!
+        }
+    }
+}
+
 @MainActor
 @Suite(.serialized) struct BlueprintSandboxTests {
     private static func attack(_ port: UInt16) -> String {
@@ -61,11 +88,17 @@ private final class Tripwire: Sendable {
         let wire = try await Tripwire()
         let rules = try #require(try await BlueprintSandbox.offlineRules())
         let view = BlueprintSandbox.makeWebView(rules: rules), navigation = BlueprintNavigation()
-        view.navigationDelegate = navigation
+        let watcher = LoadWatcher(policy: navigation)
+        view.navigationDelegate = watcher
+        // `navigationDelegate` は weak。途中で消えると、遷移の禁止が外れたまま測ってしまう。
+        defer { withExtendedLifetime(watcher) {} }
         navigation.allowsLoad = true
         let html = Self.attack(wire.port)
         view.loadHTMLString(withPolicy ? Blueprint.document(html: html, variables: "") : html, baseURL: nil)
-        #expect(await !wire.wasHit(within: .seconds(3)))
+        // WebContent の起動は、混んでいる Simulator では数秒かかる。読み終わる前を測っても、何も確かめたことにならない。
+        try #require(await watcher.finishes(within: .seconds(15)), "文書を読み終わらない")
+        // 読み込み中の接続は数え残らず溜まっている。ここからは、1 秒後の refresh が止まることも待って確かめる。
+        #expect(await !wire.wasHit(within: .seconds(2)))
         #expect(view.title == "static", "文書は開き、script は 1 つも動かない（WebRTC と a.click() の道もここで断つ）")
     }
 }

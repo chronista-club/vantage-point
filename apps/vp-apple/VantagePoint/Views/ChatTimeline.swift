@@ -41,8 +41,8 @@ struct ChatTimeline: View {
                     ForEach(conversation.timeline) { segment in
                         tracked(segment.id, isFirst: segment.id == first) {
                             switch segment {
-                            case .single(let item): ChatItemView(item: item)
-                            case .group(let group): ActivityGroupView(group: group)
+                            case .single(let item): ChatItemView(item: item, target: target)
+                            case .group(let group): ActivityGroupView(group: group, target: target)
                             }
                         }
                     }
@@ -201,6 +201,8 @@ struct ChatTimeline: View {
 
 private struct ChatItemView: View {
     let item: ChatItem
+    let target: ConversationTarget
+    @Environment(CockpitStore.self) private var store
     @Environment(\.creoTheme) private var theme
 
     var body: some View {
@@ -215,15 +217,32 @@ private struct ChatItemView: View {
         case .thinking(let text): Fold(title: "思考", icon: "brain", text: text)
         case .tool(let tool): ToolRow(tool: tool)
         case .prompt(let card): PromptCardView(card: card)
-        case .notice(let text): Label(text, systemImage: "info.circle").creoText(.bodyCaption).foregroundStyle(theme.textSecondary)
+        case .notice(let text):
+            VStack(alignment: .leading, spacing: 0) {
+                Label(text, systemImage: "info.circle").creoText(.bodyCaption).foregroundStyle(theme.textSecondary)
+                if item.kind.isTruncatedHistoryNotice { newSessionButton }
+            }
         case .error(let text): Label(text, systemImage: "exclamationmark.triangle").creoText(.bodyHelper).foregroundStyle(theme.semanticError)
         }
+    }
+
+    private var newSessionButton: some View {
+        Button { store.createNextChat(after: target) } label: {
+            Text("+ 新しいセッション").creoText(.bodyHelper).foregroundStyle(theme.textPrimary)
+                .padding(.horizontal, 12).frame(minHeight: 32)
+                .background(theme.surfaceBgSubtle, in: .capsule)
+                .overlay(Capsule().stroke(theme.surfaceBorder))
+                .frame(minHeight: 44).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("notice-new-session")
     }
 }
 
 /// 続いた作業を 1 行にたたむ。開くと、1 件ずつの行が並ぶ。
 private struct ActivityGroupView: View {
     let group: ActivityGroup
+    let target: ConversationTarget
     @State private var isOpen = false
     @Environment(\.creoTheme) private var theme
 
@@ -253,7 +272,7 @@ private struct ActivityGroupView: View {
             .accessibilityValue(isOpen ? "開いています" : "閉じています")
             if isOpen {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(group.items) { item in ChatItemView(item: item) }
+                    ForEach(group.items) { item in ChatItemView(item: item, target: target) }
                 }
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) { Rectangle().fill(theme.surfaceBorder).frame(width: 1) }
