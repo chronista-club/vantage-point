@@ -21,14 +21,14 @@ final class SettingsTests: XCTestCase {
         snap(app, "1-settings-dark")
 
         // テーマは、設定を開いたまま全体に効く。
-        pickTheme(app, from: "Mint Dark", to: "Mint Light")
+        app.pickTheme(from: "Mint Dark", to: "Mint Light")
         snap(app, "2-settings-light")
         app.buttons["完了"].tap()
         XCTAssertTrue(composer.waitForExistence(timeout: 5), "設定を閉じても World につないだまま")
         snap(app, "3-cockpit-light")
         gear.tap()
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
-        pickTheme(app, from: "Mint Light", to: "Mint Dark")
+        app.pickTheme(from: "Mint Light", to: "Mint Dark")
 
         flip(toggle, to: "0")
         XCTAssertTrue(app.navigationBars["設定"].exists, "World を離れても、設定は開いたまま")
@@ -85,16 +85,6 @@ final class SettingsTests: XCTestCase {
         // 行の中央は文字なので、右端のつまみを押す。
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         wait(for: [expectation(for: NSPredicate(format: "value == %@", value), evaluatedWith: toggle)], timeout: 5)
-    }
-
-    @MainActor
-    private func pickTheme(_ app: XCUIApplication, from: String, to: String) {
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", from)).firstMatch.tap()
-        let option = app.buttons[to].firstMatch
-        XCTAssertTrue(option.waitForExistence(timeout: 5))
-        option.tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", to)).firstMatch.waitForExistence(timeout: 5))
-        Thread.sleep(forTimeInterval: 1)
     }
 
     @MainActor
