@@ -119,7 +119,7 @@ enum DemoScript {
 
     static func followUp(_ decision: PromptDecision) -> [JSONValue] {
         let text = switch decision {
-        case .answer(let answers): "**\(answers.values.sorted().joined(separator: "、"))** で進めます。最初の一歩を Board に足しておきますね。"
+        case .answer(let answers): "**\(answers.values.sorted().joined(separator: "、"))** で進めます。Board の設計図と決定メモを見ながら進めましょう。"
         case .allow: "ありがとうございます。片付けました。1.2 GB 空きました。"
         case .deny: "わかりました。何も消さずに、そのまま残しておきます。"
         case .cancelQuestion: "では決めずに進めます。気になったら、いつでも声をかけてください。"

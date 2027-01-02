@@ -72,7 +72,7 @@ struct ChatTimeline: View {
                 .frame(maxWidth: .infinity)
             }
             .opacity(isPlaced ? 1 : 0)
-            .defaultScrollAnchor(initial.followsBottom ? .bottom : .top)
+            .modifier(TimelineAnchor(anchor: initial.followsBottom ? .bottom : .top))
             .scrollDismissesKeyboard(.interactively)
             .overlay {
                 if conversation.items.isEmpty, !conversation.isReplaying {
@@ -196,6 +196,23 @@ struct ChatTimeline: View {
 
         var id: String?
         var place = Place()
+    }
+}
+
+/// 開いた時と、中身の高さが変わった時の基準だけを `anchor` にする。
+/// 役割を分けずに `.bottom` を渡すと、画面より短い会話まで下に寄り、iOS 27 では画面の下端の外へ押し出される。
+private struct TimelineAnchor: ViewModifier {
+    let anchor: UnitPoint
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .defaultScrollAnchor(anchor, for: .initialOffset)
+                .defaultScrollAnchor(anchor, for: .sizeChanges)
+                .defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content.defaultScrollAnchor(anchor)
+        }
     }
 }
 

@@ -27,7 +27,7 @@ final class DemoWalkthroughTests: XCTestCase {
         option.tap()
         snap(app, "3-question")
         app.buttons["回答する"].tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Board に足しておきますね'")).firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Board の設計図と決定メモを見ながら進めましょう'")).firstMatch.waitForExistence(timeout: 10))
 
         // 音声・送信は別々のボタンで、どちらも押せる大きさがある。
         let mic = app.buttons["voice-toggle"]

@@ -72,16 +72,15 @@ private func known(_ sub: String) -> CreoAccount {
         #expect(recorder.requestList.isEmpty)
     }
 
-    /// 同じ人の保存済みの token を、1 回だけの token で上書きしない。
+    /// 1 回だけの token を、端末に残さない。試す端末の本物のサインインには触れない。
     @Test func oneShotTokenIsNeverStored() async throws {
-        let keychain = KeychainStore(), id = FakeCreoID(), keys = [CreoAuth.indexKey, CreoAuth.tokenKey("a")]
-        // 試す端末に本物のサインインがあれば、元に戻す。
-        let saved = try keys.map { try keychain.load($0) }
-        defer { for (key, data) in zip(keys, saved) { if let data { try? keychain.save(data, for: key) } else { try? keychain.remove(key) } } }
-        for key in keys { try keychain.remove(key) }
-        let result = try await OneShotAuthResult.exchange(config: .creoAccountAPI, code: "a", verifier: "v", post: { try await id.post($0) })
-        #expect(result.sub == "a" && !result.accessToken.isEmpty)
-        for key in keys { #expect(try keychain.load(key) == nil) }
+        let keychain = KeychainStore(), id = FakeCreoID(), sub = "oneshot-\(UUID().uuidString)"
+        defer { try? keychain.remove(CreoAuth.tokenKey(sub)) }
+        let index = try keychain.load(CreoAuth.indexKey)
+        let result = try await OneShotAuthResult.exchange(config: .creoAccountAPI, code: sub, verifier: "v", post: { try await id.post($0) })
+        #expect(result.sub == sub && !result.accessToken.isEmpty)
+        #expect(try keychain.load(CreoAuth.tokenKey(sub)) == nil)
+        #expect(try keychain.load(CreoAuth.indexKey) == index)
     }
 
     @Test func retryAfterAMismatchAsksForAFreshLogin() async throws {

@@ -150,7 +150,7 @@ actor FakeCreoID {
     }
     func setUserInfo(_ available: Bool) { knowsUserInfo = available }
 
-    /// code は `<人>` か `<人>:noemail`。refresh token は `<人>-r…`。
+    /// code は `<人>` か `<人>:noemail`。`exchange` だけなら、`<人>` は 1 文字でなくてもよい。refresh token は `<人>-r…`。
     func post(_ request: URLRequest) async throws -> (Data, Int) {
         if request.url == OIDCConfig.creoID.userInfoEndpoint {
             userInfoCalls += 1
@@ -168,7 +168,7 @@ actor FakeCreoID {
             if token.hasSuffix("revoked") { return (Data(#"{"error":"invalid_grant"}"#.utf8), 403) }
             return (Data(#"{"access_token":"\#(who)-new","refresh_token":"\#(token)+","expires_in":3600}"#.utf8), 200)
         }
-        let code = value("code"), who = code.prefix(1)
+        let code = value("code"), who = code.prefix { $0 != ":" }
         let email = code.hasSuffix(":noemail") ? "" : #","email":"\#(who)@example.com""#
         let claims = Data(#"{"sub":"\#(who)","name":"名前?>\#(who)"\#(email)}"#.utf8).base64URL
         return (Data(#"{"access_token":"\#(who)-\#(refreshes.count)","refresh_token":"\#(who)-r","expires_in":3600,"id_token":"h.\#(claims).s"}"#.utf8), 200)
