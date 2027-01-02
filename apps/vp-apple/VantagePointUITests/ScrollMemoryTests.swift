@@ -11,9 +11,10 @@ final class ScrollMemoryTests: XCTestCase {
         let composer = app.descendants(matching: .any)["composer"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
 
-        // 画面に収まらない長さにする。
+        // 「two」を上端へ寄せても末尾に着かない長さにする。iPad は画面が高いので、もう 2 回送る。
         let answer = app.buttons["回答する"]
-        for word in ["one", "two", "three"] {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        for word in ["one", "two", "three"] + (isPad ? ["four", "five"] : []) {
             composer.tap()
             composer.typeText(word)
             app.buttons["送信"].tap()
